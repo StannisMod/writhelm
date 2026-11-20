@@ -213,7 +213,7 @@ test("unprepared language never publishes raw source, answer controls or a shown
   try{
     await drain()
     assert.equal(f.root.textContent!.includes("Перевод этой версии отсутствует"),false)
-    assert.ok(f.root.textContent!.includes("Подготавливаю документ"))
+    assert.ok(f.root.textContent!.includes("Ошибка подготовки документа"))
     assert.equal(f.root.querySelectorAll("[data-item-id]").length,0)
     assert.equal(f.root.querySelectorAll("[data-canonical-text]").length,0)
     assert.equal(f.root.querySelector("fieldset")!.hidden,true)
@@ -223,7 +223,7 @@ test("unprepared language never publishes raw source, answer controls or a shown
   }finally{f.dispose()}
 })
 
-test("context approval hold keeps exact same-language objections and draft restoration usable",async()=>{
+test("invalid preparation is an explicit error, never a read-only approval or owner repair task",async()=>{
   const value=JSON.parse(raw)
   value.data.actionable=false;value.data.blockers=["UNAPPROVED_INPUT"]
   value.data.approvalBlockers=["UNAPPROVED_INPUT"];value.data.feedbackAllowed=true
@@ -236,27 +236,17 @@ test("context approval hold keeps exact same-language objections and draft resto
     }} as unknown as IpcClient<typeof ReviewDrafts.spec>
   const f=mount(JSON.stringify(value),800,699,port,()=>"en")
   await drain()
-  assert.ok(f.root.textContent!.includes("неутверждённая зависимость"))
+  assert.ok(f.root.textContent!.includes("Ошибка подготовки запроса"))
+  assert.ok(f.root.textContent!.includes("UNAPPROVED_INPUT"))
+  assert.ok(f.root.textContent!.includes("Планировщик должен исправить"))
   assert.equal(f.root.textContent!.includes("Перевод этой версии отсутствует"),false)
-  assert.equal(f.control("Утвердить").disabled,true)
-  const point=f.root.querySelector("[data-item-id]")!,area=point.querySelector("textarea")!
-  assert.equal(area.disabled,false)
-  point.querySelector("[data-canonical-text]")!.dispatchEvent(new f.window.Event("contextmenu",{bubbles:true,cancelable:true}))
-  const menu=f.root.querySelector('[role="menu"]')!
-  assert.equal((menu as HTMLElement).hidden,false)
-  ;(menu.querySelector("button") as HTMLButtonElement).click();await drain()
-  assert.equal(area.hidden,false)
-  area.value="Контекст нужно включить в решение.";area.dispatchEvent(new f.window.Event("input"))
-  f.dispose();await drain()
-  assert.equal(saves,1);assert.equal(f.calls.filter(c=>c.method==="answer").length,0)
-  const g=mount(JSON.stringify(value),800,699,port,()=>"en")
-  try{
-    await drain()
-    assert.equal((g.root.querySelector("[data-item-id] textarea") as HTMLTextAreaElement).value,area.value)
-    g.control("Вернуть с замечаниями").click();await drain()
-    assert.equal(g.calls.filter(c=>c.method==="answer").length,1)
-    assert.equal(g.calls.find(c=>c.method==="answer")!.input.comments[0].itemId,point.getAttribute("data-item-id"))
-  }finally{g.dispose()}
+  assert.equal(f.root.querySelector("fieldset")!.hidden,true)
+  assert.equal(f.root.querySelectorAll("[data-item-id]").length,0)
+  assert.equal(f.loaded.length,0)
+  assert.equal(f.calls.filter(c=>c.method==="dismiss").length,1)
+  assert.equal(f.calls.filter(c=>c.method==="answer").length,0)
+  assert.equal(saves,0)
+  f.dispose()
 })
 
 test("rule explanation stays under its exact anchor, distinct from normative wording",async()=>{

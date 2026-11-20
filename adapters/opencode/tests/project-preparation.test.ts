@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import test from "node:test"
+import assert from "node:assert/strict"
+import * as fs from "node:fs/promises"
+import path from "node:path"
+import {randomUUID,createHash} from "node:crypto"
+import {execFile} from "node:child_process"
+import {promisify} from "node:util"
+import {ProjectPreparation,observePreparationProfile,projectTaskSchema,preparationIdentity,type PreparationScope} from "../src/project-preparation.js"
+import {prepareProjectChecks} from "../src/project-check-preparation.js"
+import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
+import {LinuxGitWitness} from "../src/linux-git-witness.js"
+import {validateModelContract} from "../src/model-contracts.js"
+import {provisionAutomaticPrimary,provisionProjectPreparationPolicy} from "../src/primary-bootstrap.js"
+import {primaryPermissionRules,primaryPolicyStatements} from "../src/primary-policy.js"
+import {boundedDispatchPlanChannel} from "../src/connected-tools.js"
+
+const scope:PreparationScope={storeId:randomUUID(),projectId:randomUUID(),controllerId:randomUUID(),sessionID:"ses_preparation_unit",root:"/unused/private",
+  workRoot:"/unused/source",worktreeParent:"/unused/areas",repositoryId:randomUUID()}
+const selected={providerID:"synthetic",id:"no-call"}
+function native(options:{missing?:boolean;changed?:boolean;variant?:string}={}){
+  let calls=0
+  return {session:{get:async()=>({id:scope.sessionID,location:{directory:scope.workRoot},
+    model:{...selected,...(options.variant?{variant:options.variant}:{}),...(options.changed&&calls++?{id:"changed"}:{})}})},
+    model:{list:async()=>({data:options.missing?[]:[{...selected,enabled:true,limit:{context:32768,output:4096},variants:[],settings:{authorization:"never copy me"}}]})},
+    config:{get:async()=>[]}} as any
+}
+test("preparation derives bounded unqualified settings, never provider secrets",async()=>{
+  const p=await observePreparationProfile(native(),scope)
+  assert.equal(p.qualification,"unqualified")
+  assert.deepEqual(p.qualificationEvidence,[])
+  assert.equal(p.effort,"native-default")
+  assert.deepEqual(p.permissions.map(r=>r.tool),["read","glob","grep","edit","shell","question"])
+  assert.ok(p.outputReserveTokens+p.toolReserveTokens+p.compactionReserveTokens<p.contextTokens)
+  assert.ok(!JSON.stringify(p).includes("authorization"))
+})
+test("preparation operation identity binds store, project, controller and exact chat",()=>{
+  const original=preparationIdentity(scope,"intent","profile")
+  for(const field of ["storeId","projectId","controllerId","sessionID"] as const)
+    assert.notEqual(preparationIdentity({...scope,[field]:field==="sessionID"?"ses_another":randomUUID()},"intent","profile"),original)
+  assert.equal(preparationIdentity(scope,"intent","profile"),original)
+})
+test("unavailable model, unknown variant and changed native selection hold",async()=>{
+  await assert.rejects(()=>observePreparationProfile(native({missing:true}),scope),/EXECUTION_MODEL_UNAVAILABLE/)
+  await assert.rejects(()=>observePreparationProfile(native({variant:"invented"}),scope))
+  await assert.rejects(()=>observePreparationProfile(native({changed:true}),scope))
+})
+test("task authoring rejects missing exact approvals and rounded revision counters",()=>{
+  const schema=projectTaskSchema()
+  const terms={intentId:"task",projectIntentId:"project",taskId:null,revision:"0",title:"Synthetic task",
+    approvalRequestIds:[randomUUID()],objective:"Exact approved meaning",scope:{read:"Inputs",write:"Own area",decision:"Implementation",exclusions:[]},
+    constraints:[],criteria:["Exact result"],escalation:["Missing input"],expectedOutput:"Result and evidence",dependencies:[],assessmentRationale:"Declared applicable closure"}
+  validateModelContract(schema,terms)
+  assert.throws(()=>validateModelContract(schema,{...terms,approvalRequestIds:[]}))
+  assert.throws(()=>validateModelContract(schema,{...terms,revision:9007199254740992}))
+  assert.ok(JSON.stringify(schema).length<10000,"Ordinary preparation must not load the whole work protocol")
+})
+test("preparation graph channel cannot reserve, start, approve or cross projects",async()=>{
+  let calls=0
+  const channel=boundedDispatchPlanChannel(scope.projectId,"http://127.0.0.1:18671","wh1.synthetic",
+    {retain:async(_binding,_key,raw)=>raw},"synthetic",async()=>{calls++;return new Response('{"kind":"settled"}')})
+  const signal=new AbortController().signal
+  for(const operation of ["reserve_assignment","request_native_transition","resolve_approval","register_controller"]){
+    await assert.rejects(()=>channel.send("commands",JSON.stringify({formatVersion:3,projectId:scope.projectId,requestKey:randomUUID(),operation,payload:{}}),signal))
+  }
+  await assert.rejects(()=>channel.send("commands",JSON.stringify({formatVersion:3,projectId:randomUUID(),requestKey:randomUUID(),operation:"record_dispatch_plan",payload:{}}),signal))
+  assert.equal(calls,0)
+})
+test("known admission rate limit retries exact graph bytes, never a new operation or unknown outcome",async()=>{
+  const bodies:string[]=[],signal=new AbortController().signal
+  let retained=0
+  const channel=boundedDispatchPlanChannel(scope.projectId,"http://127.0.0.1:18671","wh1.synthetic",
+    {retain:async(_binding,_key,raw)=>{retained++;return raw}},"synthetic",async(_url,input)=>{
+      bodies.push(String(input?.body))
+      return bodies.length===1?new Response('{"kind":"error","code":"RATE_LIMIT"}',{status:429}):
+        new Response('{"kind":"settled"}')
+    })
+  const raw=JSON.stringify({formatVersion:3,projectId:scope.projectId,requestKey:randomUUID(),operation:"record_dispatch_plan",payload:{}})
+  assert.equal(JSON.parse(await channel.send("commands",raw,signal)).kind,"settled")
+  assert.deepEqual(bodies,[raw,raw]);assert.equal(retained,1)
+  let unknownCalls=0
+  const unknown=boundedDispatchPlanChannel(scope.projectId,"http://127.0.0.1:18671","wh1.synthetic",
+    {retain:async(_binding,_key,value)=>value},"synthetic",async()=>{
+      unknownCalls++;return new Response('{"kind":"error","code":"PUBLICATION_UNKNOWN"}',{status:503})
+    })
+  assert.equal(JSON.parse(await unknown.send("commands",raw,signal)).code,"PUBLICATION_UNKNOWN")
+  assert.equal(unknownCalls,1)
+})
+async function fixture(){
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base,"explicit protected Linux test root required")
+  const root=await fs.mkdtemp(path.join(base,"project-preparation-unit-")),workRoot=path.join(root,"source"),worktreeParent=path.join(root,"areas")
+  await fs.mkdir(workRoot);await fs.mkdir(worktreeParent)
+  const call=promisify(execFile)
+  const env={PATH:"/usr/bin:/bin",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_NOSYSTEM:"1",
+    GIT_AUTHOR_NAME:"Synthetic fixture",GIT_AUTHOR_EMAIL:"fixture@example.invalid",GIT_COMMITTER_NAME:"Synthetic fixture",GIT_COMMITTER_EMAIL:"fixture@example.invalid"}
+  const git=async(...args:string[])=>(await call("/usr/bin/git",["-c","core.hooksPath=/dev/null","-C",workRoot,...args],{env})).stdout.trim()
+  await git("init","-b","main");await git("commit","--allow-empty","--no-gpg-sign","-m","Synthetic fixture")
+  const executable=await fs.realpath("/usr/bin/git")
+  const witness=new LinuxGitWitness({path:executable,sha256:createHash("sha256").update(await fs.readFile(executable)).digest("hex")})
+  const s={...scope,root:path.join(root,"private"),workRoot,worktreeParent}
+  const custody=new LinuxNativeCustody(path.join(s.root,"native"),[workRoot,worktreeParent])
+  await custody.initialize()
+  return {s,custody,witness,git}
+}
+test("observed base is retained without staging owner files; foreign base and dirty input refuse",async()=>{
+  const {s,witness,git}=await fixture(),signal=new AbortController().signal
+  const head=await git("rev-parse","HEAD")
+  const snapshot=await witness.observeSource(s.workRoot,s.repositoryId,randomUUID(),signal)
+  await witness.retainSource(s.workRoot,snapshot,signal)
+  await witness.retainSource(s.workRoot,snapshot,signal)
+  assert.equal(await git("rev-parse","HEAD"),head)
+  assert.equal(await git("rev-parse",`refs/writhelm/inputs/${snapshot.retainedLocatorId}`),head)
+  await fs.writeFile(path.join(s.workRoot,"untracked.txt"),"owner bytes\n")
+  await assert.rejects(()=>witness.observeSource(s.workRoot,s.repositoryId,randomUUID(),signal),/PROJECT_INPUT_DIRTY/)
+  assert.equal(await git("diff","--cached","--name-only"),"")
+  assert.equal(await fs.readFile(path.join(s.workRoot,"untracked.txt"),"utf8"),"owner bytes\n")
+  await assert.rejects(()=>witness.observeSource(s.workRoot,"not-a-uuid",randomUUID(),signal))
+})
+test("check recipes select fixed commands without requiring tests or replacing installer policy",async()=>{
+  const {s,custody}=await fixture()
+  const deployment=new LinuxNativeCustody(path.join(s.root,"bootstrap"),[s.workRoot,s.worktreeParent])
+  const selected=await prepareProjectChecks(s,deployment,custody,"checks",["node-test"],"synthetic-native")
+  assert.equal(selected.executed,false)
+  assert.deepEqual(await prepareProjectChecks(s,deployment,custody,"checks",["node-test"],"synthetic-native"),selected)
+  await assert.rejects(()=>prepareProjectChecks(s,deployment,custody,"different",["python-unittest"],"synthetic-native"),/POLICY_CONFLICT/)
+  await assert.rejects(()=>prepareProjectChecks(s,deployment,custody,"argv",["node-test; rm" as any],"synthetic-native"),/RECIPE_UNSUPPORTED/)
+  assert.equal((await fs.readdir(s.workRoot)).includes("tests"),false)
+})
+test("foreign/assignment channels cannot prepare canonical settings",async()=>{
+  const {s,custody,witness}=await fixture(),prep=new ProjectPreparation(s,custody,witness,native())
+  const channel:any={scope:"assignment",projectID:s.projectId,send:async()=>{throw Error("must not dispatch")}}
+  await assert.rejects(()=>prep.prepare("x",channel,new AbortController().signal))
+})
+test("explicit client-policy upgrade preserves original bootstrap and rejects unrelated owner configuration",async()=>{
+  const {s}=await fixture()
+  const area=path.dirname(s.root)
+  const config={root:s.root,forbiddenAreas:[s.workRoot],storeId:randomUUID(),
+    serviceOrigin:"http://127.0.0.1:18671",nativeOrigin:"http://127.0.0.1:18672",
+    nativeRegistrationFile:path.join(area,"registration.json"),clientPolicyFile:path.join(area,"config/opencode.json"),
+    plugin:path.join(area,"plugin"),schemas:{"work-command3":"synthetic"}}
+  await provisionAutomaticPrimary(config)
+  const fresh=JSON.parse(await fs.readFile(config.clientPolicyFile,"utf8"))
+  assert.equal(fresh.compaction.auto,true)
+  const bootstrap=new LinuxNativeCustody(path.join(s.root,"bootstrap"),[s.workRoot])
+  await bootstrap.initialize()
+  const original=(await bootstrap.read("automatic-bootstrap","current"))!
+  const raw=JSON.stringify({plugins:[config.plugin],permissions:primaryPermissionRules,policies:primaryPolicyStatements})+"\n"
+  await fs.writeFile(config.clientPolicyFile,raw)
+  const upgrade={root:s.root,forbiddenAreas:[s.workRoot],expectedBootstrapDigest:createHash("sha256").update(original).digest("hex"),
+    expectedPolicyDigest:createHash("sha256").update(raw).digest("hex")}
+  assert.equal((await provisionProjectPreparationPolicy(upgrade)).changed,true)
+  const next=await fs.readFile(config.clientPolicyFile,"utf8")
+  assert.equal((await provisionProjectPreparationPolicy(upgrade)).changed,false)
+  assert.equal(await bootstrap.read("automatic-bootstrap","current"),original)
+  const owner=JSON.stringify({...JSON.parse(raw),providers:{private:"do not change"}})
+  await fs.writeFile(config.clientPolicyFile,owner)
+  await assert.rejects(()=>provisionProjectPreparationPolicy({...upgrade,expectedPolicyDigest:createHash("sha256").update(owner).digest("hex")}))
+  assert.equal(await fs.readFile(config.clientPolicyFile,"utf8"),owner)
+  assert.notEqual(owner,next)
+})

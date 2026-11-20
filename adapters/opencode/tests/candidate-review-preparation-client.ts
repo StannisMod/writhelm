@@ -235,6 +235,21 @@ if(installedClient){
     assert.equal((await unknownJobs.run(uncertain,signal)).outcome,"unknown");assert.equal(unknownAttempts,1)
     const timeout={...rejected,runId:randomUUID(),checkId:"project-timeout",command:["project-check-v1","node-timeout"]}
     assert.equal((await jobs.run(timeout,signal)).outcome,"unknown","Timeout is not proof of writer quiescence")
+    const compatible:ProjectCheckProfile={...checkProfile,formatVersion:2,
+      envExecutable:{...checkProfile.envExecutable,sha256:"0".repeat(64),compatibility:"linux-env-v1"},
+      checks:checkProfile.checks.map(check=>({...check,
+        executable:{...check.executable,sha256:"0".repeat(64),compatibility:"linux-node-test-v1"}}))}
+    const compatibleChecker=new NativeProjectChecks(checksNative,custody,new LinuxGitWitness(cfg.git),compatible,async()=>true)
+    const compatibleJobs=new NativeCandidateTests(custody,async()=>true,(request,abort)=>compatibleChecker.run(request,cfg.profile.head,abort))
+    for(const pass of [true,false]){
+      const request={runId:randomUUID(),candidate:cfg.candidate,checkId:pass?"compatible-pass":"compatible-fail",
+        command:["project-check-v1",pass?"node-pass":"node-fail"],safeRepeat:false,previousRunId:null}
+      const result=await compatibleJobs.run(request,signal)
+      assert.equal(result.outcome,pass?"passed":"failed",result.output)
+      assert.deepEqual(await compatibleJobs.run(request,signal),result)
+      const toolchain=JSON.parse((await custody.read("project-check-toolchain",request.runId))!)
+      assert.equal(toolchain[1].sha256,executable.sha256,"Actual invocation provenance is not the historical discovery hash")
+    }
     assert.equal(await fs.readFile(path.join(cfg.sourceRoot,"result.txt"),"utf8"),"dirty owner bytes, never check input\n")
     projectChecksProbe=true
   }finally{await fs.writeFile(path.join(cfg.sourceRoot,"result.txt"),sourceBefore)}

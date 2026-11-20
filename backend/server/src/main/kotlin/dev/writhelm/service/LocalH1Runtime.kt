@@ -203,9 +203,7 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
             val auth="Basic "+java.util.Base64.getEncoder().encodeToString(("opencode:"+registered.entries.getValue("password").string()).toByteArray())
             val info=get(native+"/api/info","Authorization",auth) as JObject
             require(info.entries.getValue("version").string()=="2.2.5")
-            val pid=info.entries.getValue("pid").long();require(pid in 1..Int.MAX_VALUE.toLong())
             require((info.entries.getValue("urls") as JArray).values.any {java.net.URI(it.string()).let {u ->"${u.scheme}://${u.rawAuthority}"==native}})
-            pinned(Path.of("/proc/$pid/exe").toRealPath(),profile.cliDigest)
             return true
         }
         private fun pinned(file:Path,expected:Digest){
@@ -403,12 +401,12 @@ internal class SharedH1ControllerFacts:H1RuntimeFacts {
 }
 
 /** Trusted shared-instance runtime activation. Configuration is retained before endpoint creation;
- * it is not an activation/qualification assertion. Actual connection still checks native identity
- * and the pinned process, and every controller shares the same APP publisher. */
+ * it is not an activation/qualification assertion. Connection checks scoped native authority and
+ * logical host capability, and every controller shares the same APP publisher. */
 internal class SharedH1ControllerRuntime(private val app:H1Application,private val router:NativeRuntimeEndpointRouter,
     private val root:Path,private val observations:SharedH1ControllerFacts,
     private val observeNativeProcess:(HttpConnectedNativeControl,String)->Boolean={ native,epoch ->
-        native.observeProcess(epoch,PinnedNativeExecutable("2.2.5",Digest.parse("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050")))!=null
+        native.observeHostCapability(epoch,"2.2.5")!=null
     },private val configuration:(Path,Path)->RuntimeConfigurationObservation={_,_->RuntimeConfigurationObservation {null}},
     private val provisionPassive:(LinuxTestClientEnrollment.Controller,Path)->Unit={_,_->}):AutoCloseable {
     private val custody=LinuxConnectedCustody(root)
@@ -488,14 +486,14 @@ internal class LocalH1ControllerConnection(private val app:H1Application,
         val epoch=identity.getValue("epoch").string();require(epoch.matches(Regex("[0-9a-f]{64}")))
         // Match the existing pinned native-host executable independently through /proc. A selector
         // from the authenticated peer is not itself a process or profile qualification.
-        require(observeNativeProcess(native,epoch)) { "native process identity unavailable" }
+        require(observeNativeProcess(native,epoch)) { "authenticated native host capability unavailable" }
         val areas=(identity.getValue("workRoots") as? JArray)?.values ?: error("actual native areas required")
         require(areas.isNotEmpty() && areas.size<=257)
         areas.forEach { val area=Path.of(it.string()).toRealPath();require(!root.startsWith(area) && !area.startsWith(root)) }
         val execution=UUID.nameUUIDFromBytes("writhelm-native-controller:$controller:$host:$session:$epoch".toByteArray(Charsets.UTF_8))
         val provenance=Model2ControllerExecution(controller,execution,host,session)
         val environment=ControllerProfileEnvironment(project,controller,host,epoch,
-            {native.observeProcess(epoch,PinnedNativeExecutable("2.2.5",Digest.parse("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050")))},
+            {native.observeHostCapability(epoch,"2.2.5")},
              {configuration.observe(epoch)},NativeExecutionProbe {state,subject,purpose->native.executionAdmission(state,project,subject,purpose,epoch)})
         val qualification=ControllerPhaseAdmission(project,environment)
         val reviewTickets=ServiceCandidateReviewTickets(root.resolve("review-tickets"),controller,NativeCandidateReviewReceipts(root.resolve("native")),qualification,epoch)
@@ -544,7 +542,7 @@ internal class LocalH1Runtime private constructor(val app: H1Application,private
     }
      companion object {
          private fun observedNativeProcess(native:HttpConnectedNativeControl,epoch:String):Boolean =
-             native.observeProcess(epoch,PinnedNativeExecutable("2.2.5",Digest.parse("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050")))!=null
+             native.observeHostCapability(epoch,"2.2.5")!=null
         private fun outside(root: Path,area: Path) {
             require(!root.startsWith(area) && !area.startsWith(root)) { "runtime custody overlaps managed data/work area" }
         }

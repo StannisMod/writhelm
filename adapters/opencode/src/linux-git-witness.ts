@@ -17,6 +17,44 @@ export type CandidateMergeInput = Readonly<{base:GitSnapshot;result:GitSnapshot}
  * not a portable executable default, authority decision or writer fence. No checkout/reset/clean,
  * shell, filters, credentials or source-tree mutation here. */
 export class LinuxGitWitness {
+  /** Read-only observation of the opened source, never staging/committing owner input. Ignored
+   * build/dependency files are not task inputs; tracked changes and untracked source hold. */
+  async observeSource(source:string,repositoryId:string,retainedLocatorId:string,signal:AbortSignal):Promise<GitSnapshot>{
+    if(process.platform!=="linux"||!uuidPattern.test(repositoryId)||!uuidPattern.test(retainedLocatorId)||
+      await fs.realpath(source)!==source)nativeUnavailable()
+    const text=async(args:string[])=>(await this.run(source,args,signal)).toString("utf8").trim()
+    if(await text(["rev-parse","--show-toplevel"])!==source)nativeUnavailable()
+    if((await this.run(source,["status","--porcelain=v1","--untracked-files=all"],signal)).length)
+      throw new Error("PROJECT_INPUT_DIRTY: tracked changes or untracked files require explicit input handling; nothing was staged or committed")
+    const algorithm=await text(["rev-parse","--show-object-format"])
+    if(algorithm!=="sha1"&&algorithm!=="sha256")nativeUnavailable()
+    const commit=await text(["rev-parse","--verify","HEAD^{commit}"]),tree=await text(["rev-parse","--verify","HEAD^{tree}"])
+    const entries=(await this.run(source,["ls-tree","-rz","--full-tree",commit],signal)).toString("utf8").split("\0").filter(Boolean)
+    if(entries.length>8192||entries.some(row=>! /^(100644|100755|120000) blob [0-9a-f]+\t/.test(row)))
+      throw new Error("PROJECT_INPUT_UNSUPPORTED: submodules or oversized source tree require a qualified input adapter")
+    const snapshot:GitSnapshot={repositoryId,commit:{algorithm,hex:commit},tree:{algorithm,hex:tree},dirtyContentDigest:null,retainedLocatorId}
+    await this.qualifySource(source,snapshot,signal)
+    if(await text(["rev-parse","--verify","HEAD^{commit}"])!==commit||
+      (await this.run(source,["status","--porcelain=v1","--untracked-files=all"],signal)).length)
+      throw new Error("PROJECT_INPUT_CHANGED: retry observation, never substitute a task's assigned base")
+    return snapshot
+  }
+  /** Retain an observed input commit under its exact locator without touching HEAD/index/files.
+   * A same-ref CAS is recoverable after a lost reply; conflicting contents are never overwritten. */
+  async retainSource(source:string,snapshot:GitSnapshot,signal:AbortSignal){
+    if(!uuidPattern.test(snapshot.retainedLocatorId))nativeUnavailable()
+    await this.qualifySource(source,snapshot,signal)
+    const ref=`refs/writhelm/inputs/${snapshot.retainedLocatorId}`
+    const current=async()=>(await this.run(source,["for-each-ref","--format=%(objectname)",ref],signal)).toString("utf8").trim()
+    const old=await current()
+    if(old&&old!==snapshot.commit.hex)nativeUnavailable()
+    if(!old) {
+      try{await this.run(source,["update-ref",ref,snapshot.commit.hex,"0".repeat(snapshot.commit.hex.length)],signal)}
+      catch(error){if(signal.aborted||await current()!==snapshot.commit.hex)throw error}
+    }
+    if(await current()!==snapshot.commit.hex)nativeUnavailable()
+    await this.qualifySource(source,snapshot,signal)
+  }
   private readonly executable:GitExecutable
   constructor(executable:GitExecutable){this.executable=Object.freeze({...executable})}
   private async run(directory:string,args:readonly string[],signal:AbortSignal,dates?:Readonly<{time:string}>):Promise<Buffer>{

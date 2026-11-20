@@ -144,6 +144,21 @@ portions of AC-04/06 and later scenarios stay outstanding, not falsely satisfied
 
 ## H1 owner acceptance — minimum vertical journey
 
+### Project-preparation boundary
+
+Owner-approved [K-PREPARE v1](contracts/project-preparation.md) adds the connected preparation gate:
+empty/existing folders, independent chats, reopening and normal restart must preserve owner bytes
+and original operations while supplying exact code/settings references, discoverable tasks,
+mandatory approved inputs and verification planning. Checks may be configured before their tests
+are authored. The graph is prepared before native owner launch selection; preparation grants no
+launch authority. Missing future results must not block harmless earlier preparation.
+
+Acceptance must not preseed canonical task/profile records and label them automatic acquisition.
+State native/model-free doubles, selected platform and held gates separately. Execution, independent
+whole-candidate review and abnormal recovery retain their own acceptance requirements below.
+
+### Minimum execution journey
+
 Status: **owner-directed acceptance requirement; not implemented or passed**. Governing contract:
 [K-HARNESS H1-09](contracts/agent-workflow.md), with H1-03–08, TASK-01–07, DP-01–09,
 EX-01–07 and EV-01–07 remaining applicable. The owner will test this journey against the actual

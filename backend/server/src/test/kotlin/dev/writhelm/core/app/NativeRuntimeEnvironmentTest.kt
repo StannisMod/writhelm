@@ -51,9 +51,7 @@ class NativeRuntimeEnvironmentTest {
             val origin="http://127.0.0.1:${server.address.port}"
             val registration=private.resolve("service.json")
             write(registration,StrictJson.encode(obj("url" to str(origin),"password" to str("synthetic"))))
-            val stat=Files.readString(Path.of("/proc/self/stat"));val start=stat.substring(stat.lastIndexOf(')')+1).trim().split(Regex("\\s+"))[19]
-            val boot=Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).trim()
-            val epoch=Digest.of("[\"native-linux-process-v1\",\"${binary.hex}\",\"$boot\",${ProcessHandle.current().pid()},\"$start\",\"$origin\"]".toByteArray()).hex
+            val epoch=Digest.of("logical host fixture".toByteArray()).hex
             LinuxNativeRuntimeEnvironment(origin,registration,source,plugin,controller,PinnedNativeExecutable("synthetic-jvm",binary),private).use { observer ->
                 val original=assertNotNull(observer.observe(epoch));assertEquals(original,observer.observe(epoch))
                 config="[{\"type\":\"document\",\"info\":{\"model\":\"changed\"}}]"
@@ -64,7 +62,7 @@ class NativeRuntimeEnvironmentTest {
                 assertNull(observer.observe(epoch),"Changed deployed plugin cannot self-authorize through a new digest")
                 write(module,"export default 1".toByteArray())
                 assertEquals(original,observer.observe(epoch))
-                assertNull(observer.observe("0".repeat(64)))
+                assertEquals(original,observer.observe("0".repeat(64)),"Configuration observation is not process attestation")
                 config="not JSON";assertNull(observer.observe(epoch));config="[]"
                 agents="{}";assertNull(observer.observe(epoch));agents="{\"data\":[]}"
                 status=503;assertNull(observer.observe(epoch));status=200

@@ -100,6 +100,62 @@ internal class CompositionSyntheticFacts : H1RuntimeFacts {
 
 /** Real local helper/Git setup with public deterministic verifier vectors, never live keys. */
 class LocalH1SetupTest {
+    @Test fun connectedEmptyProjectPreparationWithoutPreseededProfilesOrTasks() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getenv("WRITHELM_PROJECT_PREPARATION_CLIENT")!=null &&
+            System.getenv("WRITHELM_NODE")!=null,"Explicit model-free preparation driver required")
+        val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT"))),"connected-preparation-")
+        val work=Files.createDirectory(root.resolve("source"))
+        val parent=Files.createDirectory(root.resolve("worktrees"))
+        val privateRoot=root.resolve("private")
+        val git=Path.of("/usr/bin/git").toRealPath()
+        val port=java.net.ServerSocket(0).use {it.localPort};val origin="http://127.0.0.1:$port"
+        dev.writhelm.service.LinuxTestClientInstance.open(privateRoot.resolve("instance"),
+            H1Options(CanonicalTaskDecisionFacts(UnavailableH1RuntimeFacts),workModelVersion=4)).use {instance->
+            val session="ses_connected_preparation"
+            val broker=LinuxTestClientEnrollment(instance.app,privateRoot.resolve("enrollment"),instance.storeId,
+                instance.anchorProjectId,instance.ownerToken,LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git)))) {
+                LinuxTestClientEnrollment.ObservedTestClientSession(it,work,null)
+            }
+            val controller=broker.session(session)
+            assertTrue(instance.app.coordinationCapture(controller.token,controller.projectId).work.records.isEmpty())
+            val prototype=revision(91001)
+            val revision=dev.writhelm.core.knowledge.DocumentRevision(
+                dev.writhelm.core.knowledge.RevisionKey(dev.writhelm.core.knowledge.DocumentKey(controller.projectId,java.util.UUID.randomUUID()),
+                    java.util.UUID.randomUUID()),prototype.content,prototype.structure)
+            fun publish(payload:CommandPayload,token:String=controller.token) {
+                val r=assertIs<dev.writhelm.core.store.CommandResult.Settled>(instance.app.execute(token,
+                    CommandCodec().encode(CoreCommand(java.util.UUID.randomUUID(),controller.projectId,payload))))
+                assertIs<dev.writhelm.core.store.LogicalOutcome.Success>(r.receipt.outcome)
+            }
+            publish(CommandPayload.Propose(revision))
+            val packet=packet(listOf(dev.writhelm.core.workflow.ReviewItem(java.util.UUID.randomUUID(),revision.x()),
+                dev.writhelm.core.workflow.ReviewItem(java.util.UUID.randomUUID(),revision.contextReference())),listOf(revision.contextReference()))
+            val request=java.util.UUID.randomUUID()
+            publish(CommandPayload.Request(request,packet))
+            val requestDigest=dev.writhelm.core.workflow.ApprovalRequest(request,controller.projectId,controller.principalId,packet,
+                packet.items.associate {it.target.subject() to 0L}).digest
+            publish(CommandPayload.Resolve(request,requestDigest,packet.digest,dev.writhelm.core.workflow.StructuredAnswer.Approve),
+                broker.project(work).ownerToken)
+            val http=HttpAdapter(WrithelmService(instance.app),HttpProfile(origin))
+            val server=embeddedServer(CIO,host="127.0.0.1",port=port){http.install(this)}.start(wait=false)
+            try {
+                val output=root.resolve("driver.log")
+                val child=ProcessBuilder(requireNotNull(System.getenv("WRITHELM_NODE")),
+                    requireNotNull(System.getenv("WRITHELM_PROJECT_PREPARATION_CLIENT"))).redirectErrorStream(true).redirectOutput(output.toFile()).start()
+                child.outputStream.use {it.write(StrictJson.encode(obj("root" to str(privateRoot.resolve("controller").toString()),
+                    "work" to str(work.toString()),"worktreeParent" to str(parent.toString()),"sessionID" to str(session),
+                    "storeId" to uuid(instance.storeId),"projectId" to uuid(controller.projectId),"controllerId" to uuid(controller.controllerId),"repositoryId" to uuid(java.util.UUID.randomUUID()),
+                    "requestId" to uuid(request),"origin" to str(origin),"token" to str(controller.token))))}
+                assertTrue(child.waitFor(60,TimeUnit.SECONDS),"Preparation driver timed out: $root")
+                assertEquals(0,child.exitValue(),Files.readString(output))
+                val state=instance.app.coordinationCapture(controller.token,controller.projectId).work
+                for(family in listOf(WorkFamily.PROFILES,WorkFamily.TASK_REVISIONS,WorkFamily.TASK_HEADS,WorkFamily.INPUT_MANIFESTS,WorkFamily.VERIFICATION_PLANS))
+                    assertEquals(if(family==WorkFamily.TASK_REVISIONS)2 else 1,state.records.values.count {it.identity.family==family},family.tag)
+                assertTrue(state.records.values.none {it.identity.family==WorkFamily.ASSIGNMENTS},"Preparation never dispatches")
+                assertEquals(1,state.records.values.count {it.identity.family==WorkFamily.DISPATCH_PLANS})
+            } finally {server.stop(0,5000);runBlocking {http.mcp.close()}}
+        }
+    }
     @Test fun automaticApprovalClientIsBoundPerChatAndPreservesPendingAnswer() {
         val root=Files.createTempDirectory(Path.of(System.getenv("WRITHELM_NATIVE_TEST_ROOT") ?: System.getProperty("java.io.tmpdir")),
             "writhelm-approval-binding-")

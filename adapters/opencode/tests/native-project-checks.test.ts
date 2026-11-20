@@ -19,6 +19,13 @@ test("enrollment template binds the actual native project without accepting a mo
   assert.throws(()=>bindProjectCheckTemplate(JSON.stringify(profile),"other-project"))
   assert.throws(()=>bindProjectCheckTemplate(JSON.stringify(template).replace('{','{"formatVersion":1,'),nativeProjectId))
 })
+test("capability policy v2 is explicit; legacy v1 pins and unknown capability names are never relaxed",()=>{
+  const compatible={...profile,formatVersion:2,envExecutable:{...profile.envExecutable,compatibility:"linux-env-v1"},
+    checks:profile.checks.map(check=>({...check,executable:{...check.executable,compatibility:"linux-node-test-v1"}}))}
+  assert.deepEqual(decodeProjectCheckProfile(JSON.stringify(compatible)),compatible)
+  assert.throws(()=>decodeProjectCheckProfile(JSON.stringify({...compatible,formatVersion:1})))
+  assert.throws(()=>decodeProjectCheckProfile(JSON.stringify({...compatible,envExecutable:{...compatible.envExecutable,compatibility:"arbitrary-command"}})))
+})
 test("unknown selectors and credential-bearing environment refuse before native execution or custody",async()=>{
   let authorizations=0
   const create=(p:ProjectCheckProfile)=>new NativeProjectChecks({} as never,{} as never,{} as never,p,async()=>{authorizations++;return true})

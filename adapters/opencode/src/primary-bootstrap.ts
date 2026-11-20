@@ -150,7 +150,8 @@ export async function provisionAutomaticPrimary(config:Readonly<{root:string;for
   }
   const profile=new LinuxNativeCustody(path.dirname(config.clientPolicyFile),config.forbiddenAreas);await profile.initialize()
   try{
-    await fs.writeFile(config.clientPolicyFile,JSON.stringify({plugins:[config.plugin],permissions:primaryPermissionRules,policies:primaryPolicyStatements})+"\n",{flag:"wx",mode:0o600})
+    await fs.writeFile(config.clientPolicyFile,JSON.stringify({plugins:[config.plugin],permissions:primaryPermissionRules,policies:primaryPolicyStatements,
+      compaction:{auto:true,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}})+"\n",{flag:"wx",mode:0o600})
   }catch(error){if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error}
   await requirePrimaryPolicyFile(config.clientPolicyFile)
   const policy=JSON.parse(await fs.readFile(config.clientPolicyFile,"utf8"))
@@ -199,6 +200,52 @@ export async function provisionAutomaticContractRelease(config:ContractReleaseIn
   const original=await storage.read("automatic-bootstrap","current")
   if(original===undefined)nativeUnavailable()
   return selectContractRelease(storage,original!,config)
+}
+
+/** Explicit trusted upgrade of the installation-owned minimal client policy only. Never runs on
+ * startup or as a model tool, never merges project/user/provider configuration. Exact old digest
+ * and bootstrap binding are required; original intent survives a lost rename acknowledgement. */
+export async function provisionProjectPreparationPolicy(config:Readonly<{
+  root:string;forbiddenAreas:readonly string[];expectedBootstrapDigest:string;expectedPolicyDigest:string
+}>){
+  if(process.platform!=="linux"||![config.expectedBootstrapDigest,config.expectedPolicyDigest].every(v=>/^[a-f0-9]{64}$/.test(v)))nativeUnavailable()
+  const custody=new LinuxNativeCustody(path.join(config.root,"bootstrap"),config.forbiddenAreas);await custody.initialize()
+  const bootstrap=await custody.read("automatic-bootstrap","current")
+  if(bootstrap===undefined||createHash("sha256").update(bootstrap).digest("hex")!==config.expectedBootstrapDigest)nativeUnavailable()
+  const file=exactJSON(bootstrap,nativeUnavailable).clientPolicyFile
+  if(typeof file!=="string"||!path.isAbsolute(file)||await fs.realpath(file)!==file)nativeUnavailable()
+  const parent=new LinuxNativeCustody(path.dirname(file),config.forbiddenAreas);await parent.initialize()
+  const stat=await fs.lstat(file)
+  if(!stat.isFile()||stat.uid!==process.getuid!()||stat.mode&0o077||stat.nlink!==1)nativeUnavailable()
+  const key=config.expectedPolicyDigest,retained=await custody.read("preparation-policy",key)
+  let next:string
+  if(retained!==undefined){
+    const original=closedObject(exactJSON(retained,nativeUnavailable),["formatVersion","file","originalDigest","next"])
+    if(original.file!==file||original.originalDigest!==key||typeof original.next!=="string")nativeUnavailable()
+    next=original.next
+  }else{
+    const raw=await fs.readFile(file,"utf8")
+    if(createHash("sha256").update(raw).digest("hex")!==key)nativeUnavailable()
+    const old=closedObject(exactJSON(raw,nativeUnavailable),["plugins","permissions","policies"])
+    await requirePrimaryPolicyFile(file)
+    next=contextJSON({...old,compaction:{auto:true,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}})+"\n"
+    await custody.retain("preparation-policy",key,contextJSON({formatVersion:1,file,originalDigest:key,next}))
+  }
+  const current=await fs.readFile(file,"utf8")
+  if(current===next)return {kind:"preparation-policy-provisioned",changed:false}
+  if(createHash("sha256").update(current).digest("hex")!==key)nativeUnavailable()
+  const temporary=file+".preparation-"+key
+  try{await fs.writeFile(temporary,next,{flag:"wx",mode:0o600})}
+  catch(error){if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error}
+  const staged=await fs.lstat(temporary)
+  if(!staged.isFile()||staged.isSymbolicLink()||staged.uid!==process.getuid!()||staged.mode&0o077||staged.nlink!==1||
+    await fs.readFile(temporary,"utf8")!==next)nativeUnavailable()
+  const handle=await fs.open(temporary,"r");try{await handle.sync()}finally{await handle.close()}
+  if(await fs.readFile(file,"utf8")!==current)nativeUnavailable()
+  await fs.rename(temporary,file)
+  const directory=await fs.open(path.dirname(file),"r");try{await directory.sync()}finally{await directory.close()}
+  await requirePrimaryPolicyFile(file)
+  return {kind:"preparation-policy-provisioned",changed:true}
 }
 
 /** Trusted declaration for exact legacy same-language source, not a translation/owner decision.
@@ -335,7 +382,7 @@ export class AutomaticEnrollmentClient {
  * Existing imports have no CLI side effects; no service/native discovery or model API is used. */
 async function executionProvisioningCLI(){
   const operation=process.argv[2]
-  if(process.argv.length!==3||!["provision-execution","provision-contract-release","provision-review-source-language"].includes(operation!))nativeUnavailable()
+  if(process.argv.length!==3||!["provision-execution","provision-contract-release","provision-review-source-language","provision-project-preparation-policy"].includes(operation!))nativeUnavailable()
   const parts:Buffer[]=[];let size=0
   for await(const chunk of process.stdin){
     const bytes=Buffer.from(chunk);size+=bytes.length
@@ -347,6 +394,8 @@ async function executionProvisioningCLI(){
       ["root","forbiddenAreas","expectedBootstrapDigest","previousBundleDigest","previousReleaseDigest","schemas"]:
     operation==="provision-review-source-language"?
       ["root","forbiddenAreas","expectedBootstrapDigest","scope","language"]:
+    operation==="provision-project-preparation-policy"?
+      ["root","forbiddenAreas","expectedBootstrapDigest","expectedPolicyDigest"]:
       ["root","projectId","forbiddenAreas","profileRecordJSON","executionJSON","contextPolicyJSON"])
   if(!Array.isArray(config.forbiddenAreas)||config.forbiddenAreas.length<1||config.forbiddenAreas.length>256||
     config.forbiddenAreas.some(value=>typeof value!=="string"||!path.isAbsolute(value)))nativeUnavailable()
@@ -354,6 +403,8 @@ async function executionProvisioningCLI(){
     await provisionAutomaticContractRelease(config as Parameters<typeof provisionAutomaticContractRelease>[0]):
     operation==="provision-review-source-language"?
       await provisionReviewSourceLanguage(config as Parameters<typeof provisionReviewSourceLanguage>[0]):
+    operation==="provision-project-preparation-policy"?
+      await provisionProjectPreparationPolicy(config as Parameters<typeof provisionProjectPreparationPolicy>[0]):
     await provisionExecutionDeployment(config as Parameters<typeof provisionExecutionDeployment>[0])
   process.stdout.write(JSON.stringify(result)+"\n")
 }

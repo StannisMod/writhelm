@@ -49,6 +49,55 @@ pins, exact operation custody and publication checks are unchanged. Capability c
 authorization grant or an assurance that a process still runs the same executable after an OS update.
 Actual failed/ambiguous operations retain their existing refusal/reconciliation behavior.
 
+### Connected project preparation
+
+`writhelm_prepare_project` observes this chat's clean Git base and available native model, creates
+an immutable **unqualified** canonical settings profile and separately reports deployment readiness.
+It never stages/commits owner files or launches a model. Dirty/untracked source is an explicit hold.
+Same intent retries restore the original selection, not a new HEAD or another chat's profile.
+
+`writhelm_prepare_task` takes authored scope/criteria and complete selected approved request packets.
+It pins the core knowledge manifest, applicability, executable task, verification plan and mandatory
+work inputs, then publishes an exact task head. The planner remains responsible for discovering all
+applicable norms and assessing semantic closure. Use an existing draft's task ID plus a new revision.
+`list_work_records` supports immutable `task-revisions` and `profiles`, including drafts without heads.
+
+`writhelm_prepare_checks` selects fixed Linux recipes (`node-test`, `python-unittest`, `npm-test`,
+`npm-build`) within the agreed design. It prepares a protected command policy; it does not execute
+tests, install dependencies or accept arbitrary paths/argv/environment. New empty projects need not
+contain their future tests. Unsupported executables or conflicting existing policies hold explicitly.
+Existing exact-folder installer policies remain supported and are never overwritten.
+Prepared recipe policies use format v2 capability admission for their fixed operations; recorded
+discovery hashes are historical, not a request to repin ordinary compatible OS updates. Actual
+invocation toolchain digests are retained per run. Existing format v1 installer policies retain
+their original exact-pin semantics. Capability observations are not an executable sandbox.
+
+### Logical lifecycle and native reconnect
+
+K-RUN RUN-07 / K-DISPATCH DP-10 remove OS-process attestation. Native admission uses the protected
+scoped channel, exact session/workspace/assignment generation and current service authority, not
+PID, executable hashes, boot IDs or process start times. Historical epoch fields remain readable and
+original operation namespaces remain retained; they are not permission to execute. Unknown native
+effects still reconcile the original operation and do not authorize a second launch.
+
+The Linux detached-service lifecycle v2 uses a separate installation-scoped protected control channel.
+Its descriptor contains a secret capability and must never be shown to a model or committed. Ready
+and normal stop authenticate that capability and logical generation; stop closes the owned runtime
+before acknowledging cleanup. A legacy service without that channel is explicitly held, never
+adopted/signalled by PID or repaired by deleting markers. Other-OS adapters and abnormal recovery
+remain separately unqualified. Installer executable-selection integrity is not process identity.
+
+Preparation/binding/start/acceptance remain separate. Check results and non-author review gate
+acceptance, not harmless initial preparation. Native owner launch-order selection is still mandatory.
+`writhelm_prepare_dispatch` composes selected prepared task intents and bounded candidate-check IDs
+into the exact canonical graph, generating original resource/preparation/start identities without
+reserving or starting anything. Check repeatability is an explicit planner assessment. A recorded
+plan still needs the owner's native launch-order selection; missing check deployment stays visible.
+Fresh private client policies explicitly configure foreground compaction; existing conflicting or
+missing native settings remain a visible deployment hold, never automatic user-config rewriting.
+See [K-PREPARE](../../docs/contracts/project-preparation.md). Linux is the first adapter; no
+Windows/macOS or abnormal-recovery qualification follows from model-free checks.
+
 ### Fresh review preparation and feedback
 
 Author one independently discussable norm per permanent clause, not a topic section; canonical

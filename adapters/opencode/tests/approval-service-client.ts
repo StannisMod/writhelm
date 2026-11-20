@@ -60,14 +60,19 @@ const registry={bound:()=>bound,restore:async()=>false,scopeKind:()=>bound?"cont
 } as unknown as NativeCredentialRegistry
 const governor=await registerPrimaryGovernor(ctx,registry,custody,{workRoot:input.work,controllerId:input.controllerId,
   controllerCredentialId:profile.agent.credentialId,projectId:input.projectId,schemas:{"knowledge-read1":"synthetic test schema"},
-  approvalDelivery:delivery,admissionHooks:false})
+  approvalDelivery:delivery,reviewDisplay:{storeId:profile.storeId,custody:displayCustody},admissionHooks:false})
 let dispose=()=>{},disposeGUI=()=>{},closeMain=async()=>{}
 try{
   await governor.selected(input.sessionID,true)
   const actual={sessionID:input.sessionID,messageID:"msg_approval_test",id:"call_approval_test",signal:new AbortController().signal}
   const created=await tools.get("writhelm_knowledge_command").execute({json:input.requestJSON},actual)
-  assert.match(created.content,/Native approval panel: requested/)
-  assert.equal((await delivery.current(session.id,input.projectId))?.requestId,input.requestId)
+  assert.match(created.content,/Native approval panel: preparation-error/)
+  assert.equal(await delivery.current(session.id,input.projectId),undefined,"Unprepared view is not delivered to the owner")
+  const preparedRequest=exactJSON(await channel.send("reads",contextJSON({formatVersion:1,projectId:input.projectId,
+    operation:"read_request",subject:{id:input.requestId}}),actual.signal),()=>{throw Error("invalid exact request")}).data.record
+  await displayCustody.rememberInterface(profile.storeId,input.projectId,session.id,"en")
+  await displayCustody.retainSourceLanguage({storeId:profile.storeId,projectId:input.projectId,sessionID:session.id,
+    requestId:input.requestId,requestDigest:preparedRequest.payload.requestDigest,packetDigest:preparedRequest.payload.packetDigest},"en")
   const opened=await tools.get("writhelm_open_approval").execute({requestId:input.requestId},actual)
   assert.match(opened.content,/requested/)
   const ref=(await delivery.current(session.id,input.projectId))!
@@ -154,7 +159,7 @@ try{
   assert.equal(closes[0]?.session.id,session.id)
   assert.equal(toasts[0]?.title,"Контракт утверждён.")
   const after=await tools.get("writhelm_open_approval").execute({requestId:input.requestId},actual)
-  assert.match(after.content,/rendered/)
+  assert.match(after.content,/resolved/)
   // Additive reasoned rejection travels through real native-main/controller/HTTP custody.
   // Metadata and owner actions here are explicit disposable test fixtures, not model output.
   const followup=JSON.parse(input.requestJSON),followupId=randomUUID()
@@ -306,15 +311,18 @@ try{
   assert.ok(typedRevision.body.includes("CHECK-01 — Exact deadline 🧭"))
   assert.ok(typedRevision.body.includes("Preserve the deadline.\r\n"))
   loaded=false;answerResult=undefined
-  const reviewInput={intentId:"synthetic-typed-review-v1",reviewLanguage:"ru",items:authored.clauses.map(clause=>({
-    key:clause.id,target:{reference:proposal.revisionReference,clauseId:clause.id},before:null})),
+   const reviewInput={intentId:"synthetic-typed-review-v1",reviewLanguage:"ru",items:[...authored.clauses.map(clause=>({
+     key:clause.id,target:{reference:proposal.revisionReference,clauseId:clause.id},before:null})),
+     {key:"CONTEXT",target:{reference:proposal.revisionReference},before:null}],
     question:"Согласовать синтетический договор?",scope:"Два точных пункта.",rationale:"Проверка типизированного пути без чтения исходников.",
     consequences:["Только рассмотрение."],alternatives:["Вернуть с возражениями."],uncertainties:[],
     contexts:[{reference:proposal.revisionReference}],dependencies:[],informationGaps:[],
     presentations:[{language:"ru",sourceLanguage:"en",items:[
       {itemKey:"CHECK-01",title:"Точный срок 🧭",text:"Срок сохраняется.\r\nТочные слова владельца не нормализуются."},
-      {itemKey:"CHECK-02",title:"Вместимость",text:"Проверить свободные места перед подтверждением."}]}]}
-  displayLanguage="ru-RU"
+       {itemKey:"CHECK-02",title:"Вместимость",text:"Проверить свободные места перед подтверждением."},
+       {itemKey:"CONTEXT",title:"Область применения",text:"Синтетический контекст 🧭."}]}]}
+   displayLanguage="ru-RU"
+   await displayCustody.rememberInterface(profile.storeId,input.projectId,session.id,displayLanguage)
   const requested=await reviewer.execute(reviewInput,actual)
   assert.match(requested.content,/Native approval panel: requested/)
   const typedLimit=Date.now()+15000
@@ -325,7 +333,7 @@ try{
   assert.equal(answerResult,undefined,"typed preparation and native delivery never decide")
   const typedBundle=exactJSON(ownerBundleRaw,()=>{throw Error("invalid typed bundle")}).data
   assert.equal(typedBundle.request.key,typedRequestId)
-  assert.equal(typedBundle.request.payload.packet.items.length,2)
+   assert.equal(typedBundle.request.payload.packet.items.length,3)
   assert.equal(typedBundle.resolution,null)
   assert.equal(typedBundle.request.payload.packet.presentations[0].items[0].itemId,typedBundle.request.payload.packet.items[0].id)
   assert.ok(root.textContent!.includes("CHECK-01 — Точный срок 🧭"))
@@ -336,12 +344,20 @@ try{
   const projects=await read.execute({json:contextJSON({formatVersion:1,projectId:null,operation:"list_projects",subject:{cursor:null,pageSize:32}})},actual)
   assert.ok(projects.content.includes(input.projectId));assert.match(projects.content,/Page completeness: complete/)
   const documents=await read.execute({json:contextJSON({formatVersion:1,projectId:input.projectId,operation:"list_documents",subject:{cursor:null,pageSize:32}})},actual)
-  const documentRef=documents.content.match(/Item 1: (wr1_[A-Za-z0-9_-]{24})/)![1]
+  // Several synthetic documents/revisions now exist. Catalogue order is identity order, not
+  // "the document just approved". Select the exact resolution's subject, never Item 1/latest.
+  const approvedSource=approvedCorrection.data.record.payload.approved.find((ref:any)=>ref.kind==="clause")
+  const itemReference=(content:string,identity:string)=>{
+    const block=content.split(/(?=^Item \d+: wr1_)/m).find(part=>part.includes(identity))
+    assert.ok(block,"Exact approved identity must be present in the complete fixture catalogue")
+    return block.match(/^Item \d+: (wr1_[A-Za-z0-9_-]{24})/m)![1]
+  }
+  const documentRef=itemReference(documents.content,approvedSource.revision.document.documentId)
   const revisions=await read.execute({reference:documentRef},actual)
-  const revisionRef=revisions.content.match(/Item 1: (wr1_[A-Za-z0-9_-]{24})/)![1]
+  const revisionRef=itemReference(revisions.content,approvedSource.revision.revisionId)
   const revision=await read.execute({reference:revisionRef},actual)
   assert.match(revision.content,/not whole-document approval/);assert.match(revision.content,/Clause .*: wr1_/)
-  const approvedClause=JSON.parse(input.requestJSON).payload.packet.items.find((item:any)=>item.target.kind==="clause").target.clauseId
+  const approvedClause=approvedSource.clauseId
   const clauseLine=revision.content.split("\n").find((line:string)=>line.startsWith("Clause "+approvedClause+": "))!
   const clauseRef=clauseLine.match(/wr1_[A-Za-z0-9_-]{24}/)![0]
   const clause=await read.execute({reference:clauseRef},actual)
@@ -378,11 +394,16 @@ try{
     console.log("PASS real HTTP typed work profile command/read from per-operation contract; exact integer wire and protected read-reference reopen; no source-code reads")
     // Test-owned disposable service only. Owner authority is used by this trusted test driver,
     // never through a model tool or a production caller-supplied credential argument.
-    const revoked=await fetch(profile.origin+"/api/v1/commands",{method:"POST",redirect:"error",
-      headers:{"Content-Type":"application/json",Authorization:"Bearer "+profile.active.token},
-      body:contextJSON({formatVersion:1,projectId:input.projectId,requestKey:randomUUID(),operation:"revoke_access",
-        payload:{principalId:profile.agent.principalId}})})
-    const revokeReply=exactJSON(await revoked.text(),()=>{throw Error("invalid fixture revocation reply")})
+    const revokeCommand=contextJSON({formatVersion:1,projectId:input.projectId,requestKey:randomUUID(),operation:"revoke_access",
+      payload:{principalId:profile.agent.principalId}})
+    let revokeReply:any
+    for(let attempt=0;;attempt++){
+      const revoked=await fetch(profile.origin+"/api/v1/commands",{method:"POST",redirect:"error",
+        headers:{"Content-Type":"application/json",Authorization:"Bearer "+profile.active.token},body:revokeCommand})
+      revokeReply=exactJSON(await revoked.text(),()=>{throw Error("invalid fixture revocation reply")})
+      if(revoked.status!==429||revokeReply.code!=="RATE_LIMIT"||attempt===3)break
+      await new Promise(resolve=>setTimeout(resolve,250*2**attempt))
+    }
     assert.equal(revokeReply.kind,"settled");assert.equal(revokeReply.outcome.kind,"success")
     const denied=await read.execute({reference:clause.metadata.writhelmReadReference},actual)
     assert.match(denied.content,/FORBIDDEN|UNAUTHENTICATED/)

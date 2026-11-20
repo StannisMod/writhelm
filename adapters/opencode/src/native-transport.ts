@@ -17,7 +17,7 @@ import type { NativeResultRetention, RetentionRequest } from "./native-result-re
  * This transport installs no plugin/profile and starts no model or native host. */
 export async function listenNativeTransport(origin: string, proof: Uint8Array, bridge: ProtectedNativeBridge,
   adapter: ConnectedNativeAdapter, sources?: NativeContextSources, workers?: NativePassiveWorkers,initial?:NativeInitialAdapter,
-  processSelector?:()=>Readonly<{pid:number;nativeOrigin:string}>,retention?:NativeResultRetention): Promise<Readonly<{ close(): Promise<void> }>> {
+  _legacySelector?:unknown,retention?:NativeResultRetention): Promise<Readonly<{ close(): Promise<void> }>> {
   exactLoopback(origin, nativeUnavailable)
   if (process.platform !== "linux" || proof.length !== 32) nativeUnavailable()
   const secret = Buffer.from(proof), url = new URL(origin)
@@ -52,13 +52,9 @@ export async function listenNativeTransport(origin: string, proof: Uint8Array, b
       const input = exactJSON(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)), nativeUnavailable)
       if (!isLosslessNumber(input.formatVersion) || input.formatVersion.value !== "1") nativeUnavailable()
       let result: unknown = null
-      if(input.operation==="process-selector"){
+      if(input.operation==="host-capabilities"){
         closedObject(input,["formatVersion","operation"])
-        if(!processSelector)nativeUnavailable()
-        const selected=processSelector()
-        if(!Number.isSafeInteger(selected.pid)||selected.pid<=0||selected.pid>2147483647)nativeUnavailable()
-        exactLoopback(selected.nativeOrigin,nativeUnavailable)
-        result={pid:selected.pid,nativeOrigin:selected.nativeOrigin}
+        result={version:"2.2.5",protocol:"native-logical-host-v2"}
       } else if(input.operation==="execution-admission"){
         closedObject(input,["formatVersion","operation","requestJSON"])
         if(!initial||typeof input.requestJSON!=="string")nativeUnavailable()

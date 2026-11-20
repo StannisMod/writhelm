@@ -97,7 +97,7 @@ export class NativeInitialAdapter {
       const binding=await this.registry.inspect(e.nativeSessionId)
       let phase:"active-admission-restored"|"initial-held"="initial-held"
       if(binding?.scope==="assignment"&&binding.assignmentId===e.assignmentId&&binding.executionGeneration===e.executionGeneration&&
-        binding.bindingJSON===contextJSON(e.binding)&&binding.epoch===original.epoch){
+        binding.bindingJSON===contextJSON(e.binding)){
         try{
           const gate=await this.prepare({assignmentId:e.assignmentId,executionGeneration:e.executionGeneration,bindingJSON:binding.bindingJSON},e.intentId)
           if((await this.frame(gate)).active){await this.release(e.nativeSessionId);phase="active-admission-restored"}
@@ -170,7 +170,7 @@ export class NativeInitialAdapter {
     if(r.purpose==="resume"&&await this.cooperativeResume?.(r.sessionID,subject.bindingJSON)!==true)nativeUnavailable()
     if(subject.executionGeneration!=="0")nativeUnavailable()
     const receiver=await this.registry.inspect(r.sessionID)
-    if(receiver?.scope!=="assignment"||receiver.epoch!==r.epoch||receiver.assignmentId!==subject.assignmentId||
+    if(receiver?.scope!=="assignment"||receiver.assignmentId!==subject.assignmentId||
       receiver.executionGeneration!==subject.executionGeneration||receiver.bindingJSON!==subject.bindingJSON)nativeUnavailable()
     const deployment=await this.deployment.read("execution-profile",contextJSON(parse(r.profileJSON).key))
     if(deployment===undefined)nativeUnavailable()
@@ -185,7 +185,7 @@ export class NativeInitialAdapter {
     for(const row of originals){
       const value=parse(row.raw) as Original,e=parse(value.raw)
       if(e.nativeSessionId!==r.sessionID)continue
-      if(original||value.epoch!==r.epoch||value.profileJSON!==r.profileJSON||value.deploymentJSON!==deployment||
+      if(original||value.profileJSON!==r.profileJSON||value.deploymentJSON!==deployment||
         contextJSON(e.binding)!==subject.bindingJSON||e.assignmentId!==subject.assignmentId||e.executionGeneration!==subject.executionGeneration)nativeUnavailable()
       const witness=await this.witness(e.intentId)
       if(!witness||(witness.heldJSON===null&&r.purpose!=="bound-access"))nativeUnavailable()
@@ -219,7 +219,7 @@ export class NativeInitialAdapter {
     const after=await this.native.session.get({sessionID:r.sessionID})
     if(r.purpose==="resume"&&await this.cooperativeResume?.(r.sessionID,subject.bindingJSON)!==true)nativeUnavailable()
     if(this.closed||!same(after,info)||await this.deployment.read("execution-profile",contextJSON(parse(r.profileJSON).key))!==deployment)nativeUnavailable()
-    return {requestDigest:hash(requestJSON),epoch:receiver.epoch}
+    return {requestDigest:hash(requestJSON),epoch:r.epoch}
   }
   async admitPrompt(event:SessionPrompt){
     const gate=this.gates.get(event.sessionID);if(!gate||this.closed)nativeUnavailable()

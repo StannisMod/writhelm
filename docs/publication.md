@@ -1,5 +1,28 @@
 # Publication policy
 
+## P42 — Owner-requested preparation/lifecycle/error-handling source checkpoint
+
+The owner's 2026-11-20 instruction to commit the current state authorizes a local checkpoint of
+project preparation, logical lifecycle without OS-process identity, model4 reference validation and
+explicit approval-preparation errors. It does not authorize push or claim that the newly reported
+fresh-project UNAVAILABLE notification is fixed. Previously allowed source/test/contract paths remain
+in scope. These exact additional Writhelm-owned AGPL-3.0-only paths are authorized:
+
+```text
+adapters/opencode/generate-project-preparation-contracts.mjs
+adapters/opencode/src/project-preparation.ts
+adapters/opencode/src/project-check-preparation.ts
+adapters/opencode/src/project-check-executable.ts
+adapters/opencode/tests/project-preparation-client.ts
+adapters/opencode/tests/project-preparation.test.ts
+backend/server/src/test/kotlin/dev/writhelm/core/app/DispatchReferenceAdmissionTest.kt
+docs/contracts/project-preparation.md
+```
+
+Stage explicit files and inspect the complete staged diff. Private tasks, application requirements,
+session/history records, screenshots, credentials, installed state, toolchains/dependencies, local
+operational scripts and retained evidence remain excluded. Preserve upstream license notices.
+
 ## P41 — Owner-requested review-panel checkpoint and push
 
 The owner's 2026-11-20 commit and subsequent push instructions authorize the accumulated

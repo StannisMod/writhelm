@@ -7,7 +7,7 @@ import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { isLosslessNumber } from "lossless-json"
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { NativeRuntimeClient, NativeRuntimeReadHold, closedObject, nativeUnavailable, uuidPattern, type NativeSubject } from "./native-runtime-client.js"
-import { boundedWorkChannel, boundedPlanningKnowledgeChannel, boundedDelegationEnrollmentChannel, boundedDispatchAttemptChannel, boundedDispatchMaterializationChannel, LinuxWorkRequestCustody, type BoundWorkChannel, type NativeWorkCredentialResolver } from "./connected-tools.js"
+import { boundedWorkChannel, boundedPlanningKnowledgeChannel, boundedDelegationEnrollmentChannel, boundedDispatchAttemptChannel, boundedDispatchPlanChannel, boundedDispatchMaterializationChannel, LinuxWorkRequestCustody, type BoundWorkChannel, type NativeWorkCredentialResolver } from "./connected-tools.js"
 import { exactJSON } from "./strict-json.js"
 import { contextJSON } from "./native-context-codec.js"
 
@@ -95,7 +95,7 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
       "scope", "delegationId", "assignmentId", "executionGeneration", "bindingJSON"])
     if (!version(v.formatVersion) || v.kind !== "native-session-v1" || v.sessionID !== id || !session(id)
       || v.hostId !== this.#service.hostId || typeof v.epoch!=="string" || !/^[0-9a-f]{64}$/.test(v.epoch)
-      || v.scope!=="controller" && v.epoch!==this.#epoch && !inventoryPreviousAssignments || !uuidPattern.test(v.principalId)
+      || !uuidPattern.test(v.principalId)
       || !uuidPattern.test(v.credentialId) || typeof v.workRoot !== "string" || !path.isAbsolute(v.workRoot)
       || !["controller", "assignment"].includes(v.scope)) nativeUnavailable()
     if (v.scope === "controller" ? v.delegationId !== null || v.assignmentId !== null || v.executionGeneration !== null || v.bindingJSON !== null
@@ -136,11 +136,19 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const actual = await this.#ctx.session.get({ sessionID })
     if (actual.id !== sessionID || actual.revert || actual.location.directory !== value.workRoot
       || await fs.realpath(value.workRoot) !== value.workRoot) nativeUnavailable()
-    if(value.scope==="controller"){
+    if(value.scope==="assignment"){
+      const key=await this.credential(value.credentialId),identity=await this.#service.identity(key.token)
+      if(identity.scope!=="assignment"||identity.principalId!==value.principalId||
+        identity.assignmentId!==value.assignmentId||identity.executionGeneration!==value.executionGeneration||
+        identity.delegationId!==value.delegationId)nativeUnavailable()
+      const status=await this.#service.status(key.token,{assignmentId:value.assignmentId!,
+        executionGeneration:value.executionGeneration!,bindingJSON:value.bindingJSON!})
+      if(status.nativeHostId!==value.hostId||status.nativeSessionId!==sessionID||status.bindingJSON!==value.bindingJSON)nativeUnavailable()
+    }else{
       if(actual.parentID||actual.fork)nativeUnavailable()
       // The retained epoch is historical connection evidence, not the lifetime of a controller.
       // Reconnect the same session/key only under current canonical controller authority. Never
-      // apply this projection to assignment records or rewrite their execution epoch.
+      // rewrite historical records. Assignment reconnect separately checks its exact binding above.
       if(value.epoch!==this.#epoch && !this.#known.has(sessionID)){
         const key=await this.credential(value.credentialId),identity=await this.#service.identity(key.token)
         if(identity.scope!=="controller"||identity.controllerId!==this.#service.controllerId||
@@ -165,9 +173,7 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
       if (typeof id !== "string" || createHash("sha256").update(id).digest("hex") !== entry.keyDigest
         || await this.#custody.read("session", id) !== entry.raw) nativeUnavailable()
       const historical=this.metadata(entry.raw,id,true)
-      // Inventory is not adoption: old workers remain unbound, retained and denied by restore().
-      // Their recovery must not prevent the permanent planner identity from reconnecting.
-      if(historical.scope==="assignment"&&historical.epoch!==this.#epoch)continue
+      // Restore rechecks actual session/workspace and scoped current authority, not process epoch.
       if(!await this.restore(id))nativeUnavailable()
       if (this.managed(id)) assignments.push(id)
       if (assignments.length > 256) nativeUnavailable()
@@ -346,6 +352,13 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     await this.sourceIdentity(sessionID)
     return boundedDispatchAttemptChannel(this.#service.projectId,this.#serviceOrigin,key.token,this.#requests,
       JSON.stringify([this.#service.storeId,this.#service.projectId,this.#epoch,sessionID,"dispatch-attempt-v1"]))
+  }
+  async dispatchPlanChannel(sessionID:string):Promise<BoundWorkChannel>{
+    if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
+    const key=await this.verifiedCredential(sessionID)
+    await this.sourceIdentity(sessionID)
+    return boundedDispatchPlanChannel(this.#service.projectId,this.#serviceOrigin,key.token,this.#requests,
+      contextJSON([this.#service.storeId,this.#service.projectId,sessionID,"prepared-dispatch-plan-v1"]))
   }
   async dispatchMaterializationChannel(sessionID:string):Promise<BoundWorkChannel>{
     const binding=await this.inspect(sessionID)

@@ -171,3 +171,11 @@ accepted design change. The implementation status above is separate from operati
 
 Revision 5 records the owner's native-lifecycle/cooperative-scope clarification and instruction to
 record it and continue the minimum H1 journey, without a bash ban or containerization requirement.
+
+## EX-09 clarification — No process-attestation admission
+
+Owner approved on 2026-11-20. Phase admission checks current authority, exact inputs, native session,
+workspace, applied restrictions and required environment capabilities. Matching OS processes, their
+start times or executable digests is not an admission/binding condition. Environment compatibility
+must not become process identity or require rebinding after an ordinary restart. Uncertain effects
+and conflicting writers remain held under K-DISPATCH/K-RUN/K-PUBLISH.

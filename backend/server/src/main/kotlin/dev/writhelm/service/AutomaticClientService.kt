@@ -6,7 +6,6 @@ import dev.writhelm.core.codec.*
 import java.nio.file.*
 import java.nio.file.attribute.PosixFilePermissions
 import java.nio.channels.FileChannel
-import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -31,8 +30,8 @@ internal fun automaticClientProfile():LinuxAutomaticClientProfile {
         .also(LinuxAutomaticTestClient::validateProfile)
 }
 
-/** Explicit Linux normal-lifecycle adapter. A view never owns the store lifetime. Unknown stale
- * witnesses remain held: a free PID/lock is NOT abnormal writer fencing or permission to restart. */
+/** Linux installation-scoped capability control. A view never owns the store lifetime.
+ * Unavailable/legacy control remains held; no PID adoption or marker reset. */
 internal object LinuxAutomaticClientService {
     private fun marker(profile:LinuxAutomaticClientProfile)=profile.root.resolve("lifecycle/service-owner.json")
     private fun ready(profile:LinuxAutomaticClientProfile)=profile.root.resolve("lifecycle/service-ready.json")
@@ -52,26 +51,35 @@ internal object LinuxAutomaticClientService {
         }
         FileChannel.open(file.parent,StandardOpenOption.READ).use {it.force(true)}
     }
-    private fun witness(profile:LinuxAutomaticClientProfile,profileFile:Path=Path.of(requireNotNull(System.getenv("WRITHELM_TEST_CLIENT_PROFILE")))):Pair<ProcessHandle,ByteArray>{
+    private fun control(profile:LinuxAutomaticClientProfile,operation:String,
+        profileFile:Path=Path.of(requireNotNull(System.getenv("WRITHELM_TEST_CLIENT_PROFILE")))):ByteArray {
         val bytes=metadata(marker(profile))
-        val f=StrictJson.decode(bytes).fields("formatVersion","pid","started","profile")
-        require(f.getValue("formatVersion").long()==1L && f.getValue("profile").string()==
+        check((StrictJson.decode(bytes) as JObject).entries.getValue("formatVersion").long()==2L){
+            "Legacy service has no protected lifecycle control; process adoption is forbidden"
+        }
+        val f=StrictJson.decode(bytes).fields("formatVersion","origin","capability","generation","profile")
+        require(f.getValue("formatVersion").long()==2L && f.getValue("profile").string()==
             profileFile.toRealPath().toString())
-        val pid=f.getValue("pid").long();require(pid>0 && pid!=ProcessHandle.current().pid())
-        val process=ProcessHandle.of(pid).orElseThrow()
-        require(process.isAlive && process.info().startInstant().orElseThrow()==Instant.parse(f.getValue("started").string()))
-        require(Path.of("/proc/$pid/exe").toRealPath()==java())
-        val args=Files.readAllBytes(Path.of("/proc/$pid/cmdline")).toString(Charsets.UTF_8).split('\u0000')
-        require("dev.writhelm.service.AutomaticTestClientService" in args)
-        return process to bytes
+        val origin=HttpProfile(f.getValue("origin").string()).origin
+        java.net.http.HttpClient.newBuilder().followRedirects(java.net.http.HttpClient.Redirect.NEVER).build().use {http ->
+            val request=java.net.http.HttpRequest.newBuilder(java.net.URI("$origin/control/$operation"))
+                .timeout(java.time.Duration.ofSeconds(30))
+                .header("Authorization","Bearer "+f.getValue("capability").string())
+                .header("X-Writhelm-Generation",f.getValue("generation").string())
+                .POST(java.net.http.HttpRequest.BodyPublishers.noBody()).build()
+            val response=http.send(request,java.net.http.HttpResponse.BodyHandlers.ofInputStream())
+            val reply=response.body().use {it.readNBytes(4097)}
+            check(response.statusCode()==200 && reply.contentEquals(bytes)){"Installation control unavailable"}
+        }
+        return bytes
     }
     private fun readyForViews(profile:LinuxAutomaticClientProfile,profileFile:Path=Path.of(requireNotNull(System.getenv("WRITHELM_TEST_CLIENT_PROFILE")))):Boolean {
         if(!Files.exists(ready(profile),LinkOption.NOFOLLOW_LINKS))return false
-        return metadata(ready(profile)).contentEquals(witness(profile,profileFile).second)
+        return metadata(ready(profile)).contentEquals(control(profile,"ready",profileFile))
     }
     fun ensure(profile:LinuxAutomaticClientProfile){
         val marker=marker(profile)
-        if(Files.exists(marker,LinkOption.NOFOLLOW_LINKS))witness(profile)
+        if(Files.exists(marker,LinkOption.NOFOLLOW_LINKS))control(profile,"ready")
         else {
             check(!Files.exists(ready(profile),LinkOption.NOFOLLOW_LINKS)){"Unreconciled service readiness witness"}
             check(!LinuxAutomaticTestClient.discover(profile)){"Existing foreground service requires its original owner's normal stop"}
@@ -95,7 +103,7 @@ internal object LinuxAutomaticClientService {
         }
         val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(90)
         while(System.nanoTime()<deadline){
-            try{if(readyForViews(profile)&&LinuxAutomaticTestClient.discover(profile)){witness(profile);return}}
+            try{if(readyForViews(profile)&&LinuxAutomaticTestClient.discover(profile))return}
             catch(_:Exception){/* no UI/fallback while authenticated readiness is incomplete */}
             Thread.sleep(100)
         }
@@ -107,37 +115,60 @@ internal object LinuxAutomaticClientService {
         // Only an authenticated READY service can enter normal stop. Unknown startup/crash state
         // is not repaired by guessing at a PID or deleting a marker/native registration.
         check(readyForViews(profile,profileFile)&&discover()){"Service is not ready for normal stop"}
-        val (process,bytes)=witness(profile,profileFile)
-        check(Files.readAllBytes(marker(profile)).contentEquals(bytes))
-        check(process.destroy()){ "Normal service stop refused" }
-        process.onExit().get(30,TimeUnit.SECONDS)
+        control(profile,"stop",profileFile)
         check(!Files.exists(marker(profile),LinkOption.NOFOLLOW_LINKS) && !Files.exists(ready(profile),LinkOption.NOFOLLOW_LINKS) &&
             !Files.exists(profile.root.resolve("state/opencode/service.json"),LinkOption.NOFOLLOW_LINKS)){"Normal service stop remains held"}
     }
     fun run(profile:LinuxAutomaticClientProfile){
         val marker=marker(profile);LinuxConnectedCustody(marker.parent)
         check(!Files.exists(ready(profile),LinkOption.NOFOLLOW_LINKS)){"Unreconciled readiness witness"}
-        val self=ProcessHandle.current()
-        val bytes=StrictJson.encode(obj("formatVersion" to num(1),"pid" to JNumber(self.pid()),
-            "started" to str(self.info().startInstant().orElseThrow().toString()),
+        val server=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),8)
+        val capability=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+            ByteArray(32).also {java.security.SecureRandom().nextBytes(it)})
+        val generation=java.util.UUID.randomUUID().toString()
+        val bytes=StrictJson.encode(obj("formatVersion" to num(2),
+            "origin" to str("http://127.0.0.1:${server.address.port}"),
+            "capability" to str(capability),"generation" to str(generation),
             "profile" to str(Path.of(requireNotNull(System.getenv("WRITHELM_TEST_CLIENT_PROFILE"))).toRealPath().toString())))
         retain(marker,bytes)
         // Startup failure deliberately preserves the original witness for explicit reconciliation.
         val client=LinuxAutomaticTestClient.start(profile)
+        val stopped=CountDownLatch(1)
+        val closing=java.util.concurrent.atomic.AtomicBoolean(false)
+        val cleanup={
+            if(closing.compareAndSet(false,true)){
+                client.close()
+                check(metadata(marker).contentEquals(bytes))
+                check(metadata(ready(profile)).contentEquals(bytes))
+                Files.delete(ready(profile));Files.delete(marker)
+                FileChannel.open(marker.parent,StandardOpenOption.READ).use {it.force(true)}
+            }
+        }
         Runtime.getRuntime().addShutdownHook(Thread({
             try{
-                client.close()
-                check(Files.readAllBytes(marker).contentEquals(bytes))
-                if(Files.exists(ready(profile),LinkOption.NOFOLLOW_LINKS)){
-                    check(metadata(ready(profile)).contentEquals(bytes));Files.delete(ready(profile))
-                }
-                Files.delete(marker) // only this process's exact known normal-lifetime witness
-                FileChannel.open(marker.parent,StandardOpenOption.READ).use {it.force(true)}
+                cleanup()
             }catch(_:Exception){System.err.println("Writhelm service shutdown held; original ownership witness retained")}
         },"writhelm-background-service-stop"))
         // Publish normal readiness only AFTER the owned-runtime shutdown hook is installed.
         retain(ready(profile),bytes)
-        CountDownLatch(1).await()
+        server.createContext("/control/"){exchange ->
+            exchange.use {e ->
+                val authenticated=java.security.MessageDigest.isEqual(
+                    (e.requestHeaders.getFirst("Authorization")?:"").toByteArray(),("Bearer "+capability).toByteArray()) &&
+                    e.requestHeaders.getFirst("X-Writhelm-Generation")==generation
+                val operation=e.requestURI.toString()
+                if(!authenticated || e.requestMethod!="POST" || operation !in setOf("/control/ready","/control/stop")){
+                    e.sendResponseHeaders(403,-1)
+                }else try{
+                    if(operation=="/control/stop")cleanup() else check(!closing.get())
+                    e.sendResponseHeaders(200,bytes.size.toLong());e.responseBody.write(bytes)
+                    if(operation=="/control/stop")stopped.countDown()
+                }catch(_:Exception){e.sendResponseHeaders(503,-1)}
+            }
+        }
+        server.start()
+        stopped.await()
+        server.stop(1)
     }
 }
 

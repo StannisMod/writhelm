@@ -34,7 +34,8 @@ internal class NativeContextFacts(private val delegate: H1RuntimeFacts,private v
         workRequire(request.key.controllerId==execution.controllerId && uuid(p.getValue("locatorId"))==cut.retainedLocatorId &&
             s.getValue("scope").string()=="controller" && uuid(s.getValue("storeId"))==state.storeId && uuid(s.getValue("projectId"))==command.projectId &&
             uuid(s.getValue("controllerId"))==execution.controllerId && uuid(s.getValue("hostId"))==execution.nativeHostId &&
-            s.getValue("sessionID").string()==execution.nativeSessionId && s.getValue("epoch").string()==epoch &&
+            s.getValue("sessionID").string()==execution.nativeSessionId &&
+            s.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) &&
             s.getValue("assignmentId")===JNull && s.getValue("executionGeneration")===JNull && s.getValue("bindingJSON")===JNull,WorkProblem.INVALID_BINDING)
         val key=identityCodec.decodeKey(WorkFamily.PROFILES,p.getValue("profileJSON").string().toByteArray(Charsets.UTF_8)) as WorkKey.Profile
         workRequire(key==request.data.profile,WorkProblem.INVALID_SUBJECT)
@@ -57,7 +58,8 @@ internal class NativeContextFacts(private val delegate: H1RuntimeFacts,private v
             uuid(scope.getValue("storeId"))==state.storeId && uuid(scope.getValue("projectId"))==command.projectId &&
             uuid(scope.getValue("controllerId"))==assignment.intendedExecution.controllerId &&
             uuid(scope.getValue("hostId"))==binding.execution.nativeHostId && scope.getValue("sessionID").string()==binding.execution.nativeSessionId &&
-            scope.getValue("epoch").string()==epoch && uuid(scope.getValue("assignmentId"))==cut.assignment.assignmentId &&
+            scope.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) &&
+            uuid(scope.getValue("assignmentId"))==cut.assignment.assignmentId &&
             scope.getValue("executionGeneration").string()==cut.assignment.generation.toString() &&
             identityCodec.decodeReference(scope.getValue("bindingJSON").string().toByteArray(Charsets.UTF_8))==assignment.binding,WorkProblem.INVALID_BINDING)
         val profileKey=identityCodec.decodeKey(WorkFamily.PROFILES,proof.getValue("profileJSON").string().toByteArray(Charsets.UTF_8))

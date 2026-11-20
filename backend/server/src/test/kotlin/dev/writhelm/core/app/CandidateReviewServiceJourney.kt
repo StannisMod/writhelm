@@ -64,16 +64,13 @@ internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
     val transportPort=ServerSocket(0,1,InetAddress.getByName("127.0.0.1")).use {it.localPort}
     val transportOrigin="http://127.0.0.1:$transportPort";val transportProof=ByteArray(32){63}
     val nativeControl=HttpConnectedNativeControl(transportOrigin,transportProof)
-    val pin=PinnedNativeExecutable("synthetic-jvm-profile",Digest.of(Files.readAllBytes(Path.of("/proc/self/exe"))))
-    val pid=ProcessHandle.current().pid();val stat=Files.readString(Path.of("/proc/self/stat"))
-    val processStart=stat.substring(stat.lastIndexOf(')')+1).trim().split(Regex("\\s+"))[19]
-    val boot=Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).trim()
-    val epoch=Digest.of("[\"native-linux-process-v1\",\"${pin.digest.hex}\",\"$boot\",$pid,\"$processStart\",\"$origin\"]".toByteArray()).hex
+    val pin=PinnedNativeExecutable("synthetic-jvm-profile",Digest.of("synthetic protocol capability".toByteArray()))
+    val epoch=Digest.of("synthetic logical host".toByteArray()).hex
     val configuration=Digest.of("SYNTHETIC qualification configuration; no production registration".toByteArray())
     var runtimeAvailable=true
     val qualification=ControllerPhaseAdmission(project,
         ControllerProfileEnvironment(project,f.controller,f.intended.nativeHostId,epoch,
-            {if(runtimeAvailable)LinuxNativeProcessObserver.observe(pid,origin,epoch,pin) else null},{configuration},
+            {if(runtimeAvailable)ObservedNativeProcess(pin.version,pin.digest,epoch) else null},{configuration},
             NativeExecutionProbe {state,subject,purpose-> // explicit synthetic observer; never production evidence
                 val a=state.work.getValue(project).assignment(subject.assignmentId)
                 a.executionGeneration==subject.generation && a.execution!=null && purpose in setOf("access","bound-access","retention","start")

@@ -25,7 +25,7 @@ internal fun WorkState.readBody(selector: WorkRead.Body): Utf8Content {
 /** Exact derived selectors only; APP must filter every row before pagination and reauthorize every
  * cursor page. This does not implement APP's protected snapshot/cursor lifecycle. */
 internal fun WorkState.listSelectors(family: WorkFamily,taskId: UUID?): List<WorkRead.Exact> {
-    workRequire(family in setOf(WorkFamily.TASK_HEADS,WorkFamily.ASSIGNMENTS,WorkFamily.RESULTS,
+    workRequire(family in setOf(WorkFamily.TASK_HEADS,WorkFamily.TASK_REVISIONS,WorkFamily.PROFILES,WorkFamily.ASSIGNMENTS,WorkFamily.RESULTS,
         WorkFamily.VERIFICATION_REPORTS,WorkFamily.ACCEPTANCES,WorkFamily.INTEGRATIONS,WorkFamily.CONTROLLER_CONTINUATIONS,
         WorkFamily.ASSIGNMENT_REPLACEMENTS,WorkFamily.CONDITIONS,WorkFamily.CONDITION_CONFIRMATIONS,WorkFamily.CONTINUATIONS),WorkProblem.INVALID_SUBJECT)
     return records.values.asSequence().filter { it.identity.family==family }

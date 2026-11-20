@@ -133,3 +133,13 @@ active authority, weaker evidence applicability or new live/host checkpoint perm
 
 Revision 4 records owner approval with “Согласовано” of engine-mediated connected-work continuation
 and its H1 checks. This is a requirement, not implemented synchronization or qualified native delivery.
+
+## DP-10 — Native binding without OS-process identity
+
+Owner approved on 2026-11-20. Binding identifies the canonical assignment, execution generation,
+native session, workspace and current scoped authority, not the native host's OS-process incarnation.
+A host restart alone does not invalidate binding. Reconnection checks the exact session/workspace,
+current execution authority and uncertain external effects before new actions; blind create/start
+remains prohibited. Adapter transport authenticates scoped capabilities and observes required
+functionality, not PID, boot ID, process start ticks or executable attestation. Historical process-derived
+facts grant no current authority. This supersedes process-incarnation admission, not writer fencing.

@@ -100,8 +100,7 @@ internal class LinuxNativeRuntimeEnvironment(private val nativeOrigin:String,pri
         require(f.getValue("url").string()==nativeOrigin)
         val authorization="Basic "+Base64.getEncoder().encodeToString(("opencode:"+f.getValue("password").string()).toByteArray())
         val info=(StrictJson.decode(get("/api/info",authorization)) as JObject).entries
-        val pid=info.getValue("pid").long();require(info.getValue("version").string()==pin.version)
-        require(LinuxNativeProcessObserver.observe(pid,nativeOrigin,epoch,pin)!=null)
+        require(info.getValue("version").string()==pin.version)
         val config=get("/api/config?location%5Bdirectory%5D="+URLEncoder.encode(sourceRoot.toString(),Charsets.UTF_8),authorization)
         val agents=get("/api/agent",authorization)
         val limits=JsonLimits(bytes=2*1024*1024,stringBytes=1024*1024,collection=65536,tokens=200000)
@@ -123,7 +122,8 @@ internal class LinuxNativeRuntimeEnvironment(private val nativeOrigin:String,pri
             "source" to str(sourceRoot.toString()),"sourceIdentity" to str(Files.readAttributes(gitRoot,java.nio.file.attribute.BasicFileAttributes::class.java).fileKey().toString()),
             "worktreeParent" to str(layout.worktreeParent.toString()),"worktreeIdentity" to str(Files.readAttributes(layout.worktreeParent,java.nio.file.attribute.BasicFileAttributes::class.java).fileKey().toString()),
             "storageName" to str(storage.name()),"storageType" to str(storage.type()))
-        require(LinuxNativeProcessObserver.observe(pid,nativeOrigin,epoch,pin)!=null)
+        val after=(StrictJson.decode(get("/api/info",authorization)) as JObject).entries
+        require(after.getValue("version").string()==pin.version)
         Digest.of(StrictJson.encode(observed,2*1024*1024))
     }catch(_:Exception){null}}
     override fun close(){http.close()}

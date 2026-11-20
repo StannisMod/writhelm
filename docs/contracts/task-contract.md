@@ -4,6 +4,8 @@ Contract K-TASK, revision 6. Status: original decisions, practical-control, conn
 state-changing planner acceptance of an exact result. No task API implementation/pilot is claimed.
 Governing scope: [K-HARNESS revision 8](agent-workflow.md), accepted D9/D10/D11/D12/D15 and
 WH-09/10/17/19. Existing snapshot/withdrawal/authority laws remain binding.
+Ordinary project/base/settings acquisition and connected preparation follow
+[K-PREPARE revision 1](project-preparation.md); it grants no implementation launch authority.
 
 ## TASK-01 — Stable identity, immutable revisions
 

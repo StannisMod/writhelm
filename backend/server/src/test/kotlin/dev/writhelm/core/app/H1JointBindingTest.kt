@@ -571,7 +571,8 @@ class H1JointBindingTest {
                 expectedHead=WorkGitOid(automaticHead.algorithm,automaticHead.hex),
                 assessment=workSource(next.materialization))
             val automaticBytes=DispatchClosureCommandCodec().encode(automatic)
-            val automaticReply=assertIs<CommandResult.Settled>(app.execute(plannerToken,automaticBytes))
+            val automaticRaw=app.execute(plannerToken,automaticBytes)
+            val automaticReply=assertIs<CommandResult.Settled>(automaticRaw,(automaticRaw as? CommandResult.Refused)?.problem?.name)
             assertIs<LogicalOutcome.Success>(automaticReply.receipt.outcome)
             assertEquals(setOf("dispatch-closures","input-manifests"),automaticReply.receipt.writes.map { it.record.family }.toSet())
             assertTrue(assertIs<CommandResult.Settled>(app.execute(plannerToken,automaticBytes)).commandReplayed)
@@ -890,22 +891,6 @@ class H1JointBindingTest {
             f.key(plannerKey) { key -> assertNull(Auth2Policy(restricted.authority,restricted.projection).authorizeWork(key,call)) }
         }
     }
-    @Test fun linuxPeerProcessObservationChecksActualExecutableAndIncarnation() {
-        val pid=ProcessHandle.current().pid();val origin="http://127.0.0.1:43217"
-        val executable=Digest.of(java.nio.file.Files.readAllBytes(java.nio.file.Path.of("/proc/self/exe")))
-        val stat=java.nio.file.Files.readString(java.nio.file.Path.of("/proc/self/stat"))
-        val start=stat.substring(stat.lastIndexOf(')')+1).trim().split(Regex("\\s+"))[19]
-        val boot=java.nio.file.Files.readString(java.nio.file.Path.of("/proc/sys/kernel/random/boot_id")).trim()
-        // Independent compact JSON oracle matching the existing native host's JSON.stringify array.
-        val epoch=Digest.of("[\"native-linux-process-v1\",\"${executable.hex}\",\"$boot\",$pid,\"$start\",\"$origin\"]".toByteArray()).hex
-        val pin=PinnedNativeExecutable("test-jvm",executable)
-        assertEquals(ObservedNativeProcess("test-jvm",executable,epoch),LinuxNativeProcessObserver.observe(pid,origin,epoch,pin))
-        assertNull(LinuxNativeProcessObserver.observe(pid,origin,"0".repeat(64),pin))
-        assertNull(LinuxNativeProcessObserver.observe(pid,origin,epoch,pin.copy(digest=Digest.of("other".toByteArray()))))
-        assertNull(LinuxNativeProcessObserver.observe(pid,"http://localhost:43217",epoch,pin))
-        assertNull(LinuxNativeProcessObserver.observe(Int.MAX_VALUE.toLong(),origin,epoch,pin))
-        // This is the real test JVM, not the OpenCode process or evidence of native qualification.
-    }
     @Test fun registeredProfileRequiresLiveExactSubjectAndProtectedRetainedCheckArtifacts() {
         val f=JointFixture();val work=f.base.work.getValue(project)
         val root=java.nio.file.Files.createTempDirectory("writhelm-profile-evidence-")
@@ -1143,6 +1128,10 @@ class H1JointBindingTest {
         val transport=NativeResultDiffTransportProof(NativeResultDiffRawControl { _,_,_->host },"a".repeat(64))
         assertEquals(expected,transport.observe(f.base,command))
         host=frame(JObject(job.entries+("epoch" to str("b".repeat(64)))))
+        assertEquals(expected,transport.observe(f.base,command),"Historical host epoch is not result authority")
+        host=frame(JObject(job.entries+("epoch" to str("malformed"))))
+        assertNull(transport.observe(f.base,command))
+        host=frame(JObject(job.entries+("assignmentId" to uuid(id(9999)))))
         assertNull(transport.observe(f.base,command))
         host=null;assertNull(transport.observe(f.base,command))
         var proof:NativeResultDiffProof?=expected;var calls=0

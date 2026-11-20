@@ -12,19 +12,34 @@ import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import kotlin.test.*
 
-/** Known disposable child; native discovery is explicitly mocked. Process identity, normal signal,
- * readiness/ownership checks and its own shutdown cleanup are real. No live stand/crash experiment. */
+/** Disposable protected-control peer; native discovery is mocked, no process identity is used. */
 object SystemGitStopChild {
     @JvmStatic fun main(args:Array<String>){
         val root=Path.of(args[1]);val profile=Path.of(args[2])
-        val self=ProcessHandle.current()
-        val raw=StrictJson.encode(obj("formatVersion" to num(1),"pid" to JNumber(self.pid()),
-            "started" to str(self.info().startInstant().orElseThrow().toString()),"profile" to str(profile.toRealPath().toString())))
+        val server=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),8)
+        val token=java.util.UUID.randomUUID().toString();val generation=java.util.UUID.randomUUID().toString()
+        val raw=StrictJson.encode(obj("formatVersion" to num(2),
+            "origin" to str("http://127.0.0.1:${server.address.port}"),"capability" to str(token),
+            "generation" to str(generation),"profile" to str(profile.toRealPath().toString())))
         val owner=root.resolve("lifecycle/service-owner.json");val ready=root.resolve("lifecycle/service-ready.json")
         Files.write(owner,raw);Files.write(ready,raw)
         for(file in listOf(owner,ready))Files.setPosixFilePermissions(file,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
-        Runtime.getRuntime().addShutdownHook(Thread({Files.delete(ready);Files.delete(owner)}))
-        println("ready");System.out.flush();CountDownLatch(1).await()
+        val stopped=CountDownLatch(1)
+        server.createContext("/control/"){e ->
+            e.use {
+                if(e.requestHeaders.getFirst("Authorization")!="Bearer $token" ||
+                    e.requestHeaders.getFirst("X-Writhelm-Generation")!=generation){
+                    e.sendResponseHeaders(403,-1)
+                }else{
+                    val stop=e.requestURI.path=="/control/stop"
+                    if(stop){Files.delete(ready);Files.delete(owner)}
+                    e.sendResponseHeaders(200,raw.size.toLong());e.responseBody.write(raw)
+                    if(stop)stopped.countDown()
+                }
+            }
+        }
+        server.start()
+        println("ready");System.out.flush();stopped.await();server.stop(0)
     }
 }
 @EnabledOnOs(OS.LINUX)
@@ -50,6 +65,25 @@ class SystemGitLifecycleTest {
                 val profile=LinuxAutomaticClientProfile(root,root,java,d,java,d,git,d,emptyMap())
                 assertFails { LinuxAutomaticClientService.stop(profile,descriptor){false} }
                 assertTrue(child.isAlive)
+                val owner=root.resolve("lifecycle/service-owner.json");val ready=root.resolve("lifecycle/service-ready.json")
+                val original=Files.readAllBytes(owner)
+                val fields=(StrictJson.decode(original) as JObject).entries
+                assertFalse(fields.keys.any {it in setOf("pid","started","bootId","executable")})
+                for(field in listOf("capability","generation")){
+                    val wrong=StrictJson.encode(JObject(fields+(field to str("wrong"))))
+                    Files.write(owner,wrong);Files.write(ready,wrong)
+                    try{
+                        assertFails { LinuxAutomaticClientService.stop(profile,descriptor){true} }
+                        assertTrue(child.isAlive,"Wrong scoped authority must not stop another service")
+                    }finally{Files.write(owner,original);Files.write(ready,original)}
+                }
+                val legacy=StrictJson.encode(obj("formatVersion" to num(1),"pid" to num(1),
+                    "started" to str("not an admission input"),"profile" to str(descriptor.toString())))
+                Files.write(owner,legacy);Files.write(ready,legacy)
+                try{
+                    assertFails { LinuxAutomaticClientService.stop(profile,descriptor){true} }
+                    assertTrue(child.isAlive,"Legacy metadata must never authorize a PID fallback")
+                }finally{Files.write(owner,original);Files.write(ready,original)}
                 LinuxAutomaticClientService.stop(profile,descriptor){true}
                 assertTrue(child.waitFor(5,TimeUnit.SECONDS))
                 assertFalse(Files.exists(root.resolve("lifecycle/service-owner.json")))

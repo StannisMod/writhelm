@@ -99,7 +99,8 @@ internal class LinuxRuntimeQualificationRegistry(val root:Path) {
 }
 
 /** Independent current observation ports are supplied by trusted service startup, not catalogue
- * fields. Process incarnation and effective configuration are recaptured at each affected boundary. */
+ * fields. Authenticated logical-host availability and effective configuration are checked at boundaries.
+ * Legacy epoch/digest field names carry connection/protocol observations, not OS-process identity. */
 internal class ControllerProfileEnvironment(private val project:UUID,private val controller:UUID,private val host:UUID,
     private val epoch:String,private val process:()->ObservedNativeProcess?,private val configuration:()->Digest?,
     private val native:NativeExecutionProbe=NativeExecutionProbe {_,_,_->false}):CurrentProfileEnvironment {
@@ -112,7 +113,7 @@ internal class ControllerProfileEnvironment(private val project:UUID,private val
             else NativeExecutionAdmission.expected(state,command)
         }
     }catch(_:Exception){null}
-    /** Passive preparation needs a current connected process and matching host/controller, not
+    /** Passive preparation needs a current authenticated connection and matching host/controller, not
      * inference configuration or historical execution/retention campaigns. */
     fun preparation(state:H1BoundState,subject:WAssignmentSubject):Boolean = try {
         val work=state.work.getValue(project)

@@ -18,7 +18,7 @@ const uuid = text(36).check(Schema.isPattern(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{
 const digest = text(64).check(Schema.isPattern(/^[0-9a-f]{64}$/))
 export const WorkFamilies = ["task-heads", "task-revisions", "assignments", "assignment-replacements", "plans", "profiles", "conditions", "condition-confirmations", "continuations", "memory", "controller-continuations", "results", "verification-plans", "verification-reports", "evidence", "dispositions", "acceptances", "integration-intents", "integrations", "checkpoints", "retrospectives", "deliveries", "claims", "recoveries"] as const
 // Closed read2 listing registry, deliberately narrower than the exact-record registry.
-export const WorkListFamilies = ["task-heads", "assignments", "results", "verification-reports", "acceptances", "integrations", "controller-continuations", "assignment-replacements", "conditions", "condition-confirmations", "continuations"] as const
+export const WorkListFamilies = ["task-heads", "task-revisions", "profiles", "assignments", "results", "verification-reports", "acceptances", "integrations", "controller-continuations", "assignment-replacements", "conditions", "condition-confirmations", "continuations"] as const
 export type WorkFamily = typeof WorkFamilies[number]
 const workFamily = Schema.Literals(WorkFamilies)
 export const Session = Schema.Struct({ key: text(256), id: text(256), server: text(256), directory: text(4096), projectRoot: text(4096) })

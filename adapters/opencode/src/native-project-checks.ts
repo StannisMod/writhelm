@@ -10,14 +10,19 @@ import { closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-c
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
 import type { CandidateTestRequest, CandidateTestOutcome } from "./native-result-retention.js"
+import {observeCheckExecutable,type CheckCompatibility} from "./project-check-executable.js"
 
-export type ProjectCheckProfile=Readonly<{formatVersion:1;platform:"linux";nativeProjectId:string;sourceRoot:string;worktreeParent:string;
-  envExecutable:Readonly<{path:string;sha256:string}>;checks:readonly Readonly<{id:string;executable:Readonly<{path:string;sha256:string}>;
+type CheckExecutable=Readonly<{path:string;sha256:string;compatibility?:CheckCompatibility}>
+export type ProjectCheckProfile=Readonly<{formatVersion:1|2;platform:"linux";nativeProjectId:string;sourceRoot:string;worktreeParent:string;
+  envExecutable:CheckExecutable;checks:readonly Readonly<{id:string;executable:CheckExecutable;
     args:readonly string[];environment:Readonly<Record<string,string>>;timeoutMillis:number;outputBytes:number}>[]}>
 const hash=(raw:string|Buffer)=>createHash("sha256").update(raw).digest("hex")
 const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'"
 export function decodeProjectCheckProfile(raw:string):ProjectCheckProfile {
   const value=closedObject(exactJSON(raw,nativeUnavailable),["formatVersion","platform","nativeProjectId","sourceRoot","worktreeParent","envExecutable","checks"])
+  if(!["1","2"].includes(value.formatVersion?.value)||value.platform!=="linux"||
+    typeof value.nativeProjectId!=="string"||!value.nativeProjectId||
+    [value.sourceRoot,value.worktreeParent].some(v=>typeof v!=="string"||!path.isAbsolute(v)))nativeUnavailable()
   // lossless-json invokes onDuplicateKey only for unequal values. Protected execution policy
   // rejects equal duplicates too. JSON syntax/escapes have already been validated above.
   const objects:Array<Set<string>|null>=[]
@@ -35,11 +40,17 @@ export function decodeProjectCheckProfile(raw:string):ProjectCheckProfile {
     else if(raw[i]==="[")objects.push(null)
     else if(raw[i]==="}"||raw[i]==="]")objects.pop()
   }
-  closedObject(value.envExecutable,["path","sha256"])
+  const executable=(pin:any)=>{
+    const compatible=value.formatVersion?.value==="2"&&pin?.compatibility!==undefined
+    closedObject(pin,compatible?["path","sha256","compatibility"]:["path","sha256"])
+    if(typeof pin.path!=="string"||!path.isAbsolute(pin.path)||typeof pin.sha256!=="string"||!/^[a-f0-9]{64}$/.test(pin.sha256))nativeUnavailable()
+    if(compatible&&!["linux-env-v1","linux-node-test-v1","linux-python-unittest-v1","linux-npm-v1"].includes(pin.compatibility))nativeUnavailable()
+  }
+  executable(value.envExecutable)
   if(!Array.isArray(value.checks))nativeUnavailable()
   for(const item of value.checks){
     const check=closedObject(item,["id","executable","args","environment","timeoutMillis","outputBytes"])
-    closedObject(check.executable,["path","sha256"])
+    executable(check.executable)
     if(typeof check.id!=="string"||!check.id.length||check.id.length>128||!Array.isArray(check.args)||check.args.some(arg=>typeof arg!=="string")||
       !check.environment||typeof check.environment!=="object"||Array.isArray(check.environment)||Object.values(check.environment).some(v=>typeof v!=="string"))nativeUnavailable()
   }
@@ -64,10 +75,14 @@ export class NativeProjectChecks {
     private readonly authorize:(request:CandidateTestRequest,signal:AbortSignal)=>Promise<boolean>){
     this.profile=decodeProjectCheckProfile(JSON.stringify(profile))
   }
-  private async pin(pin:Readonly<{path:string;sha256:string}>){
-    if(!path.isAbsolute(pin.path)||!/^[a-f0-9]{64}$/.test(pin.sha256)||await fs.realpath(pin.path)!==pin.path)nativeUnavailable()
-    const stat=await fs.lstat(pin.path)
-    if(!stat.isFile()||stat.size>128*1024*1024||stat.mode&0o022||hash(await fs.readFile(pin.path))!==pin.sha256)nativeUnavailable()
+  private async pin(pin:CheckExecutable,signal:AbortSignal){
+    if(!path.isAbsolute(pin.path)||!/^[a-f0-9]{64}$/.test(pin.sha256))nativeUnavailable()
+    const real=await fs.realpath(pin.path)
+    if(!(this.profile.formatVersion===2&&pin.compatibility)&&real!==pin.path)nativeUnavailable()
+    const stat=await fs.lstat(real)
+    if(!stat.isFile()||stat.size>128*1024*1024||stat.mode&0o022)nativeUnavailable()
+    if(this.profile.formatVersion===2&&pin.compatibility)await observeCheckExecutable(pin.path,pin.compatibility,signal)
+    else if(hash(await fs.readFile(pin.path))!==pin.sha256)nativeUnavailable()
   }
   /** Called even for cached test receipts. A changed/missing execution profile cannot inherit
    * a pass recorded under another invocation or bypass its original runner custody. */
@@ -81,7 +96,7 @@ export class NativeProjectChecks {
     const unavailable=(output:string):CandidateTestOutcome=>({outcome:"unavailable",output})
     const unknown=(output:string):CandidateTestOutcome=>({outcome:"unknown",output})
     const p=this.profile
-    if(process.platform!=="linux"||p.platform!=="linux"||p.formatVersion!==1)return unavailable("Unqualified project-check platform")
+    if(process.platform!=="linux"||p.platform!=="linux"||![1,2].includes(p.formatVersion))return unavailable("Unqualified project-check platform")
     if(request.command.length!==2||request.command[0]!=="project-check-v1")return unavailable("Unsupported project-check selector")
     if(!uuidPattern.test(request.runId)||!Array.isArray(p.checks)||p.checks.length>128||new Set(p.checks.map(c=>c.id)).size!==p.checks.length)nativeUnavailable()
     const check=p.checks.find(c=>c.id===request.command[1])
@@ -95,7 +110,16 @@ export class NativeProjectChecks {
     await this.custody.requireOutside(p.sourceRoot);await this.custody.requireOutside(p.worktreeParent)
     const parent=await fs.lstat(p.worktreeParent)
     if(!parent.isDirectory()||parent.uid!==process.getuid!()||parent.mode&0o022)nativeUnavailable()
-    await this.pin(p.envExecutable);await this.pin(check.executable)
+    await this.pin(p.envExecutable,signal);await this.pin(check.executable,signal)
+    const retainToolchain=async()=>{if(p.formatVersion===2){
+      // Actual invocation provenance is distinct from a policy's historical discovery digests.
+      // A replay cannot relabel a different toolchain as the original native job.
+      const toolchain=await Promise.all([p.envExecutable,check.executable].map(async executable=>({
+        path:executable.path,realPath:await fs.realpath(executable.path),sha256:hash(await fs.readFile(executable.path)),
+      })))
+      await this.custody.retain("project-check-toolchain",request.runId,JSON.stringify(toolchain))
+    }}
+    await retainToolchain()
     const snapshot={...base,...request.candidate,retainedLocatorId:request.runId}
     const directory=path.join(p.worktreeParent,`check-${request.runId}`),outputRoot=path.join(p.worktreeParent,`output-${request.runId}`)
     const original=JSON.stringify({request,base,profile:p}),digest=hash(original)
@@ -138,7 +162,8 @@ export class NativeProjectChecks {
     const dispatched=await this.custody.read("project-check-dispatch",request.runId)
     if(dispatched!==undefined&&dispatched!==original)nativeUnavailable()
     if(dispatched===undefined){
-      await authority();await this.pin(p.envExecutable);await this.pin(check.executable)
+      await authority();await this.pin(p.envExecutable,signal);await this.pin(check.executable,signal)
+      await retainToolchain()
       if(await this.custody.retain("project-check-dispatch",request.runId,original)){
         try{
           const job=await this.native.shell.create({location:{directory:p.sourceRoot},cwd:directory,command,timeout:check.timeoutMillis,metadata},{signal})

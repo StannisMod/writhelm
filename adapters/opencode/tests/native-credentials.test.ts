@@ -112,7 +112,7 @@ test("real local credential transport with MOCK service policy/native session: p
     assert.equal(await reopened.resolve(actual), undefined)
     location = work
     const newIncarnation = new NativeCredentialRegistry(ctx, custody, service, origin, requests, "b".repeat(64))
-    assert.equal(await newIncarnation.resolve(actual), undefined) // no silent epoch adoption
+    assert.equal((await newIncarnation.resolve(actual))?.scope,"assignment") // exact binding/current authority, not process epoch
     await registry.prepare(id, other)
     await registry.bind("ses_controller", other, work)
     const originalController=await custody.read("session","ses_controller")
@@ -122,10 +122,10 @@ test("real local credential transport with MOCK service policy/native session: p
     assert.equal(resumed?.scope,"controller");assert.equal(resumed?.epoch,"b".repeat(64))
     assert.equal(await custody.read("session","ses_controller"),originalController) // historical epoch is not rewritten
     assert.equal((await custody.scan("controller-connection")).length,1)
-    assert.deepEqual(await controllerAfterRestart.restoreAll(),[])
+    assert.deepEqual(await controllerAfterRestart.restoreAll(),["ses_fixture"])
     assert.equal(controllerAfterRestart.bound("ses_controller"),true)
-    assert.equal(controllerAfterRestart.bound("ses_fixture"),false)
-    await assert.rejects(controllerAfterRestart.inspect("ses_fixture")) // worker epoch is still strict
+    assert.equal(controllerAfterRestart.bound("ses_fixture"),true)
+    assert.equal((await controllerAfterRestart.inspect("ses_fixture"))?.epoch,"a".repeat(64),"Historical operation namespace is retained, not admission")
     for(const failure of ["principal","revocation","location"]){
       principal=failure==="principal"?other:id;deny=failure==="revocation";location=failure==="location"?area:work
       const refused=new NativeCredentialRegistry(ctx,custody,service,origin,requests,"c".repeat(64))
@@ -192,12 +192,16 @@ test("real local credential transport with MOCK service policy/native session: p
     try {
       const selector = (auth: string, extra = {}) => fetch(nativeOrigin + "/native/v1", { method: "POST",
         headers: { "Content-Type": "application/json", "X-Writhelm-Native-Proof": auth },
-        body: JSON.stringify({ formatVersion: 1, operation: "process-selector", ...extra }) })
+        body: JSON.stringify({ formatVersion: 1, operation: "host-capabilities", ...extra }) })
       assert.equal((await selector("A".repeat(43))).status, 403)
       assert.equal((await selector(peerProof.toString("base64url"), { pid: process.pid })).status, 403)
       const observed=await selector(peerProof.toString("base64url"))
       assert.equal(observed.status, 200)
-      assert.deepEqual((await observed.json() as any).result, { pid: process.pid, nativeOrigin: origin })
+      assert.deepEqual((await observed.json() as any).result, {version:"2.2.5",protocol:"native-logical-host-v2"})
+      const legacySelector=await fetch(nativeOrigin+"/native/v1",{method:"POST",
+        headers:{"Content-Type":"application/json","X-Writhelm-Native-Proof":peerProof.toString("base64url")},
+        body:JSON.stringify({formatVersion:1,operation:"process-selector"})})
+      assert.equal(legacySelector.status,403,"Removed OS-process selector is not an authority API")
       const call = (auth: string, operation: string, extra = {}) => fetch(nativeOrigin + "/native/v1", { method: "POST",
         headers: { "Content-Type": "application/json", "X-Writhelm-Native-Proof": auth },
         body: JSON.stringify({ formatVersion: 1, operation, key: target.key, digest: target.digest, ...extra }) })

@@ -38,7 +38,7 @@ export default Plugin.define({ main, stores:{
   createEffect(()=>{
     const session=ctx.sessions.current()
     if(!session)return
-    let closed=false,busy=false,last=""
+    let closed=false,busy=false,last="",lastError=""
     const poll=async()=>{
       if(closed||busy||ctx.sessions.current()?.key!==session.key)return
       busy=true
@@ -46,13 +46,33 @@ export default Plugin.define({ main, stores:{
         const bound:Session={key:session.key,id:session.id,server:session.server.id,directory:session.directory,
           projectRoot:session.project?.worktree??session.directory}
          const result=await ctx.main(ApprovalPresentation).requested({session:bound,language:ctx.locale?.locale()||"ru"})
-        if(closed||ctx.sessions.current()?.key!==session.key||!result.ok||!result.pageJSON)return
+        if(closed||ctx.sessions.current()?.key!==session.key)return
+        if(!result.ok){
+          const errorKey=result.code+":"+result.pageJSON
+          if(lastError!==errorKey){
+            lastError=errorKey
+            const detail=result.pageJSON?JSON.parse(result.pageJSON):undefined
+            const blockers=detail?.kind==="approval-preparation-error"&&Array.isArray(detail.blockers)?
+              detail.blockers.filter((code:unknown)=>typeof code==="string"&&/^[A-Z_]{1,64}$/.test(code)).join(", "):""
+            ctx.toast.show({variant:"error",title:"Ошибка подготовки утверждения",
+              description:"Запрос не открыт. Код: "+result.code+(blockers?". Проверки: "+blockers:"")+
+                ". Ошибку должен исправить планировщик; решение не отправлено."})
+          }
+          return
+        }
+        lastError=""
+        if(!result.pageJSON)return
         const ref=exactLink(approvalReference(JSON.parse(result.pageJSON)))
         if(!ref||approvalReference(ref)===last)return
         last=approvalReference(ref)
         setLinks(before=>({...before,[session.key]:ref}))
         ctx.layout.open(`${ctx.id}:review`,session)
-      }catch{/* Delivery remains pending; never fabricate a loaded/approved acknowledgement. */}
+      }catch{
+        if(!closed&&ctx.sessions.current()?.key===session.key&&lastError!=="DELIVERY_ERROR"){
+          lastError="DELIVERY_ERROR";ctx.toast.show({variant:"error",title:"Ошибка открытия утверждения",
+            description:"Внутренняя ошибка доставки. Запрос не открыт, решение не отправлено."})
+        }
+      }
       finally{busy=false}
     }
     void poll()

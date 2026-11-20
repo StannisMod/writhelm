@@ -27,7 +27,8 @@ internal class NativeInitialFacts(private val delegate:H1RuntimeFacts,private va
         if(intent.operation!="start"||a.binding==null||a.currentIntent!=WorkKey.Id(project,operation.intentId))return null
         val raw=native.initialProof(operation.intentId) ?: return null
         val p=raw.fields("formatVersion","envelopeJSON","envelopeDigest","packetDigest","epoch","heldJSON")
-        workRequire(p.getValue("formatVersion").long()==1L && p.getValue("epoch").string()==epoch && p.getValue("heldJSON")!==JNull,WorkProblem.INVALID_BINDING)
+        workRequire(p.getValue("formatVersion").long()==1L &&
+            p.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) && p.getValue("heldJSON")!==JNull,WorkProblem.INVALID_BINDING)
         val envelope=NativeInitialContext.envelope(state,project,subject,a.binding,operation.intentId)
         val bytes=StrictJson.encode(envelope)
         workRequire(p.getValue("envelopeJSON").string()==bytes.decodeToString() && digest(p.getValue("envelopeDigest"))==Digest.of(bytes),WorkProblem.DIGEST_MISMATCH)

@@ -39,7 +39,7 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
   const button = (label: string, action: () => Promise<void> | void) => {
     const b = document.createElement("button"); b.type = "button"; b.textContent = label
     fit(b); Object.assign(b.style, { display: "block", whiteSpace: "normal", marginBlock: "0.5rem",padding:"10px 16px",border:"1px solid #7776",borderRadius:"8px",font:"inherit",cursor:"pointer" })
-    b.onclick = () => { Promise.resolve().then(action).catch(() => { choices.disabled = true; status.textContent = "UNAVAILABLE — no rollback inferred; retain the original command." }) }
+    b.onclick = () => { Promise.resolve().then(action).catch(() => { choices.disabled = true;status.setAttribute("role","alert"); status.textContent = "Ошибка Writhelm: UNAVAILABLE. Исходная команда сохранена; её откат не подтверждён. Повторно отправлять решение нельзя до проверки результата." }) }
     return b
   }
   function paragraph(label: string, value: string, target:HTMLElement = content, prose=false) {
@@ -75,7 +75,8 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
   }
   function outcome(r: Reply) {
     retry.hidden=!r.pending
-    status.textContent = (r.code==="OK"?"":r.code) + (r.pending ? " — исходная команда сохранена; проверь её результат, не создавай новую." : "")
+    status.setAttribute("role",r.ok?"status":"alert")
+    status.textContent = (r.code==="OK"?"":"Ошибка Writhelm: "+r.code) + (r.pending ? " — исходная команда сохранена; проверь её результат, не создавай новую." : "")
     if (r.resultJSON) {
       const details=document.createElement("details"),summary=document.createElement("summary")
       summary.textContent="Результат отправки · технические подробности";details.append(summary);content.append(details)
@@ -100,7 +101,7 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
     }
     if (!r.ok || !r.pageJSON) return
     const projects = serviceResult(r.pageJSON).data
-    if (projects.complete !== true || projects.items.length !== 1) { status.textContent = "INCOMPLETE"; return }
+    if (projects.complete !== true || projects.items.length !== 1) { status.setAttribute("role","alert");status.textContent = "Ошибка загрузки проекта: INCOMPLETE."; return }
     project = projects.items[0].projectId
     paragraph("Pinned authorized project", project)
     const link = linked()
@@ -112,7 +113,7 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
     const r = await bridge.pending({ session: bound, cursor }); if (mine !== epoch) return; outcome(r)
     if (!r.ok) return
     const page = serviceResult(r.pageJSON).data
-    if (page.complete !== (page.nextCursor === null)) { status.textContent = "INCOMPLETE"; return }
+    if (page.complete !== (page.nextCursor === null)) { status.setAttribute("role","alert");status.textContent = "Ошибка загрузки запросов: INCOMPLETE."; return }
     for (const item of page.items) pending.append(button("Открыть запрос " + item.id, () => open({ project, requestId: item.id, requestDigest: item.requestDigest, packetDigest: item.packetDigest })))
     cursor = page.nextCursor ?? ""; more.hidden = !cursor
   }
@@ -123,6 +124,16 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
     const r = await bridge.open({ session: bound, requestId: ref.requestId, requestDigest: ref.requestDigest, packetDigest: ref.packetDigest })
     if (mine !== epoch) return; outcome(r); if (!r.ok) return
     const b = completeBundle(r.bundleJSON, ref.requestId, ref.requestDigest, ref.packetDigest, ref.project)
+    if(!b.actionable&&!b.resolution){
+      choices.hidden=true;status.setAttribute("role","alert")
+      status.textContent="Ошибка подготовки запроса на утверждение."
+      paragraph("Запрос подготовлен некорректно",
+        "Это ошибка подготовки, а не вопрос к вам. Решение не отправлено. Планировщик должен исправить запрос до показа на утверждение."+
+        "\nКод: APPROVAL_PREPARATION_FAILED"+
+        "\nПроверки: "+(b.blockers??[]).join(", "),content,true)
+      await bridge.dismiss({session:bound,handle:r.handle}).catch(()=>undefined)
+      return
+    }
     const p = b.request.payload.packet
     const requestedLanguage=language?.()
     let presentation:Json
@@ -134,22 +145,13 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
         presentation=display.kind==="presentation"?display.presentation:undefined
     }catch{
         // Preparation is internal: never publish a fallback contract or acknowledge it as shown.
-      choices.hidden=true;status.textContent="Подготавливаю документ для просмотра…"
+       choices.hidden=true;status.setAttribute("role","alert")
+       status.textContent="Ошибка подготовки документа: нет точного представления на языке интерфейса. Решение не отправлено. Планировщик должен исправить подготовку."
       await bridge.dismiss({session:bound,handle:r.handle}).catch(()=>undefined)
       return
     }
     choices.hidden=false;bundle = b; handle = r.handle;activeRef=ref
     dismiss.textContent = "Закрыть без решения"
-    if(!b.actionable&&!b.resolution){
-      const labels:Record<string,string>={
-        UNAPPROVED_INPUT:"В запросе есть неутверждённая зависимость. Планировщик должен включить её в предмет решения либо сослаться на уже утверждённую версию.",
-        STALE_SUBJECT:"Предмет утверждения изменился. Требуется новый точный запрос.",
-        BLOCKED_INPUT:"Один из источников заблокирован.",
-        FORBIDDEN:"Нет полномочий на утверждение этого запроса."
-      }
-      paragraph("Утверждение пока недоступно",(b.blockers??[]).map((code:string)=>labels[code]??"Проверка запроса: "+code).join("\n")+
-        (feedbackAllowed(b)?" Замечания и отклонение доступны; они ничего не утверждают.":" Обратная связь недоступна для этого состояния запроса."),content,true)
-    }
     const context=document.createElement("details"),contextTitle=document.createElement("summary")
     contextTitle.textContent="О решении";context.append(contextTitle);content.append(context)
     Object.assign(contextTitle.style,{textAlign:"right",cursor:"pointer"})
@@ -397,12 +399,12 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
         note.textContent=b.resolution?"Запрос завершён; сохранённый черновик не меняет решение.":digest?"Восстановлен черновик этой точной версии. Решение не отправлено.":"Комментарии сохраняются только для этого запроса и версии."
         setEditable()
       }catch{
-        draftFailed=true;note.textContent="Не удалось проверить сохранённый черновик. Решение недоступно, чтобы не потерять замечания.";setEditable()
+        draftFailed=true;note.setAttribute("role","alert");note.textContent="Ошибка загрузки сохранённого черновика. Решение не отправлено; отправка заблокирована, чтобы не потерять замечания.";setEditable()
       }
     }
     try{await onLoaded?.(bound,ref)}catch{
       // Notification loss cannot rewrite the canonical view or turn a complete panel into assent.
-      if(mine===epoch)status.textContent="Exact request loaded; rendering acknowledgement is held. No owner decision submitted."
+      if(mine===epoch){status.setAttribute("role","alert");status.textContent="Ошибка подтверждения показа запроса. Документ загружен, но показ не подтверждён. Решение не отправлено."}
     }
     if(mine===epoch&&b.resolution&&!r.pending){
       const kind=b.resolution.payload.answer.kind
@@ -436,7 +438,7 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
     if (mounted && next.key === current.key && next.directory === current.directory && next.projectRoot === current.projectRoot && link === previousLink&&nextLanguage===previousLanguage) return
     const previous = current, h = handle; reset(); current = next; mounted = true; previousLink = link;previousLanguage=nextLanguage
     if (h) void bridge.dismiss({ session: previous, handle: h })
-    void refresh().catch(() => { choices.disabled = true; status.textContent = "UNAVAILABLE" })
+    void refresh().catch(() => { choices.disabled = true;status.setAttribute("role","alert"); status.textContent = "Внутренняя ошибка открытия запроса: UNAVAILABLE. Решение не отправлено." })
   })
   onCleanup(() => { const h = handle, s = current; reset(); if (h) void bridge.dismiss({ session: s, handle: h }) })
   return root

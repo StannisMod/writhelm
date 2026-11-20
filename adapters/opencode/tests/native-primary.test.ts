@@ -451,16 +451,17 @@ test("protected explicit API release permits only selected package and retains i
   const bad=await run({...approval,expectedBootstrapDigest:"0".repeat(64)})
   assert.equal(bad.code,2);assert.equal(bad.out,"");assert.match(bad.error,/contract release held/)
 })
-test("Linux native identity uses OS hostname while retaining PID, origin and executable pins",async()=>{
+test("native compatibility ignores process metadata and historical executable pins",async()=>{
   const origin="http://127.0.0.1:18671"
   const info={version:"2.2.5",pid:process.pid,hostname:hostname(),urls:[origin],paths:{tmp:"/synthetic"}}
-  const digest=createHash("sha256").update(await fs.readFile("/proc/self/exe")).digest("hex")
-  assert.match(await linuxHostEpoch(info,origin,digest),/^[a-f0-9]{64}$/)
-  for(const changed of [{...info,hostname:hostname()+"-wrong"},{...info,pid:process.pid+1},
-    {...info,urls:["http://127.0.0.1:18672"]},{...info,version:"wrong"}])
+  const digest="a".repeat(64),original=await linuxHostEpoch(info,origin,digest)
+  assert.match(original,/^[a-f0-9]{64}$/)
+  for(const changed of [{...info,hostname:hostname()+"-changed"},{...info,pid:process.pid+1}])
+    assert.equal(await linuxHostEpoch(changed,origin,"0".repeat(64)),original)
+  for(const changed of [{...info,urls:["http://127.0.0.1:18672"]},{...info,version:"wrong"}])
     await assert.rejects(linuxHostEpoch(changed,origin,digest))
   await assert.rejects(linuxHostEpoch(info,"http://0.0.0.0:18671",digest))
-  await assert.rejects(linuxHostEpoch(info,origin,"0".repeat(64)))
+  assert.equal(await linuxHostEpoch(info,origin,"0".repeat(64)),original)
 })
 test("shared custody serializes separate location instances without weakening exclusive records",async()=>{
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
@@ -688,9 +689,9 @@ test("typed review uses a single submit command and delivers the exact native pa
       alternatives:[],uncertainties:[],contexts:[],dependencies:[],informationGaps:[],
       presentations:[{language:"ru",sourceLanguage:"en",items:[{itemKey:"TECH-01",title:"Предложение",text:"Точный текст."}]}]},actual)
     assert.equal(commands,1);assert.equal(reads,2) // only post-success readiness/delivery, no source preparation calls
-    assert.match(result.content,/Native approval panel: requested/)
-    assert.match(result.content,/UNAPPROVED_INPUT/);assert.match(result.content,/Do not claim this request is ready/)
-    assert.equal((await f.delivery.current("ses_primary",id))?.requestId,requestId)
+    assert.match(result.content,/Native approval panel: preparation-error/)
+    assert.match(result.content,/UNAPPROVED_INPUT/);assert.match(result.content,/ERROR: approval preparation failed/)
+    assert.equal(await f.delivery.current("ses_primary",id),undefined)
   }finally{await f.governor.close()}
 })
 
@@ -711,7 +712,7 @@ test("actual interface language gates delivery; exact same-language source needs
     await f.display.rememberInterface(id,id,"ses_primary","ru")
     const actual={sessionID:"ses_primary",signal:new AbortController().signal}
     const held=await f.tools.get("writhelm_open_approval").execute({requestId:id},actual)
-    assert.match(held.content,/preparation-held/)
+    assert.match(held.content,/preparation-error/);assert.match(held.content,/APPROVAL_PREPARATION_FAILED/)
     assert.equal(await f.delivery.current("ses_primary",id),undefined)
     await f.display.rememberInterface(id,id,"ses_primary","en")
     await f.display.retainSourceLanguage({storeId:id,projectId:id,sessionID:"ses_primary",requestId:id,
@@ -747,10 +748,10 @@ test("approval tool resolves exact digests itself, retains originating chat and 
     f.reply(contextJSON({kind:"read",operation:"read_request",data:{record:{family:"requests",key:id,payload:{
       projectId:id,requestDigest:"a".repeat(64),packetDigest:"b".repeat(64)}}}}))
     const result=await tool.execute({requestId:id},actual)
-    assert.match(result.content,/requested/);assert.match(result.content,/not approval/)
+    assert.match(result.content,/preparation-error/);assert.match(result.content,/READINESS_UNAVAILABLE/)
     assert.equal(result.content.includes("a".repeat(64)),false)
     assert.match(result.metadata.writhelmReviewReference,/^writhelm-review\/v1\//)
-    assert.equal((await f.delivery.current("ses_primary",id))?.requestDigest,"a".repeat(64))
+    assert.equal(await f.delivery.current("ses_primary",id),undefined)
     assert.equal(await f.delivery.current("ses_competitor",id),undefined)
     await assert.rejects(tool.execute({requestId:id,requestDigest:"c".repeat(64)},actual))
     f.reply(contextJSON({kind:"read",operation:"read_request",data:{record:{family:"requests",key:id,payload:{

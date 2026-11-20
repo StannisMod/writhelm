@@ -57,5 +57,9 @@ for(const name of ["work-model2--step","work-model2--pending"]){
  shape.properties.description={type:"string",minLength:1,maxLength:65536}
  structuralCorrections.push(name+".description")
 }
-await writeFile(output,stringify({formatVersion:1,sourceDigests:digests,structuralCorrections,commands,reads,$defs:definitions})+"\n")
+for(const family of ["task-revisions","profiles"])
+  if(!definitions["work-reads-v2--list_work_records"].properties.family.enum.includes(family))
+    definitions["work-reads-v2--list_work_records"].properties.family.enum.push(family)
+await writeFile(output,stringify({formatVersion:1,sourceDigests:digests,structuralCorrections,
+  amendments:["K-PREPARE-v1: immutable task/profile navigation"],commands,reads,$defs:definitions})+"\n")
 console.log("Imported exact sealed work structural contract:",Object.keys(commands).length,"commands,",Object.keys(reads).length,"reads; no offline references unresolved")

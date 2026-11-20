@@ -116,7 +116,8 @@ test("render acknowledgement loss does not submit, discard or disable a complete
     await tick();f.failAck();const root=f.render();await tick()
     assert.equal(f.acks.length,1);assert.equal(f.answers(),0)
     assert.equal(root.querySelector("fieldset")!.disabled,false)
-    assert.ok(root.textContent?.includes("acknowledgement is held"))
+    assert.ok(root.textContent?.includes("Ошибка подтверждения показа"))
+    assert.ok(root.querySelector('[role="alert"]'))
   }finally{f.close()}
 })
 

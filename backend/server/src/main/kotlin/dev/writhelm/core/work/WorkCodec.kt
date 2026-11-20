@@ -88,7 +88,7 @@ internal class WorkCodec(
         payload.entries.forEach { (name,v)->strings(v,name=="bodies") }
         uniqueLogicalIds(payload)
         shape(f.getValue("formatVersion").long()==3L)
-        WorkProtocol.validate("commands",f.getValue("operation").string(),payload)
+        WorkProtocol.validate("commands",f.getValue("operation").string(),payload,modelVersion)
         val value=WorkCommand(uuid(f.getValue("requestKey")),uuid(f.getValue("projectId")),
             decodeWorkOperation(f.getValue("operation").string(),f.getValue("payload")))
         sameProject(encodeWorkOperation(value.operation),value.projectId)

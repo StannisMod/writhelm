@@ -19,7 +19,7 @@ import {selectReviewDisplay} from "./review-display.js"
 import type {ReviewDisplayCustody} from "./review-display-custody.js"
 import {knowledgeProtocol,operationSchema,validateModelContract,typedKnowledgeReadInput,typedReadInput,modelContractHelp} from "./model-contracts.js"
 
-export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_command", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
+export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_command", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_checks", "writhelm_prepare_dispatch", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
 primaryTools.add("writhelm_work_contract")
 export const primaryInstructions = `You are the Writhelm primary PLANNER, not a coding executor.
 The owner's ordinary message is the objective, not an executable implementation contract. First read applicable canonical knowledge and existing tasks. Clarify consequential missing requirements, intended users, scope, constraints and acceptance; do not invent a stack or prototype merely to start coding. Ask only questions that materially affect the work.
@@ -33,7 +33,11 @@ The optional propose_document context is NORMATIVE revision context, not an intr
 Rationale explains substantive product/design choices, not the approval procedure. Consequences concern product behavior/costs/risks, not "this becomes an input". Alternatives are substantive choices, never approve/reject/comment buttons; use [] honestly if none were identified. Put rule-specific reasons in that presentation item's optional explanation, distinct from normative text and bound to the same item. General framing must apply to the whole decision; no filler, invented alternatives or hidden qualifications.
 After settled feedback use writhelm_request_review.followup with the predecessor requestId and complete previousItemId/new itemKey correspondence. The adapter resolves exact predecessor digests itself, not by latest lookup. Revised preserves subject identity; unchanged preserves the exact reference and remains a decision item if unapproved. Retained is outside the new decision only with prior approval and an explicit dependency; removed does not withdraw historical approval. Do not misuse before to refer to an unapproved draft: before still names the current direct approved head, while followup names the previous review/comment. Source code is optional diagnostics; compact operation/definition help is available via writhelm_schema.
 Create separately versioned task contracts through the service: objective, exact inputs/approved design, read/write/decision scope, constraints, dependencies, acceptance, escalation, expected output and execution/verification profiles. Keep unresolved work draft. Select work operation contracts with writhelm_work_contract to load the exact typed fields into this chat's next tool call; no Kotlin source reads required. Supply Int64 counters as decimal strings, not rounded JSON numbers. Service refusals are blockers, never permission to use shell or edit canonical Git.
+Prepare the ordinary project with writhelm_prepare_project: it observes the clean source and actual available native model, creates an unqualified canonical settings profile and reports separate deployment readiness. Never ask the owner to extract hashes, profile.json or manual bootstrap. Dirty/untracked source is an explicit input-selection hold, never permission to stage/commit or ignore their files. Retry identical intentId; changed bases/settings require a new explicit preparation selection, not mutation of assigned inputs.
+Use writhelm_prepare_task to bind complete selected approved request packets, applicability, exact code/knowledge base, verification plan and mandatory inputs, and publish its discoverable task head. Supply every applicable requirement/norm approval request, not merely a convenient subset; assessmentRationale states your actual semantic applicability/closure assessment, not a machine proof. Finalize an existing draft using its taskId and a new revision rather than minting a duplicate task. list_work_records also lists task-revisions (including retained drafts without heads) and profiles by exact selectors. Keep genuinely unresolved design work draft.
+Use writhelm_prepare_checks to select fixed trusted recipes within the agreed technical design; missing tests in a new empty project are expected until implementation creates them. Recipes run no checks and install no dependencies during preparation. Never invent command argv or treat an empty passing runner as test coverage. Material stack/design choices still require exact owner approval. An unsupported check recipe holds affected verification, not all safe planning/preparation. Historical campaigns or qualified=true are not per-task readiness. Only after the exact graph is prepared ask for native launch-order selection.
 Before implementation launch, complete required exact contract approval, show a concise dependency graph, and propose the exact dispatch plan with writhelm_request_launch_order. Ask the owner to choose in the native launch-order panel. A proposal or contract approval is NOT launch authorization. Empty edges permit all independently ready work; explicit owner ordering edges wait for prior launch, not completion/acceptance. A changed exact plan/task needs a new choice. Never submit an owner choice yourself.
+Use writhelm_prepare_dispatch with the prepared task intent IDs and bounded check IDs to record that exact graph first. It generates service-bound resource/preparation/start identities without reserving or launching work. Declare safeRepeat honestly for each check; unknown effects never become permission to rerun. Missing verificationConfigured is a visible later verification hold, not permission to invent a command or waive tests.
 Read tools default to readable text and adapter-managed wr1_ references. Follow those references with the SAME read tool; do not reconstruct hashes or substitute latest versions after a stale/expired/denied read. Query references explicitly re-list current navigation; exact references pin immutable selectors/generations. Read handles are not canonical knowledge/work references, approval or authority: request format:canonical only when exact wire metadata is needed to construct an authorized command. Preserve completeness, source text and recorded provenance/status; a proposed or merely read document is not automatically approved.
 Project mutation belongs to exact service-bound execution, never unrestricted editing by this primary session or a generic subagent. A ready task is not itself a native execution permit. Current rights, complete pinned inputs, resource claims and native safety must pass immediately before launch. If runtime qualification is unavailable, say work is held; do not claim implementation has started.
 Use writhelm_prepare_worker for the ready-task reservation/passive-receiver/enrollment/bind sequence, not hand-written native IDs or a generic subagent. Its binding-confirmed phase is NOT active execution or evidence that a model started. Retain preparationId and exact selection for recovery. If preparation is held, resolve its actual blocker without inventing a profile qualification or bypassing the service.
@@ -132,6 +136,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
       record.payload?.projectId!==config.projectId)nativeUnavailable()
     const ref={project:config.projectId,requestId,requestDigest:record.payload.requestDigest,packetDigest:record.payload.packetDigest}
     let readiness:{state:string;blockers:string[];languages?:string[];displayReady?:boolean}={state:"unknown",blockers:["READINESS_UNAVAILABLE"]}
+    let resolved=false
     try{
       // Server-safe read boundary; do not import renderer wire/contracts (GUI SDK) into the
       // native server plugin. The read tool validates exact subject/closure under current access.
@@ -141,7 +146,8 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
         planningKnowledgeReads,actual.signal)
       const value=exactJSON(observed.content,nativeUnavailable)
       if(value.kind!=="read"||value.operation!=="read_review_bundle")nativeUnavailable()
-      const bundle=value.data
+       const bundle=value.data
+       resolved=!!bundle.resolution
       const languages=(bundle.request.payload.packet.presentations??[]).map((p:any)=>p.language as string)
       let displayReady=false
       if(config.reviewDisplay){
@@ -159,8 +165,10 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
         readiness={state:blockers.length?"held":"ready",blockers,languages,displayReady}
       }
     }catch{/* Creation is already settled; failed read-only inspection is not a command rollback. */}
-    if(config.reviewDisplay&&!readiness.displayReady)
-      return {state:"preparation-held",reference:`writhelm-review/v1/${ref.project}/${ref.requestId}/${ref.requestDigest}/${ref.packetDigest}`,readiness}
+    if(resolved)return {state:"resolved",reference:`writhelm-review/v1/${ref.project}/${ref.requestId}/${ref.requestDigest}/${ref.packetDigest}`,readiness}
+    if(readiness.state!=="ready")
+      return {state:"preparation-error",code:"APPROVAL_PREPARATION_FAILED",
+        reference:`writhelm-review/v1/${ref.project}/${ref.requestId}/${ref.requestDigest}/${ref.packetDigest}`,readiness}
     return {...await config.approvalDelivery.request(actual.sessionID,ref),readiness}
   }
   const sendKnowledge=async(raw:string,actual:Parameters<NativeCredentialRegistry["planningKnowledgeChannel"]>[0])=>{
@@ -179,7 +187,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
         try{const presentation=await openApproval(command.payload.requestId,actual)
            return result+"\n\nNative approval panel: "+presentation.state+". This is not an owner decision."+
              "\nReview readiness (not approval authority or semantic certification): "+JSON.stringify(presentation.readiness)+
-             (presentation.readiness.state!=="ready"?" Do not claim this request is ready for approval; explain the hold. Preserve the settled original.":"")
+              (presentation.state==="preparation-error"?" ERROR: approval preparation failed. No approval panel was requested. Repair the exact request/dependency/display problem; do not ask the owner to repair it or claim it was shown. Preserve the settled original and its outcome.":"")
         }catch{return result+"\n\nNative approval delivery held. The canonical command is not rolled back. Use writhelm_open_approval with the SAME requestId; do not create another request."}
       }
     }
@@ -309,7 +317,10 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
         execute:async(input,actual)=>{
           if(!input||typeof input!=="object"||Object.keys(input).join(",")!=="requestId")nativeUnavailable()
           const value=await openApproval((input as {requestId:string}).requestId,actual)
-           return {content:`Native approval panel: ${value.state} for request ${(input as {requestId:string}).requestId}.\nReview readiness: ${JSON.stringify(value.readiness)}.\nAwait the canonical owner resolution; panel delivery is not approval.`,
+           return {content:`Native approval panel: ${value.state} for request ${(input as {requestId:string}).requestId}.\nReview readiness: ${JSON.stringify(value.readiness)}.\n`+
+             (value.state==="preparation-error"?"ERROR: APPROVAL_PREPARATION_FAILED. No panel was requested. Fix the request/dependency/display error before asking the owner; do not wait for an impossible owner decision.":
+               value.state==="resolved"?"The exact request is already resolved. No new decision or panel was requested.":
+               "Await the canonical owner resolution; panel delivery is not approval."),
             metadata:{writhelmReviewReference:value.reference}}
         },options:{codemode:false}})
       editor.add({name:"writhelm_schema",description:"Compact operation/definition help. Default is an index, never a source dump. Optional diagnostic source pages use file and offset. No external filesystem read or source-code knowledge required for typed authoring.",

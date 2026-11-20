@@ -10,6 +10,7 @@ import { ModelReadFault, modelReadInput, readInput, type ModelReads } from "./mo
 import { OwnerOrderHold } from "./native-owner-order.js"
 import {WorkModelContracts,prepareTypedWork} from "./model-work.js"
 import {ModelContractFault} from "./model-contracts.js"
+import {setTimeout as delay} from "node:timers/promises"
 const invalid = (): never => { throw new Error("invalid exact work JSON/origin") }
 const exact = (raw: string) => exactJSON(raw, invalid)
 
@@ -98,6 +99,12 @@ export function boundedDispatchAttemptChannel(projectID:string,origin:string,tok
   return boundedChannel(projectID,"controller",origin,token,4*1024*1024,custody,bindingIdentity,
     new Set(["bind_dispatch_attempt"]),new Set(),"3",fetcher)
 }
+/** Preparation-only graph publication. Never reserves, starts, accepts or makes an owner choice. */
+export function boundedDispatchPlanChannel(projectID:string,origin:string,token:string,custody:WorkRequestCustody,
+  bindingIdentity:string,fetcher:typeof fetch=fetch):BoundWorkChannel {
+  return boundedChannel(projectID,"controller",origin,token,4*1024*1024,custody,bindingIdentity,
+    new Set(["record_dispatch_plan"]),new Set(),"3",fetcher)
+}
 /** Internal controller-only dependency materialization and declared-input closure; not a model tool. */
 export function boundedDispatchMaterializationChannel(projectID:string,origin:string,token:string,custody:WorkRequestCustody,
   bindingIdentity:string,fetcher:typeof fetch=fetch):BoundWorkChannel {
@@ -142,6 +149,7 @@ function boundedChannel(projectID: string, scope: "controller" | "assignment", o
         await beforeDispatch(rawJSON,retained.fresh)
       }else rawJSON = await custody.retain(bindingIdentity + ":" + parsed.operation, parsed.requestKey, rawJSON)
     }
+    for(let attempt=0;;attempt++){
     const response = await fetcher(origin + "/api/v1/" + route, { method: "POST", redirect: "error", credentials: "omit",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: rawJSON,
       signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) })
@@ -156,8 +164,15 @@ function boundedChannel(projectID: string, scope: "controller" | "assignment", o
       }
     } finally { reader.releaseLock() }
     const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts))
-    exact(raw) // reject malformed/duplicate/unsafe tokens, but return ORIGINAL bytes, not parsed numbers
+    const result=exact(raw) // return ORIGINAL bytes, not parsed numbers
+    // Admission's explicit RATE_LIMIT establishes non-execution. Retry only the same retained
+    // bytes, never native/result preflight, an unknown effect, another key or another credential.
+    if(response.status===429&&result.kind==="error"&&result.code==="RATE_LIMIT"&&attempt<3){
+      await delay(250*2**attempt,undefined,{signal})
+      continue
+    }
     return raw
+    }
   } })
 }
 

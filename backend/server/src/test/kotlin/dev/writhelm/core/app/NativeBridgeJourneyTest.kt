@@ -41,13 +41,11 @@ class NativeBridgeJourneyTest {
             import {createReadStream} from 'node:fs'
             const {listenNativeTransport}=await import(pathToFileURL(process.env.TEST_NATIVE_JS+'/src/native-transport.js').href)
             const origin=process.env.TEST_ORIGIN, proof=Buffer.from(process.env.TEST_PROOF,'base64url')
-            const hash=createHash('sha256');for await(const chunk of createReadStream('/proc/self/exe'))hash.update(chunk)
-            const digest=hash.digest('hex'),stat=await fs.readFile('/proc/self/stat','utf8')
-            const start=stat.slice(stat.lastIndexOf(')')+1).trim().split(/\s+/)[19]
-            const boot=(await fs.readFile('/proc/sys/kernel/random/boot_id','utf8')).trim()
-            const epoch=createHash('sha256').update(JSON.stringify(['native-linux-process-v1',digest,boot,process.pid,start,origin])).digest('hex')
-            const selector=()=>({pid:process.env.TEST_SPOOF==='1'?process.pid+1:process.pid,nativeOrigin:origin})
-            const transport=await listenNativeTransport(origin,proof,{}, {},undefined,undefined,undefined,selector)
+            const digest=createHash('sha256').update('native-logical-host-v2:2.2.5').digest('hex')
+            const epoch=createHash('sha256').update('synthetic logical host').digest('hex')
+            const startupIdentity=async()=>({hostId:'fixture',controllerId:'fixture',principalId:'fixture',credentialId:'fixture',
+              sessionID:'ses_fixture',epoch:process.env.TEST_SPOOF==='1'?'0'.repeat(64):epoch,workRoots:[]})
+            const transport=await listenNativeTransport(origin,proof,{startupIdentity}, {})
             console.log(JSON.stringify({pid:process.pid,digest,epoch}))
             process.stdin.once('data',async()=>{await transport.close();process.exit(0)})
             process.stdin.resume()
@@ -63,15 +61,16 @@ class NativeBridgeJourneyTest {
             val peer=builder.start()
             try {
                 val ready=StrictJson.decode(requireNotNull(peer.inputStream.bufferedReader().readLine()).toByteArray()).fields("pid","digest","epoch")
-                val epoch=ready.getValue("epoch").string();val pin=PinnedNativeExecutable("fixture-node",digest(ready.getValue("digest")))
+                val epoch=ready.getValue("epoch").string();val pin=PinnedNativeExecutable("2.2.5",digest(ready.getValue("digest")))
                 HttpConnectedNativeControl(origin,proof).use { client ->
-                    val actual=client.observeProcess(epoch,pin)
+                    val actual=client.observeHostCapability(epoch,pin.version)
                     if(spoof)assertNull(actual) else assertEquals(ObservedNativeProcess(pin.version,pin.digest,epoch),actual)
-                    assertNull(client.observeProcess("0".repeat(64),pin))
-                    assertNull(client.observeProcess(epoch,pin.copy(digest=Digest.of("wrong executable".toByteArray()))))
+                    assertNull(client.observeHostCapability("f".repeat(64),pin.version))
+                    if(!spoof)assertEquals(actual,client.observeHostCapability(epoch,pin.version))
+                    assertNull(client.observeHostCapability(epoch,"unsupported"))
                 }
                 HttpConnectedNativeControl(origin,ByteArray(32) { 32 }).use { client ->
-                    assertNull(client.observeProcess(epoch,pin))
+                    assertNull(client.observeHostCapability(epoch,pin.version))
                 }
                 peer.outputStream.write(1);peer.outputStream.flush()
                 assertTrue(peer.waitFor(10,TimeUnit.SECONDS));assertEquals(0,peer.exitValue())

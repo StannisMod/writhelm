@@ -24,6 +24,14 @@ import kotlin.test.*
 /** Actual canonical reserve/enrollment/bind, Git bytes and bidirectional HTTP; native SDK/profile
  * qualification is an explicit fixture, never operational/native writer fencing evidence. */
 class NativeWorkerPreparationJourneyTest {
+    private fun copyAdapterSources(source:Path,target:Path) {
+        Files.walk(source).use {paths->paths.forEach {file->
+            require(!Files.isSymbolicLink(file))
+            val destination=target.resolve(source.relativize(file))
+            if(Files.isDirectory(file))Files.createDirectories(destination)
+            else if(Files.isRegularFile(file))Files.copy(file,destination)
+        }}
+    }
     @Test @Timeout(180) fun nativeReviewerPolicyShellEndpointProbeWithoutModelCalls() {
         LocalH1SetupTest().runEnrolledComposition(true,true,reviewerSurfaceChecks=true)
     }
@@ -87,7 +95,7 @@ class NativeWorkerPreparationJourneyTest {
         val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT"))),"owned-client-launch-")
         val build=Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_ADAPTER")))
         val plugin=Files.createDirectory(root.resolve("plugin"));val pluginSources=Files.createDirectories(plugin.resolve("build/src"))
-        Files.list(build.resolve("src")).use {paths ->paths.forEach {if(Files.isRegularFile(it))Files.copy(it,pluginSources.resolve(it.fileName))}}
+        copyAdapterSources(build.resolve("src"),pluginSources)
         Files.createSymbolicLink(plugin.resolve("node_modules"),build.parent.resolve("node_modules"))
         // Test-only driver of the actual installed tool registry. It supplies a synthetic call
         // context, not native model/tool-execution evidence, and never installs a profile or permit.
@@ -114,9 +122,15 @@ class NativeWorkerPreparationJourneyTest {
                   const tools=await ctx.tool.list();
                   const tool=tools.find(t=>t.name==='writhelm_project_checks');
                   if(!tool)return;
-                  const value=await tool.execute({},{sessionID,messageID:'msg_model_free_probe',id:'call_model_free_probe',
-                    signal:new AbortController().signal,progress:async()=>{}});
-                  await fs.writeFile(result,JSON.stringify({syntheticCallContext:true,value}),{mode:0o600,flag:'wx'});done=true;
+                   const actual={sessionID,messageID:'msg_model_free_probe',id:'call_model_free_probe',
+                     signal:new AbortController().signal,progress:async()=>{}};
+                   const value=await tool.execute({},actual);
+                   const preparationTool=tools.find(t=>t.name==='writhelm_prepare_project');
+                   if(!preparationTool)throw Error('Preparation tool missing');
+                   const preparation=await preparationTool.execute({intentId:'native-preparation-v1'},actual);
+                   const replay=await preparationTool.execute({intentId:'native-preparation-v1'},actual);
+                   if(preparation.content!==replay.content)throw Error('Original preparation changed');
+                   await fs.writeFile(result,JSON.stringify({syntheticCallContext:true,value,preparation}),{mode:0o600,flag:'wx'});done=true;
                 }catch(e){if(e?.code!=='ENOENT'){
                   await fs.writeFile(result,JSON.stringify({held:true}),{mode:0o600,flag:'wx'}).catch(()=>{});done=true;
                 }}finally{busy=false}
@@ -202,7 +216,12 @@ class NativeWorkerPreparationJourneyTest {
             val discovered=(StrictJson.decode(toolResult.getValue("content").string().toByteArray()) as JObject).entries
             assertEquals(JBoolean(true),discovered["available"])
             assertEquals("project-node-test",(discovered.getValue("checks").list().single() as JObject).entries.getValue("id").string())
-            assertTrue(discovered.getValue("profileDigest").string().matches(Regex("[0-9a-f]{64}")))
+             assertTrue(discovered.getValue("profileDigest").string().matches(Regex("[0-9a-f]{64}")))
+             val prepared=StrictJson.decode((discovery.getValue("preparation") as JObject).entries.getValue("content").string().toByteArray()) as JObject
+             assertEquals(str("project-prepared"),prepared.entries.getValue("kind"))
+             assertEquals(JBoolean(false),prepared.entries.getValue("launchAuthorized"))
+             assertEquals(str("unqualified"),(prepared.entries.getValue("settings") as JObject).entries.getValue("qualification"))
+             assertEquals(str("prepared"),(prepared.entries.getValue("executionDeployment") as JObject).entries.getValue("kind"))
             // Real installed native HTTP/process observation; deployment input only, not a
             // qualification registration and never permission to dispatch a worker/model call.
             val observerRoot=profile.root.resolve("private")
@@ -239,15 +258,12 @@ class NativeWorkerPreparationJourneyTest {
             assertTrue(Files.list(passive.worktreeParent).use {it.findAny().isEmpty},"No worker worktree before a qualified assignment")
             assertFalse(Files.exists(observerController.resolve("profile-qualification/registry.json")),"Deployment must not fabricate qualification")
             val nativeInfo=StrictJson.decode(request(client,"GET","/api/info").body().toByteArray()) as JObject
-            val pid=nativeInfo.entries.getValue("pid").long()
-            val stat=Files.readString(Path.of("/proc/$pid/stat"));val start=stat.substring(stat.lastIndexOf(')')+1).trim().split(Regex("\\s+"))[19]
-            val boot=Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).trim()
-            val epoch=Digest.of("[\"native-linux-process-v1\",\"${profile.cliDigest.hex}\",\"$boot\",$pid,\"$start\",\"${client.nativeOrigin}\"]".toByteArray()).hex
+            val epoch=Digest.of("configuration observation; not process identity".toByteArray()).hex
             LinuxNativeRuntimeEnvironment(client.nativeOrigin,client.nativeRegistration,projectRoot,plugin,observerController,
                 PinnedNativeExecutable("2.2.5",profile.cliDigest),observerRoot).use { observer ->
                 val observed=assertNotNull(observer.observe(epoch),"Actual installed native configuration observation held; inspect $root")
                 assertEquals(observed,observer.observe(epoch),"Unchanged installed native environment must have stable observation")
-                assertNull(observer.observe("0".repeat(64)),"A stale process epoch cannot observe a current environment")
+                assertEquals(observed,observer.observe("0".repeat(64)),"Historical epoch does not gate configuration observation")
             }
         }
         assertFalse(Files.exists(profile.root.resolve("state/opencode/service.json")),"Launcher must stop its own isolated native process")
@@ -357,7 +373,7 @@ class NativeWorkerPreparationJourneyTest {
         fun directory(name:String)=Files.createDirectories(root.resolve(name),java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")))
         val home=directory("home");val config=directory("config/opencode");directory("data");directory("state");directory("cache");directory("runtime")
         val plugin=directory("plugin");Files.createDirectory(plugin.resolve("src"))
-        Files.list(adapterBuild.resolve("src")).use { paths ->paths.forEach { if(Files.isRegularFile(it))Files.copy(it,plugin.resolve("src").resolve(it.fileName)) } }
+        copyAdapterSources(adapterBuild.resolve("src"),plugin.resolve("src"))
         Files.createSymbolicLink(plugin.resolve("node_modules"),adapterBuild.parent.resolve("node_modules"))
         Files.writeString(plugin.resolve("package.json"),"""{"name":"writhelm-automatic-native-test","type":"module","exports":{".":"./src/primary-server.js"}}""")
         val policyFile=config.resolve("opencode.json")

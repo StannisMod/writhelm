@@ -500,3 +500,13 @@
 !/backend/server/src/test/kotlin/dev/writhelm/core/codec/WorkProtocolParityTest.kt
 !/backend/server/src/test/kotlin/dev/writhelm/core/codec/WorkProtocolTest.kt
 !/backend/server/src/test/kotlin/dev/writhelm/core/workflow/ReviewFollowupTest.kt
+
+# P42: exact preparation source/contract and synthetic regression paths; no private tasks/evidence.
+!/adapters/opencode/generate-project-preparation-contracts.mjs
+!/adapters/opencode/src/project-preparation.ts
+!/adapters/opencode/src/project-check-preparation.ts
+!/adapters/opencode/src/project-check-executable.ts
+!/adapters/opencode/tests/project-preparation-client.ts
+!/adapters/opencode/tests/project-preparation.test.ts
+!/backend/server/src/test/kotlin/dev/writhelm/core/app/DispatchReferenceAdmissionTest.kt
+!/docs/contracts/project-preparation.md

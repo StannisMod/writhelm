@@ -7,19 +7,19 @@ export type NativeContextAdmission = Readonly<{
   generate(event: SessionGenerate): Promise<void>
   request(event: SessionModelRequest): Promise<void>
 }>
-const references=new Map<string,{hostId:string;pid:number;admission:NativeContextAdmission}>()
+const references=new Map<string,{hostId:string;admission:NativeContextAdmission}>()
 const key=(root:string,workRoot:string)=>JSON.stringify([root,workRoot])
 
 /** Lifecycle routing only. The recipient must check actual current authority and its own extraction
  * lease; installing a companion or finding this reference never grants generation permission. */
 export function nativeContextAdmission(root:string,hostId:string,workRoot:string):NativeContextAdmission {
   const entry=references.get(key(root,workRoot))
-  if(!entry||entry.hostId!==hostId||entry.pid!==process.pid)nativeUnavailable()
+  if(!entry||entry.hostId!==hostId)nativeUnavailable()
   return entry.admission
 }
 export function retainNativeContextAdmission(root:string,hostId:string,workRoot:string,admission:NativeContextAdmission):()=>void {
   const id=key(root,workRoot)
   if(references.has(id)||references.size>=256)nativeUnavailable()
-  const entry={hostId,pid:process.pid,admission};references.set(id,entry)
+  const entry={hostId,admission};references.set(id,entry)
   return ()=>{if(references.get(id)===entry)references.delete(id)}
 }

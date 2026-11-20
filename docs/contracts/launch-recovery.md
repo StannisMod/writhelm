@@ -83,8 +83,28 @@ actual operations still validate results and retain normal publication/uncertain
 The current store profile requires bare SHA-1 initialization/object IO/ref CAS and fsync configuration;
 project/worktree profiles additionally use their explicit preparation/merge/diff operations.
 
-Normal stop checks the known owned service, readiness, authenticated discovery and process identity,
+Normal stop checks installation-scoped control authority and readiness, not OS-process identity,
 not Git compatibility. A missing/incompatible Git holds affected work with GIT_UNAVAILABLE or
 GIT_INCOMPATIBLE where non-effect is established; it must not prevent normal owned-service shutdown.
 Unknown publication/children/ownership remain held under RUN-02–05. No marker reset, broader
 execution permission, abnormal recovery, other-OS qualification or production-readiness claim follows.
+
+## RUN-07 — Logical ownership without OS-process identity
+
+Owner approved on 2026-11-20. Ownership, authority, readiness and recovery MUST NOT depend on
+PID, process start instant, kernel start ticks, boot ID, executable path/hash or combinations thereof.
+Normal lifecycle control uses an installation-scoped protected control channel or a selected platform
+service manager. Logical ownership generations are not derived from OS-process properties. Process
+metadata is diagnostic only, not a retained admission condition. OS-issued child handles/groups may
+be used internally for direct lifecycle control; they are not Writhelm contractual identities.
+
+RUN-02/04 clarification: exclusivity is established by resource ownership and control of write access.
+Shutdown/recovery requires completion or reliable exclusion of further writes, not matching process
+metadata. An unavailable control channel exposes unavailable management and a qualified recovery
+route; owners must not identify PIDs, compare timestamps or edit markers. No ambiguous lock deletion
+or conflicting writer is permitted. Previous process-attestation implementation choices are superseded.
+
+Acceptance: ordinary service/native-host restart needs no process rebinding; wall-clock changes do
+not affect ownership/stop; PID reuse cannot grant control of another service; reconnect cannot duplicate
+execution; surviving writers cannot publish conflicting state; recovery requires no process selection.
+Platform mechanisms and abnormal recovery retain their separate qualification gates.

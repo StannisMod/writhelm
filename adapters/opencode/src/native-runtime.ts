@@ -42,6 +42,8 @@ import { nativeContextAdmission } from "./native-context-reference.js"
 import { NativeContextPolicy } from "./native-context-policy.js"
 import { provisionHarnessExecutionDeployment } from "./primary-bootstrap.js"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
+import {ProjectPreparation,ProjectPreparationHold,projectTaskSchema,type PreparationScope} from "./project-preparation.js"
+import {prepareProjectChecks,projectCheckRecipes} from "./project-check-preparation.js"
 
 /** Shared by installed runtime and isolated native-tool fixture. No model fields select a session,
  * execution or filesystem path; missing/unknown original custody never dispatches another effect. */
@@ -70,7 +72,7 @@ export function resultSubmissionPreflight(registry:NativeCredentialRegistry,cust
   }
 }
 
-export type RuntimeReference=Readonly<{hostId:string;pid:number;registry:NativeCredentialRegistry;
+export type RuntimeReference=Readonly<{hostId:string;registry:NativeCredentialRegistry;
   sources:NativeContextSources;custody:LinuxNativeCustody;deployment:LinuxNativeCustody;controllerSessionID:string;
   checkContextPolicy(sessionID:string,profileRecordJSON:string):Promise<void>;
   bridge:ProtectedNativeBridge;adapter:ConnectedNativeAdapter;initial:NativeInitialAdapter;
@@ -78,7 +80,7 @@ export type RuntimeReference=Readonly<{hostId:string;pid:number;registry:NativeC
   admitPrompt(event:SessionPrompt):Promise<void>}>
 const runtimeReferences=new Map<string,RuntimeReference>()
 export function nativeRuntimeForSession(sessionID:string):Readonly<{root:string;runtime:RuntimeReference}>|undefined {
-  const matches=[...runtimeReferences].filter(([,runtime])=>runtime.pid===process.pid&&runtime.registry.bound(sessionID))
+  const matches=[...runtimeReferences].filter(([,runtime])=>runtime.registry.bound(sessionID))
   if(matches.length>1)nativeUnavailable()
   const selected=matches[0]
   return selected?{root:selected[0],runtime:selected[1]}:undefined
@@ -87,7 +89,7 @@ export function nativeRuntimeForSession(sessionID:string):Readonly<{root:string;
  * references HOLD; consumers must still enter the actual adapter's current admission methods. */
 export function nativeRuntimeReference(root:string,hostId:string):RuntimeReference|undefined{
   const value=runtimeReferences.get(root)
-  return value?.hostId===hostId&&value.pid===process.pid?value:undefined
+  return value?.hostId===hostId?value:undefined
 }
 
 export type NativeRuntimeConfiguration = Readonly<{
@@ -300,6 +302,8 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
   let retentionProof:NativeResultRetention|undefined
   let retentionWitness:LinuxGitWitness|undefined
   let projectCheckProfile:ProjectCheckProfile|undefined,projectCheckProfileDigest:string|null=null
+  let projectPreparation:ProjectPreparation|undefined,preparationScope:PreparationScope|undefined
+  let refreshProjectChecks:()=>Promise<void>=async()=>{}
   let deliveryLoop:ReturnType<typeof startCandidateDeliveryLoop>|undefined
   const closeDelivery=async()=>{await deliveryLoop?.close()}
   let reference:RuntimeReference|undefined
@@ -351,6 +355,9 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
       typeof p.repositoryId!=="string"||typeof git.path!=="string"||typeof git.sha256!=="string"||
       [agents["executor-v1"],agents["reviewer-v1"]].some(s=>typeof s!=="string"||!s.length))nativeUnavailable()
     const witness=new LinuxGitWitness({path:git.path,sha256:git.sha256})
+    preparationScope={storeId:config.storeId,projectId:config.projectId,controllerId:config.controllerId,sessionID:config.controllerSessionID,root:config.root,
+      workRoot:controller.workRoot,worktreeParent:p.worktreeParent,repositoryId:p.repositoryId}
+    projectPreparation=new ProjectPreparation(preparationScope,custody,witness,native,plannerActivity)
     retentionWitness=witness
     workers=new NativePassiveWorkers(native,registry,custody,config.controllerSessionID,{sourceRoot:controller.workRoot,
       worktreeParent:p.worktreeParent,nativeProjectId:ctx.location.project.id,repositoryId:p.repositoryId,
@@ -377,22 +384,35 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
       planId=>new NativeDispatchFrontier(registry,preparations!,initialStart,custody,config.controllerSessionID,planId,4,1000,launchAdmission),launchAdmission)
     const explicitChecks=await deployment.read("project-check-profile","current"),templateChecks=await deployment.read("project-check-template","current")
     if(explicitChecks!==undefined&&templateChecks!==undefined)nativeUnavailable()
-    const projectChecksKind=templateChecks===undefined?"project-check-profile":"project-check-template"
     const projectChecksRaw=templateChecks??explicitChecks
-    const projectPolicyCurrent=async()=>{
-      const [explicit,template]=await Promise.all([deployment.read("project-check-profile","current"),deployment.read("project-check-template","current")])
-      return !(explicit!==undefined&&template!==undefined)&&(projectChecksKind==="project-check-template"?template:explicit)===projectChecksRaw
-    }
     projectCheckProfile=templateChecks!==undefined?bindProjectCheckTemplate(templateChecks,ctx.location.project.id):
       explicitChecks===undefined?undefined:decodeProjectCheckProfile(explicitChecks)
     projectCheckProfileDigest=projectChecksRaw===undefined?null:createHash("sha256").update(projectChecksRaw).digest("hex")
     if(projectCheckProfile&&(projectCheckProfile.sourceRoot!==controller.workRoot||projectCheckProfile.worktreeParent!==p.worktreeParent||
       projectCheckProfile.nativeProjectId!==ctx.location.project.id))nativeUnavailable()
+    refreshProjectChecks=async()=>{
+      const explicit=await deployment.read("project-check-profile","current"),template=await deployment.read("project-check-template","current")
+      if(explicit!==undefined&&template!==undefined)nativeUnavailable()
+      const raw=template??explicit
+      const selected=template!==undefined?bindProjectCheckTemplate(template,ctx.location.project.id):
+        explicit===undefined?undefined:decodeProjectCheckProfile(explicit)
+      if(selected&&(selected.sourceRoot!==controller.workRoot||selected.worktreeParent!==p.worktreeParent||
+        selected.nativeProjectId!==ctx.location.project.id))nativeUnavailable()
+      projectCheckProfile=selected
+      projectCheckProfileDigest=raw===undefined?null:createHash("sha256").update(raw).digest("hex")
+    }
     canonicalCandidate=new CanonicalCandidateActivation(custody,config.projectId,config.controllerSessionID,
       (reference,signal)=>registry.candidateDelivery(config.controllerSessionID,reference,signal),
       (reference,signal)=>registry.candidateTestPlan(config.controllerSessionID,reference,signal),
-      profile=>{
-        const projectChecks=projectCheckProfile?new NativeProjectChecks(native,custody,witness,projectCheckProfile,async(job,signal)=>{
+       profile=>{
+        const selectedChecks=projectCheckProfile,selectedDigest=projectCheckProfileDigest
+        const projectPolicyCurrent=async()=>{
+          const explicit=await deployment.read("project-check-profile","current"),template=await deployment.read("project-check-template","current")
+          if(explicit!==undefined&&template!==undefined)return false
+          const raw=template??explicit
+          return (raw===undefined?null:createHash("sha256").update(raw).digest("hex"))===selectedDigest
+        }
+        const projectChecks=selectedChecks?new NativeProjectChecks(native,custody,witness,selectedChecks,async(job,signal)=>{
           if(!await projectPolicyCurrent())nativeUnavailable()
           const original=await custody.read("candidate-operation",profile.operationId)
           if(original===undefined)nativeUnavailable()
@@ -411,7 +431,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
       })
   }
     transport = await listenNativeTransport(config.transportOrigin, config.transportProof, bridge, adapter, sources,workers,initial,
-      ()=>({pid:process.pid,nativeOrigin:config.nativeOrigin}),retentionProof)
+      undefined,retentionProof)
     await config.activationStage?.("runtime-transport-listening")
     const initialRecovery=await initial.restore() // no model wake, canonical transition or incarnation adoption
     await config.activationStage?.("runtime-initial-restored")
@@ -437,6 +457,61 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
       })
     await config.activationStage?.("runtime-work-tools-registered")
     preparationTool=await ctx.tool.transform(editor=>{
+      const preparationCaller=async(actual:ToolContext)=>{
+        if(actual.sessionID!==config.controllerSessionID||!await registry.controllerPlanningAdmission(actual.sessionID,actual.signal))nativeUnavailable()
+        const work=await registry.resolve(actual)
+        if(work?.scope!=="controller")nativeUnavailable()
+        if(!projectPreparation||!preparationScope)throw new ProjectPreparationHold("PROJECT_REPOSITORY_ADAPTER_UNAVAILABLE")
+        return {work:work!,preparation:projectPreparation!,scope:preparationScope!}
+      }
+      const intentSchema={type:"object",additionalProperties:false,required:["intentId"],
+        properties:{intentId:{type:"string",minLength:1,maxLength:128}}}
+      editor.add({name:"writhelm_prepare_project",
+        description:"Observe and pin this chat's clean source base and actual selected native model settings; create its canonical unqualified profile and prepare deployment where current configuration allows. No owner key, model wake or launch. Dirty source holds without staging/committing it. Retry identical intentId.",
+        input:intentSchema,execute:async(input,actual)=>{
+          closedObject(input,["intentId"])
+          const {work,preparation}=await preparationCaller(actual)
+          return {content:contextJSON(await preparation.prepare((input as any).intentId,work,actual.signal))}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_prepare_task",
+        description:"Prepare one exact executable implementation task from this chat's project preparation and complete approved request packets. Pins knowledge/applicability/verification/input manifests and publishes its task head. Semantic scope/closure remain planner obligations; no execution or owner approval is inferred. Use existing taskId and a new revision to finalize a retained draft. Retry identical intentId.",
+        input:projectTaskSchema(),execute:async(input,actual)=>{
+          const {work,preparation}=await preparationCaller(actual)
+          const knowledge=await registry.planningKnowledgeChannel(actual)
+          const result=await preparation.task(input,work,knowledge,actual.signal)
+          return {content:contextJSON(result)}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_prepare_checks",
+        description:"Select fixed trusted test/build recipes for this project within the agreed technical design. No arbitrary paths, argv, secrets, dependency installation or test execution. An empty project may select its future test recipe. Existing conflicting policy holds; this never authorizes model/worker launch.",
+        input:{type:"object",additionalProperties:false,required:["intentId","recipes"],properties:{
+          intentId:{type:"string",minLength:1,maxLength:128},recipes:{type:"array",minItems:1,maxItems:projectCheckRecipes.length,
+            uniqueItems:true,items:{type:"string",enum:[...projectCheckRecipes]}}}},
+        execute:async(input,actual)=>{
+          const value=closedObject(input,["intentId","recipes"])
+          const {scope}=await preparationCaller(actual)
+          const result=await prepareProjectChecks(scope,deployment,custody,value.intentId,value.recipes,ctx.location.project.id,
+            {signal:actual.signal,authorize:async()=>{await preparationCaller(actual)}})
+          await registry.sourceIdentity(actual.sessionID,actual.signal)
+          await refreshProjectChecks()
+          return {content:contextJSON(result)}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_prepare_dispatch",
+        description:"Record this chat's exact prepared-task graph and bounded candidate-check plan. Generates original preparation/start/resource identities; no worker, reservation, owner choice or model call. safeRepeat is an explicit planner assessment, not inferred from a test name. Then show the graph and request native launch-order selection.",
+        input:{type:"object",additionalProperties:false,required:["intentId","taskIntentIds","checks"],properties:{
+          intentId:{type:"string",minLength:1,maxLength:128},
+          taskIntentIds:{type:"array",minItems:1,maxItems:128,uniqueItems:true,items:{type:"string",minLength:1,maxLength:128}},
+          checks:{type:"array",minItems:1,maxItems:128,items:{type:"object",additionalProperties:false,required:["id","safeRepeat","after"],
+            properties:{id:{type:"string",minLength:1,maxLength:128},safeRepeat:{type:"boolean"},
+              after:{type:"array",maxItems:128,uniqueItems:true,items:{type:"string",minLength:1,maxLength:128}}}}}}},
+        execute:async(input,actual)=>{
+          const value=closedObject(input,["intentId","taskIntentIds","checks"])
+          const {preparation}=await preparationCaller(actual)
+          await refreshProjectChecks()
+          const allowed=[...new Set([...projectCheckRecipes,...(projectCheckProfile?.checks.map(c=>c.id)??[])])]
+          const channel=await registry.dispatchPlanChannel(actual.sessionID)
+          const result=await preparation.plan(value.intentId,value.taskIntentIds,value.checks,allowed,channel,actual.signal)
+          return {content:contextJSON({...result,verificationConfigured:value.checks.every((c:any)=>projectCheckProfile?.checks.some(p=>p.id===c.id))})}
+        },options:{codemode:false}})
       editor.add({name:"writhelm_request_launch_order",
         description:"Propose the exact dispatch plan/task graph for native owner selection; this cannot authorize launch. Empty edges preserve ready-task parallelism; explicit after edges wait for predecessor launch, not result acceptance.",
         input:{type:"object",additionalProperties:false,required:["planId","edges"],properties:{
@@ -461,10 +536,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           const caller=await registry.resolve(actual)
           if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID)nativeUnavailable()
           await registry.sourceIdentity(actual.sessionID,actual.signal)
-          const explicit=await deployment.read("project-check-profile","current"),template=await deployment.read("project-check-template","current")
-          if(explicit!==undefined&&template!==undefined)nativeUnavailable()
-          const currentProfile=template??explicit
-          if((currentProfile===undefined?null:createHash("sha256").update(currentProfile).digest("hex"))!==projectCheckProfileDigest)nativeUnavailable()
+          await refreshProjectChecks()
           return {content:contextJSON({available:projectCheckProfile!==undefined,profileDigest:projectCheckProfileDigest,
             checks:projectCheckProfile?.checks.map(check=>({id:check.id,timeoutMillis:check.timeoutMillis,outputBytes:check.outputBytes}))??[]})}
         },options:{codemode:false}})
@@ -538,7 +610,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
     await config.activationStage?.("runtime-preparation-tools-registered")
     await ctx.tool.reload()
     await config.activationStage?.("runtime-tools-reloaded")
-    reference=Object.freeze({hostId:config.hostId,pid:process.pid,registry,bridge,adapter,initial,sources,custody,deployment,
+    reference=Object.freeze({hostId:config.hostId,registry,bridge,adapter,initial,sources,custody,deployment,
       controllerSessionID:config.controllerSessionID,checkContextPolicy,
       async admitContext(sessionID:string,event?:SessionContext){
         if(adapter.owns(sessionID)){if(event&&initial.managed(sessionID))await initial.configure(event);await adapter.admitContext(sessionID)}

@@ -156,6 +156,16 @@ no access. Every open reauthorizes the original sources; the unchanged packet al
 displayed source bytes. Conflicting declarations refuse. Missing/stale/cross-chat metadata cannot
 enable fallback. English-source preparation remains required for new contracts.
 
+**WF-13 — Preparation failures are errors, not owner review.** Owner correction on 2026-11-20:
+an approval request with unresolved preparation/approval blockers must not be automatically delivered
+as an ordinary decision panel with unavailable actions. Return an explicit preparation error to the
+planner with the exact blockers and preserve the original canonical outcome. A stale/direct/restored
+view must show an explicit error, not a passive source-only review or indefinite preparation message.
+Internal delivery/read/render failures must be visible as errors; never silently swallow them or
+acknowledge the contract as shown. The planner repairs preparation before seeking a decision.
+This changes delivery/UI behavior, not approval/dependency/access guards. WF-11's independent
+service-side negative-feedback eligibility and retained drafts are not deleted or broadened.
+
 ## Finite case obligations
 
 | Region | Expected observation |

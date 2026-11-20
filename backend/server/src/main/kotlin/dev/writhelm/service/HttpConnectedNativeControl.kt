@@ -37,11 +37,15 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
     private fun key(e: ConnectedEnvelope)=e.continuation.id.toString()
     fun identity(): Map<String,JsonValue> = call("identity").fields("hostId","controllerId","principalId","credentialId","sessionID","epoch","workRoots")
     fun startupIdentity(): Map<String,JsonValue> = call("identity-immutable").fields("hostId","controllerId","principalId","credentialId","sessionID","epoch","workRoots")
-    /** Authenticated peer supplies only a process selector. Executable digest and incarnation are
-     * independently read from Linux by the service; this is not a profile qualification. */
-    fun observeProcess(epoch: String,pin: PinnedNativeExecutable): ObservedNativeProcess?=try {
-        val selector=call("process-selector").fields("pid","nativeOrigin")
-        LinuxNativeProcessObserver.observe(selector.getValue("pid").long(),selector.getValue("nativeOrigin").string(),epoch,pin)
+    /** Authenticated logical-host observation; legacy type/name retained temporarily for callers.
+     * Digest describes the selected protocol, never executable bytes or process attestation. */
+    fun observeHostCapability(epoch: String,version: String): ObservedNativeProcess?=try {
+        val current=startupIdentity()
+        workRequire(current.getValue("epoch").string()==epoch,WorkProblem.NATIVE_UNKNOWN)
+        val capability=call("host-capabilities").fields("version","protocol")
+        workRequire(capability.getValue("version").string()==version &&
+            capability.getValue("protocol").string()=="native-logical-host-v2",WorkProblem.NATIVE_UNKNOWN)
+        ObservedNativeProcess(version,Digest.of("native-logical-host-v2:$version".toByteArray()),epoch)
     } catch(_: Exception) { null }
     /** Narrow immutable source witness, not a raw artifact disclosure. May be called by runtime
      * capture under the service monitor: receiving peer must not query current service policy. */

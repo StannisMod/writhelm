@@ -15,11 +15,11 @@ internal object WorkProtocol {
     private val definitions get()=(contract.entries.getValue("\$defs") as JObject).entries
     private fun table(kind:String)=(contract.entries.getValue(kind) as JObject).entries
     fun exported():JsonValue=contract
-    fun validate(kind:String,operation:String,value:JsonValue) {
+    fun validate(kind:String,operation:String,value:JsonValue,modelVersion:Int=2) {
         val schema=table(kind)[operation] ?: return // Internal/non-model operations retain their separate codecs.
-        validateSchema(schema,value)
+        validateSchema(schema,value,modelVersion)
     }
-    internal fun validateSchema(schema:JsonValue,value:JsonValue) {
+    internal fun validateSchema(schema:JsonValue,value:JsonValue,modelVersion:Int=2) {
         var nodes=0
         fun equal(a:JsonValue,b:JsonValue):Boolean=when(a) {
             is JObject -> b is JObject&&a.entries.keys==b.entries.keys&&a.entries.all {(key,x)->equal(x,b.entries.getValue(key))}
@@ -35,6 +35,16 @@ internal object WorkProtocol {
                 "properties","required","then","type","uniqueItems")})return false
             s["\$ref"]?.let {
                 val name=it.string().removePrefix("#/\$defs/")
+                // Model4's existing dispatch records are valid typed work references. The retained
+                // model2 model-facing schema stays unchanged; extend only explicit model4 decoding.
+                if(modelVersion==4 && name=="work-model2--workRef" && v is JObject &&
+                    (v.entries["family"] as? JString)?.value in setOf("dispatch-plans","dispatch-attempts",
+                        "dispatch-materializations","dispatch-closures")){
+                    if(v.entries.keys!=setOf("family","key","digest") ||
+                        !check(definitions.getValue("work-model2--idKey"),v.entries.getValue("key"),depth+1) ||
+                        !check(definitions.getValue("core-codec-v1--digest"),v.entries.getValue("digest"),depth+1))return false
+                    return true
+                }
                 if(!check(definitions[name] ?: return false,v,depth+1))return false
             }
             s["const"]?.let {if(!equal(it,v))return false}

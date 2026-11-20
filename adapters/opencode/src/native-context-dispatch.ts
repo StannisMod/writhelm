@@ -49,7 +49,7 @@ export function registerNativeContextDispatcher(ctx:Plugin.Context,config:Native
     let closed=false
     const runtime=()=>{
       const current=lookup()
-      if(closed||!current||current.hostId!==config.hostId||current.pid!==process.pid)nativeUnavailable()
+      if(closed||!current||current.hostId!==config.hostId)nativeUnavailable()
       return current
     }
     const authority=async(sessionID:string,unfinished=false,profileJSON?:string)=>{

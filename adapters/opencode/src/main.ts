@@ -138,10 +138,13 @@ export const main: Plugin.MainSetup = async ctx => {
       if(ref&&!await journal.shown(i.session.id,ref)&&i.language){
         const bundle=await client.controller.authorizeDisplay({session:i.session,requestId:ref.requestId,
           requestDigest:ref.requestDigest,packetDigest:ref.packetDigest},c)
+        if(!bundle.actionable&&!bundle.resolution)return reply("INCOMPLETE",{pageJSON:JSON.stringify({
+          kind:"approval-preparation-error",requestId:ref.requestId,blockers:bundle.blockers??[]})})
         const source=await (await display(i.session)).sourceLanguage({storeId:client.storeId,projectId:client.projectId,
           sessionID:i.session.id,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest})
         try{selectReviewDisplay(bundle.request.payload.packet,i.language,source?JSON.parse(source).language:undefined)}
-        catch(error){if(error instanceof ReviewDisplayPending)return reply("OK",{pageJSON:""});throw error}
+        catch(error){if(error instanceof ReviewDisplayPending)return reply("INCOMPLETE",{pageJSON:JSON.stringify({
+          kind:"approval-preparation-error",requestId:ref.requestId,blockers:["DISPLAY_PREPARATION_REQUIRED"]})});throw error}
       }
       return reply("OK",{pageJSON:ref&&!await journal.shown(i.session.id,ref)?JSON.stringify(ref):""})
     }),
@@ -151,6 +154,7 @@ export const main: Plugin.MainSetup = async ctx => {
       const client=await automatic.get(i.session,c.window),journal=await delivery(i.session)
       const bundle=await client.controller.authorizeDisplay({session:i.session,requestId:i.requestId,
         requestDigest:i.requestDigest,packetDigest:i.packetDigest},c)
+      requireThat(bundle.actionable===true||!!bundle.resolution,"INCOMPLETE")
       const source=await (await display(i.session)).sourceLanguage({storeId:client.storeId,projectId:client.projectId,
         sessionID:i.session.id,requestId:i.requestId,requestDigest:i.requestDigest,packetDigest:i.packetDigest})
       selectReviewDisplay(bundle.request.payload.packet,i.language,source?JSON.parse(source).language:undefined)

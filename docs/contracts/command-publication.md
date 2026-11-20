@@ -259,3 +259,10 @@ F-001 for those bytes with 10 independently authored passing probes. Author affe
 store + 23 app cases. The corrected bytes are now locally integrated with the interface/native
 candidate; one final affected combined execution passed 120 cases. These are separate runs/scopes,
 not a fabricated full-suite or process-crash pass. PB laws/formats/count limits remain unchanged.
+
+## PB-07–09 clarification — Writer authority, not process identity
+
+Owner approved on 2026-11-20. Publication barriers/recovery concern write authority and the original
+command outcome, not the identity of its originating OS process. An uncertain writer must complete
+under managed control or lose further publication capability. PID/start-time matching or parent death
+is not a substitute. Reopening requires exclusive write access and validated published state.
