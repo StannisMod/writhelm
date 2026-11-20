@@ -132,7 +132,10 @@ export const main: Plugin.MainSetup = async ctx => {
     requested:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(PresentationRequest)(i);await verify(i.session,c.window)
       requireThat(automatic,"UNCONFIGURED")
-      const client=await automatic.get(i.session,c.window),journal=await delivery(i.session)
+      const journal=await delivery(i.session)
+      const client=await (await journal.hasSelection(i.session.id)?
+        automatic.get(i.session,c.window):automatic.ifEnrolled(i.session,c.window))
+      if(!client)return reply("OK",{pageJSON:""}) // No request and enrollment not complete: no owner action.
       if(i.language)await (await display(i.session)).rememberInterface(client.storeId,client.projectId,i.session.id,i.language)
       const ref=await journal.selected(i.session.id,client.projectId)
       if(ref&&!await journal.shown(i.session.id,ref)&&i.language){

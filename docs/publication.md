@@ -1,5 +1,13 @@
 # Publication policy
 
+## P43 — Owner-requested fresh-chat polling fix checkpoint
+
+The owner's follow-up commit instruction authorizes a local checkpoint of the fresh-chat idle
+approval polling and atomic initial owner-client file publication fix, with its synthetic and
+connected model-free regression tests. All changed paths were previously allowed. No push, private
+task/evidence/session export, or full H1/cross-platform acceptance is authorized. Stage explicit
+source/test paths and inspect the complete staged diff; preserve original notices.
+
 ## P42 — Owner-requested preparation/lifecycle/error-handling source checkpoint
 
 The owner's 2026-11-20 instruction to commit the current state authorizes a local checkpoint of

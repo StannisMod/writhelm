@@ -200,10 +200,17 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
         fun retain(name:String,bytes:ByteArray) {
             val file=target.resolve(name)
             if(!Files.exists(file,LinkOption.NOFOLLOW_LINKS)) {
-                FileChannel.open(file,setOf(StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE),
+                // Native-main may poll while enrollment runs. Publish each complete protected
+                // file atomically, never expose a CREATE_NEW inode before its JSON is written.
+                // The enrollment lock serializes initial publishers; an interrupted staged file
+                // remains an explicit hold, not permission to delete/promote unknown contents.
+                val staged=target.resolve(".$name.installing")
+                FileChannel.open(staged,setOf(StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE),
                     PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))).use { channel ->
                     val buffer=java.nio.ByteBuffer.wrap(bytes);while(buffer.hasRemaining())channel.write(buffer);channel.force(true)
                 }
+                require(!Files.exists(file,LinkOption.NOFOLLOW_LINKS))
+                Files.move(staged,file,java.nio.file.StandardCopyOption.ATOMIC_MOVE)
                 FileChannel.open(target,StandardOpenOption.READ).use {it.force(true)}
             }
         }

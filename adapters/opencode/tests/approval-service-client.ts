@@ -89,11 +89,21 @@ try{
   runInNewContext(readFileSync(new URL("../../dist/gui-experimental.cjs",import.meta.url),"utf8"),sandbox)
   const definition=sandbox.module.exports.default??sandbox.module.exports
   closeMain=await definition.main({app:{platform:"desktop",version:"2.2.5"},options:{},
-    client:{session:{get:async()=>({id:session.id,location:{directory:input.work}})},
+    client:{session:{get:async({sessionID}:any)=>({id:sessionID,location:{directory:input.work}})},
       project:{list:async()=>[{canonical:input.work,sandboxes:[]}]}},
     windows:{get:()=>({}),on:()=>{}},storage:{store:()=>({value:{root:""},set:()=>{}})},
     provide:(token:any,implementation:any)=>provided.set(token,implementation),
   })
+  // Exact fresh native chat, not yet enrolled: idle delivery polling must not demand owner keys.
+  // A retained real delivery, however, must still expose missing enrollment as an error.
+  const fresh={...session,id:"ses_fresh_approval_poll",key:"sidecar\nses_fresh_approval_poll"}
+  const presentation=[...provided.values()].find(value=>typeof value.requested==="function")
+  const idle=await presentation.requested({session:fresh,language:"en"},caller)
+  assert.equal(idle.ok,true);assert.equal(idle.pageJSON,"")
+  await assert.rejects(import("node:fs/promises").then(fs=>fs.stat(approvalClientDirectory(input.root,fresh.id))))
+  await delivery.request(fresh.id,ref)
+  const brokenDelivery=await presentation.requested({session:fresh,language:"en"},caller)
+  assert.equal(brokenDelivery.ok,false,"Real retained delivery errors are never swallowed as idle registration")
   let ownerBundleRaw="",loaded=false,answerResult:undefined|{code:string;pending:boolean},answerRaw:any
   let displayLanguage="en"
   const mounted={...session,server:{id:"sidecar"},project:{worktree:input.work}}

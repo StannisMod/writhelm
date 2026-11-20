@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import path from "node:path"
+import * as fs from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { Controller, type HostBoundary } from "./controller.js"
 import { LinuxProtectedFiles } from "./protected.js"
@@ -17,6 +18,21 @@ export class AutomaticApprovalClients {
   private closed=false
   constructor(private readonly root:string,private readonly host:HostBoundary,
     private readonly forbidden:(session:Session)=>Promise<readonly string[]>,private readonly fetcher:typeof fetch=fetch){}
+  /** Idle delivery polling is not enrollment. A fresh chat may legitimately have no completed
+   * owner-client files yet. Only exact absence is pending; malformed/insecure existing files fail
+   * through get(), and a retained delivery intent must always use the required get() path. */
+  async ifEnrolled(session:Session,window:number){
+    requireThat(!this.closed&&path.isAbsolute(this.root),"UNAVAILABLE")
+    await this.host.verify(session,window)
+    requireThat(session.server==="sidecar"&&session.key===`${session.server}\n${session.id}`&&
+      /^ses_[A-Za-z0-9_-]{1,240}$/.test(session.id),"FORBIDDEN")
+    const directory=approvalClientDirectory(this.root,session.id)
+    for(const name of ["binding.json","profile.json"]){
+      try{await fs.lstat(path.join(directory,name))}
+      catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return undefined;throw error}
+    }
+    return this.get(session,window)
+  }
   async get(session:Session,window:number):Promise<{controller:Controller;storeId:string;projectId:string;controllerId:string}>{
     requireThat(!this.closed && path.isAbsolute(this.root) && /^ses_[A-Za-z0-9_-]{1,240}$/.test(session.id),"UNAVAILABLE")
     await this.host.verify(session,window)

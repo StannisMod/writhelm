@@ -22,6 +22,17 @@ export class ApprovalDelivery {
     return {state:await this.shown(sessionID,ref)?"rendered":"requested",reference:approvalReference(ref)}
   }
   /** Explicit presentation selection only. A rendered selection never advances into the backlog. */
+  async hasSelection(sessionID:string):Promise<boolean>{
+    if(!/^ses_[A-Za-z0-9_-]{1,240}$/.test(sessionID))nativeUnavailable()
+    const raw=await this.custody.read("approval-current",sessionID)
+    if(raw===undefined)return false
+    const value=closedObject(exactJSON(raw,nativeUnavailable),["formatVersion","sessionID","reference"])
+    const ref=exactLink(value.reference)
+    if(!ref)nativeUnavailable()
+    this.decode(raw,sessionID,ref.project)
+    if(await this.custody.read("approval-open",key(sessionID,ref))!==raw)nativeUnavailable()
+    return true
+  }
   async selected(sessionID:string,projectId:string):Promise<ExactLink|undefined>{
     const raw=await this.custody.read("approval-current",sessionID)
     if(raw===undefined)return undefined

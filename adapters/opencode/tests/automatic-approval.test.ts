@@ -64,9 +64,32 @@ async function fixture(bundleRaw=fixtureRaw){
   }}
   const clients=()=>new AutomaticApprovalClients(root,host,async()=>[work],fetcher)
   const custody=new LinuxNativeCustody(path.join(root,"approval-delivery"),[work]);await custody.initialize()
-  return {root,work,a,b,other,clients,custody,delivery:new ApprovalDelivery(custody),sends:()=>sends,reply:()=>{lost=false}}
+  return {root,work,a,b,other,clients,custody,install,delivery:new ApprovalDelivery(custody),sends:()=>sends,reply:()=>{lost=false}}
 }
 const open=(session:Session)=>({session,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest})
+
+test("idle fresh-chat polling distinguishes incomplete enrollment from an existing-request failure",async()=>{
+  const f=await fixture(),clients=f.clients()
+  const fresh={...f.a,id:"ses_fresh_start",key:"sidecar\nses_fresh_start"}
+  const directory=approvalClientDirectory(f.root,fresh.id)
+  try{
+    assert.equal(await f.delivery.hasSelection(fresh.id),false)
+    assert.equal(await clients.ifEnrolled(fresh,1),undefined)
+    await assert.rejects(fs.lstat(directory)) // Polling never creates/enrolls an owner client.
+    await assert.rejects(clients.get(fresh,1)) // Explicit required operations remain errors.
+    await fs.mkdir(directory,{mode:0o700})
+    await fs.writeFile(path.join(directory,"binding.json"),"{}",{mode:0o600})
+    assert.equal(await clients.ifEnrolled(fresh,1),undefined,"Partial enrollment is not an approval request")
+    await f.delivery.request(fresh.id,ref)
+    assert.equal(await f.delivery.hasSelection(fresh.id),true)
+    await assert.rejects(clients.get(fresh,1),"A real delivery cannot silently bypass missing enrollment")
+    await f.install(fresh)
+    assert.equal((await clients.ifEnrolled(fresh,1))?.projectId,ref.project)
+    await fs.writeFile(path.join(directory,"profile.json"),"malformed",{mode:0o600})
+    await assert.rejects(clients.ifEnrolled(fresh,1),"Existing corrupt enrollment is never treated as ordinary absence")
+    assert.equal(f.sends(),0)
+  }finally{await clients.close()}
+})
 
 test("approval-only context hold permits exact draft writes and negative feedback, not approval",async()=>{
   const value=JSON.parse(fixtureRaw);value.data.actionable=false;value.data.blockers=["UNAPPROVED_INPUT"]
@@ -115,7 +138,10 @@ test("automatic clients are chat/project bound; exact handles and unknown answer
 
 test("delivery survives reopening, refuses cross-project/stale acknowledgements and is never an answer",async()=>{
   const f=await fixture()
+  assert.equal(await f.delivery.hasSelection(f.a.id),false)
   assert.equal((await f.delivery.request(f.a.id,ref)).state,"requested")
+  assert.equal(await f.delivery.hasSelection(f.a.id),true)
+  assert.equal(await f.delivery.hasSelection(f.b.id),false)
   const restarted=new ApprovalDelivery(f.custody)
   assert.deepEqual(await restarted.current(f.a.id,ref.project),ref)
   assert.equal(await restarted.current(f.b.id,ref.project),undefined)
