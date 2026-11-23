@@ -1,5 +1,16 @@
 # Publication policy
 
+## P44 — Owner-requested import design task checkpoint
+
+The owner explicitly requested a local commit of `docs/tasks/IMPORT-001.md`.
+This scoped decision admits that exact path and its `.gitignore` exception as a
+Writhelm-owned AGPL-3.0-only design preparation record: product decisions, current-code
+references and outstanding design questions. It is not a transcript, imported SOP,
+private evidence or another project's content. The external procedure is referenced
+only by name/relative document path; no personal filesystem paths or source text are included.
+No implementation approval, completed task schema, independent verification or push is implied.
+Stage only this task, `.gitignore` and this policy amendment, and inspect the full staged diff.
+
 ## P43 — Owner-requested fresh-chat polling fix checkpoint
 
 The owner's follow-up commit instruction authorizes a local checkpoint of the fresh-chat idle
