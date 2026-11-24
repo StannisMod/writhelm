@@ -37,7 +37,11 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
         val policyHeader=ports.namespaces["policy"]?.header ?: fail(StoreProblem.UNSUPPORTED)
         if(!StrictJson.encode(policyHeader).contentEquals(StrictJson.encode(obj("formatVersion" to num(policyVersion)))))fail(StoreProblem.UNSUPPORTED)
         if(ports.h1!=null) {
-            integrity(ports.namespaces.keys==setOf("auth","policy","work"))
+            integrity(ports.namespaces.keys-setOf("imports")==setOf("auth","policy","work"))
+            ports.namespaces["imports"]?.let {
+                integrity(StrictJson.encode(it.header).contentEquals(StrictJson.encode(obj("formatVersion" to num(1)))))
+                integrity(ports.h1.importedAuthority!=null)
+            }
             if(!StrictJson.encode(ports.namespaces.getValue("auth").header).contentEquals(StrictJson.encode(obj("formatVersion" to num(2),"profileVersion" to num(2)))))fail(StoreProblem.UNSUPPORTED)
             val header=ports.namespaces.getValue("work").header
             if(listOf(2,4).none { StrictJson.encode(header).contentEquals(StrictJson.encode(obj("formatVersion" to num(1),"modelVersion" to num(it))) ) })fail(StoreProblem.UNSUPPORTED)
@@ -256,6 +260,8 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
                 }
             }
             "commands" -> integrity(Regex("commands/receipts/([0-9a-f]{2})/([0-9a-f]{64})\\.json").matchEntire(path)?.let { it.groupValues[1]==it.groupValues[2].take(2) }==true)
+            "imports" -> integrity(Regex("imports/records/operations/([0-9a-f]{2})/([0-9a-f]{64})\\.json")
+                .matchEntire(path)?.let { it.groupValues[1]==it.groupValues[2].take(2) }==true)
             "policy" -> integrity(path=="policy/admission.json")
         }
     }
@@ -265,8 +271,10 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
         if(h.getValue("formatVersion").int()!=1)fail(StoreProblem.UNSUPPORTED)
         integrity(uuid(h.getValue("storeId"))==storeId && h.getValue("gitObjectFormat").string()=="sha1")
         val registry=(h.getValue("namespaces") as? JObject)?.entries ?: fail(StoreProblem.INTEGRITY)
-        if(registry.keys!=expectedNamespaces.keys)fail(StoreProblem.UNSUPPORTED)
-        expectedNamespaces.forEach { (name,expected) ->
+        val expected=if("imports" in expectedNamespaces && "imports" !in registry)expectedNamespaces-"imports" else expectedNamespaces
+        if(registry.keys!=expected.keys)fail(StoreProblem.UNSUPPORTED)
+        if("imports" !in registry)integrity(s.entries.keys.none { it.startsWith("imports/") })
+        expected.forEach { (name,expected) ->
             if(!StrictJson.encode(registry.getValue(name)).contentEquals(StrictJson.encode(expected)))fail(StoreProblem.UNSUPPORTED)
             val actual=s.file("$name/format.json") ?: fail(StoreProblem.INTEGRITY)
             if(!StrictJson.encode(StrictJson.decode(actual,JsonLimits(bytes=16384))).contentEquals(StrictJson.encode(expected)))fail(StoreProblem.UNSUPPORTED)
@@ -278,7 +286,8 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
         if(policy.formatVersion!=policyVersion)fail(StoreProblem.UNSUPPORTED)
         val paths=s.entries.keys.filter { it.startsWith("core/") }
         val ordered=listOf("core/format.json")+paths.filter { it!="core/format.json" }.sorted()
-        CoreSnapshotCodec().restore(ordered.asSequence().map { CoreEntry(it,s.file(it) ?: fail(StoreProblem.INTEGRITY)) })
+        CoreSnapshotCodec().restore(ordered.asSequence().map { CoreEntry(it,s.file(it) ?: fail(StoreProblem.INTEGRITY)) },
+            ports.h1?.importedAuthority?.invoke(s).orEmpty())
         ports.namespaces.values.forEach { it.validate(s) }
     }
     private fun parents(oid: GitOid): List<GitOid> {
@@ -332,6 +341,16 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
         integrity(receipt.path !in h.entries && receipt.path in c.entries)
         val actual=(h.entries.keys+c.entries.keys).filter { h.entries[it]!=c.entries[it] }.toSet()
         integrity(actual==receipt.writes.map { it.path }.toSet()+receipt.path)
+        if(receipt.identity.operation==ImportPublicationCatalog.ACTIVATE && receipt.outcome is LogicalOutcome.Success) {
+            integrity(h.file("imports/format.json")==null)
+            validateHeaders(h);validateHeaders(c)
+            val old=StrictJson.decode(h.file("store.json")!!).fields("formatVersion","storeId","gitObjectFormat","namespaces")
+            val next=StrictJson.decode(c.file("store.json")!!).fields("formatVersion","storeId","gitObjectFormat","namespaces")
+            integrity(StrictJson.encode(JObject(old-"namespaces")).contentEquals(StrictJson.encode(JObject(next-"namespaces"))))
+            val a=(old.getValue("namespaces") as JObject).entries
+            val b=(next.getValue("namespaces") as JObject).entries
+            integrity(b.keys==a.keys+"imports" && StrictJson.encode(JObject(b-"imports")).contentEquals(StrictJson.encode(JObject(a))))
+        }
         if(receipt.journalVersion!=journalVersion)fail(StoreProblem.UNSUPPORTED)
         receipt.writes.forEach { w ->
             val before=h.file(w.path); val after=c.file(w.path)
@@ -384,6 +403,17 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
         integrity(before!=null || after!=null)
         if(before!=null)integrity(key.mutable)
         if(after==null) { integrity(key.removable); return }
+        if(key.namespace=="imports") {
+            integrity(ports.h1!=null && "imports" in ports.namespaces)
+            if(key.family in setOf("registry","format"))integrity(uuid(key.key)==storeId)
+            if(key.family=="format") {
+                integrity(before==null && after.contentEquals(StrictJson.encode(obj("formatVersion" to num(1)))))
+            } else if(key.family=="registry") {
+                integrity(before!=null)
+                integrity(uuid(key.key)==storeId)
+            } else ports.h1!!.validateRecord(key,after,!admission)
+            return
+        }
         if(ports.h1!=null && key.namespace in setOf("auth","work")) {
             validateH1Record(key,before,after,!admission)
             return
@@ -446,6 +476,19 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
     }
     private fun validateResultReference(c: StoreSnapshot,r: Receipt) {
         val outcome=r.outcome as? LogicalOutcome.Success ?: return
+        if(outcome.operation in ImportPublicationCatalog.operations) {
+            if(outcome.operation==ImportPublicationCatalog.ACTIVATE) {
+                integrity(c.file("imports/format.json")!=null);return
+            }
+            val key=ImportPublicationCatalog.key(outcome.result)
+            val raw=c.file(key.path) ?: fail(StoreProblem.INTEGRITY)
+            val result=outcome.result.fields("key","generation","digest")
+            integrity(sha(raw)==digest(result.getValue("digest")).hex)
+            val e=StrictJson.decode(raw,JsonLimits(bytes=8*1024*1024,stringBytes=2*1024*1024,collection=16384,tokens=500000))
+                .fields("formatVersion","family","key","payload")
+            val generation=(e.getValue("payload") as? JObject)?.entries?.get("generation") ?: fail(StoreProblem.INTEGRITY)
+            integrity(generation.long()==result.getValue("generation").long());return
+        }
         if(outcome.operation in H1Catalog.workOperations) {
             val key=H1Catalog.result(outcome.operation,outcome.result)
             val raw=c.file(key.path) ?: fail(StoreProblem.INTEGRITY)
@@ -479,6 +522,13 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
     }
     private fun validateCommandResult(c: StoreCommand,o: LogicalOutcome.Success) {
         val payload=(c.payload as JObject).entries
+        if(c.operation in ImportPublicationCatalog.operations) {
+            if(c.operation==ImportPublicationCatalog.ACTIVATE) { integrity(uuid(o.result)==c.projectId);return }
+            val result=ImportPublicationCatalog.key(o.result).key.fields("projectId","importId")
+            val selected=if(c.operation==ImportPublicationCatalog.OPEN)payload.getValue("importId")
+                else ((payload.getValue("command") as JObject).entries.getValue("importId"))
+            integrity(uuid(result.getValue("projectId"))==c.projectId && result.getValue("importId")==selected);return
+        }
         if(c.operation in H1Catalog.workOperations) {
             val key=H1Catalog.result(c.operation,o.result)
             val expected=when(c.operation) {
@@ -625,7 +675,7 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
             try {
                 // Only explicit empty designated directories, apart from our own owner artifacts.
                 Files.list(directory).use { stream -> integrity(stream.allMatch { it.fileName.toString() in setOf("owner.lock","runtime-active") }) }
-                integrity(ports.namespaces.keys==if(ports.h1==null)setOf("auth","policy") else setOf("auth","policy","work"))
+                integrity(ports.namespaces.keys-setOf("imports")==if(ports.h1==null)setOf("auth","policy") else setOf("auth","policy","work"))
                 if(admission.formatVersion!=if(ports.h1==null)1 else 2)fail(StoreProblem.UNSUPPORTED)
                 val git=NativeGit(owner,processBounds); git.qualify(); git.initialize()
                 val store=GitCommandStore(owner,git,storeId,ports,bounds,publication)

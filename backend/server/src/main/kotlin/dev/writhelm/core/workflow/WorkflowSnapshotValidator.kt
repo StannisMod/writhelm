@@ -39,7 +39,7 @@ internal object WorkflowSnapshotValidator {
         graph(s.resolutions.keys.all { it in s.requests })
         s.requests.forEach { (id,r) ->
             edge(); graph(id==r.id)
-            graph(validReviewFollowup(r.packet,s.requests,s.resolutions,s.approvals.keys))
+            graph(validReviewFollowup(r.packet,s.requests,s.resolutions,s.approvals.keys+s.imported.keys))
             r.packet.references.forEach { valid(it,r.projectId) }; contexts(r.packet.references,r.packet.contexts)
             graph(r.generations.keys==r.packet.items.map { it.target.subject() }.toSet())
             graph(r.generations.values.all { it>=0 })
@@ -62,19 +62,29 @@ internal object WorkflowSnapshotValidator {
         }
         graph(s.approvals.keys==approved)
         s.approvals.forEach { (ref,t) ->
-            valid(ref); graph(t.origin==ref && t.assessmentIds.isEmpty())
+            valid(ref); graph(t.origin==ref && t.assessmentIds.isEmpty() && t.imported==null)
             val resolution=s.resolutions[t.requestId] ?: refuse(CodecProblem.INVALID_GRAPH)
             graph(resolution.answer==StructuredAnswer.Approve && ref in resolution.approved && resolution.actor.principalId==t.approvedBy)
         }
-        graph(s.heads.keys==successful.keys && s.generations.keys==successful.keys)
+        val roots=LinkedHashMap<SubjectKey,KnowledgeReference>()
+        s.imported.forEach { (ref,t) ->
+            valid(ref);graph(t.origin==ref && t.imported!=null && t.requestId==null &&
+                t.approvedBy==null && t.assessmentIds.isEmpty())
+            graph(roots.put(ref.subject(),ref)==null)
+        }
+        val subjects=successful.keys+roots.keys
+        graph(s.heads.keys==subjects && s.generations.keys==subjects)
         val chains=LinkedHashMap<SubjectKey,List<KnowledgeReference?>>()
-        successful.forEach { (subject,steps) ->
+        subjects.forEach { subject ->
+            val steps=successful[subject].orEmpty()
             val ordered=steps.sortedBy { it.first }; val chain=ArrayList<KnowledgeReference?>(); chain.add(null)
+            roots[subject]?.let { chain.add(it) }
+            val offset=chain.size-1
             ordered.forEachIndexed { index,(guard,item) ->
-                edge(); graph(guard==index.toLong() && item.before==chain.last() && item.target.subject()==subject)
+                edge(); graph(guard==(index+offset).toLong() && item.before==chain.last() && item.target.subject()==subject)
                 chain.add(item.target)
             }
-            graph(s.generations[subject]==ordered.size.toLong() && s.heads[subject]==chain.last())
+            graph(s.generations[subject]==(ordered.size+offset).toLong() && s.heads[subject]==chain.last())
             chains[subject]=chain
         }
         // Pending/rejected guards may be old, but must name a retained historical cursor, not be rebound.
@@ -94,6 +104,7 @@ internal object WorkflowSnapshotValidator {
                 edge(); graph(link.source in a.references && link.target in a.references)
                 graph(link.source !in batchTargets)
                 graph(link.source!=link.target && link.source.subject()==link.target.subject())
+                graph(link.target !in s.imported)
                 graph(bytes(link.source)==bytes(link.target))
                 if(link.source is ClauseReference)graph(contextBytes(link.source)==contextBytes(link.target))
                 graph(link.target !in links); links[link.target]=StoredContinuity(link.source,id)
@@ -110,7 +121,7 @@ internal object WorkflowSnapshotValidator {
                 if(length++>=maxDepth)refuse(CodecProblem.RESOURCE_UNAVAILABLE)
                 current=link.source
             }
-            graph(current in s.approvals)
+            graph(current in s.approvals || current in s.imported)
         }
         fun historicalAuthority(start: KnowledgeReference) {
             val pending=ArrayDeque<Pair<KnowledgeReference,Int>>(); pending.add(start to 0)
@@ -123,7 +134,7 @@ internal object WorkflowSnapshotValidator {
                     val revision=revisions.getValue(ref.revision)
                     if(revision.structure.context.isNotEmpty())pending.add(revision.contextReference() to depth+1)
                 }
-                if(ref !in s.approvals) {
+                if(ref !in s.approvals && ref !in s.imported) {
                     val link=s.continuity[ref] ?: refuse(CodecProblem.INVALID_GRAPH)
                     pending.add(link.source to depth+1)
                 }
@@ -143,8 +154,9 @@ internal object WorkflowSnapshotValidator {
                 graph(link.assessmentId==id); current=link.source
             }
             graph(current==t.origin)
-            val original=s.approvals[t.origin] ?: refuse(CodecProblem.INVALID_GRAPH)
-            graph(t.requestId==original.requestId && t.approvedBy==original.approvedBy)
+            val original=(if(t.imported==null)s.approvals[t.origin] else s.imported[t.origin])
+                ?: refuse(CodecProblem.INVALID_GRAPH)
+            graph(t.requestId==original.requestId && t.approvedBy==original.approvedBy && t.imported==original.imported)
         }
         s.manifests.forEach { (id,m) ->
             edge(); graph(id==m.id && m.clauses.isNotEmpty())

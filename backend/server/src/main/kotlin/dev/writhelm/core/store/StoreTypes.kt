@@ -30,7 +30,11 @@ internal class StoreCommand private constructor(private val value: JObject,val r
         /** Required codec binding; the generic legacy decoder deliberately refuses command3. */
         fun decodeH1(bytes: ByteArray,bindings: H1PublicationBindings): StoreCommand {
             val limits=JsonLimits(bytes=2*1024*1024,stringBytes=65536,depth=32,collection=1024,tokens=100000)
-            val v=StrictJson.decodeWorkCommand(bytes,limits,bodyBytes=1024*1024)
+            val initial=StrictJson.decodeWorkCommand(bytes,JsonLimits(bytes=2*1024*1024,stringBytes=1536*1024),bodyBytes=1024*1024)
+            val initialOp=(initial as? JObject)?.entries?.get("operation")?.string()
+            val selectedLimits=if(initialOp in ImportPublicationCatalog.operations)
+                JsonLimits(bytes=2*1024*1024,stringBytes=1536*1024,collection=16384,tokens=500000) else limits
+            val v=if(initialOp in ImportPublicationCatalog.operations)initial else StrictJson.decodeWorkCommand(bytes,limits,bodyBytes=1024*1024)
             val f=v.fields("formatVersion","requestKey","projectId","operation","payload")
             if(f.getValue("formatVersion").int()!=3 || f.getValue("operation").string() !in H1Catalog.operations)fail(StoreProblem.UNSUPPORTED)
             val op=f.getValue("operation").string()
@@ -38,7 +42,7 @@ internal class StoreCommand private constructor(private val value: JObject,val r
             // Frozen copy in/out: trusted codecs cannot retain or change presentation identity.
             val canonicalBytes=bindings.canonicalize(bytes.copyOf())
             val canonicalValue=if(op in H1Catalog.authOperations)StrictJson.decode(canonicalBytes,JsonLimits(bytes=16384,stringBytes=1024,depth=16,collection=64,tokens=2048),true)
-                else StrictJson.decodeWorkCommand(canonicalBytes,limits,bodyBytes=1024*1024,unavailable=true)
+                else StrictJson.decodeWorkCommand(canonicalBytes,selectedLimits,bodyBytes=1024*1024,unavailable=true)
             val canonical=canonicalValue as? JObject ?: fail(StoreProblem.INTEGRITY)
             val c=canonical.fields("formatVersion","requestKey","projectId","operation","payload")
             listOf("formatVersion","requestKey","projectId","operation").forEach { integrity(StrictJson.encode(f.getValue(it)).contentEquals(StrictJson.encode(c.getValue(it)))) }
@@ -87,7 +91,7 @@ internal data class CommandIdentity(val principalId: UUID,val projectId: UUID,va
 /** Only generated physical keys; this is NOT a raw-path patch interface. */
 internal class RecordKey(val namespace: String,val family: String,val key: JsonValue) {
     init {
-        integrity(namespace in setOf("core","auth","work"))
+        integrity(namespace in setOf("core","auth","work","imports"))
         if(namespace=="core") when(family) {
             "revisions","proposals" -> revisionKey(key)
             "grants" -> grantKey(key)
@@ -98,6 +102,10 @@ internal class RecordKey(val namespace: String,val family: String,val key: JsonV
             else -> fail(StoreProblem.UNSUPPORTED)
         } else if(namespace=="work") {
             if(family=="bodies")digest(key) else WorkIdentityCodec().decodeKey(H1Catalog.family(family),StrictJson.encode(key))
+        } else if(namespace=="imports") when(family) {
+            "operations" -> { val f=key.fields("projectId","importId");uuid(f.getValue("projectId"));uuid(f.getValue("importId")) }
+            "registry","format" -> uuid(key)
+            else -> fail(StoreProblem.UNSUPPORTED)
         } else when(family) {
             "principals","projects","credentials","controllers","delegations" -> uuid(key)
             "grant-guards","work-grants" -> grantKey(key)
@@ -105,6 +113,11 @@ internal class RecordKey(val namespace: String,val family: String,val key: JsonV
         }
     }
     val path: String get() {
+        if(namespace=="imports")return when(family) {
+            "registry" -> "store.json"
+            "format" -> "imports/format.json"
+            else -> CoreRecordCodec.path(family,key,8*1024*1024).replaceFirst("core/","imports/")
+        }
         if(namespace=="core" && family=="bodies")return bodyPath(digest(key))
         if(namespace=="work") {
             if(family=="bodies")return "work/bodies/${digest(key).hex.take(2)}/${digest(key).hex}.txt"
@@ -112,7 +125,7 @@ internal class RecordKey(val namespace: String,val family: String,val key: JsonV
         }
         return CoreRecordCodec.path(family,key,8*1024*1024).replaceFirst("core/","$namespace/")
     }
-    val mutable: Boolean get()=when(namespace) { "core" -> family in setOf("grants","heads","generations"); "work" -> family!="bodies" && H1Catalog.family(family).mutable; else -> family in setOf("credentials","grant-guards","work-grants","delegations") }
+    val mutable: Boolean get()=when(namespace) { "core" -> family in setOf("grants","heads","generations"); "work" -> family!="bodies" && H1Catalog.family(family).mutable; "imports" -> true; else -> family in setOf("credentials","grant-guards","work-grants","delegations") }
     val removable: Boolean get()=namespace=="core" && family=="grants"
 }
 internal fun grantKey(v: JsonValue) { val f=v.fields("principalId","projectId"); uuid(f.getValue("principalId")); uuid(f.getValue("projectId")) }
@@ -130,7 +143,8 @@ internal sealed interface LogicalOutcome {
     class Success(val operation: String,val result: JsonValue,val domainReplayed: Boolean): LogicalOutcome {
         init {
             integrity(operation in coreOperations+authOperations+H1Catalog.operations)
-            if(operation in H1Catalog.workOperations)H1Catalog.result(operation,result)
+            if(operation in ImportPublicationCatalog.operations && operation!=ImportPublicationCatalog.ACTIVATE)ImportPublicationCatalog.key(result)
+            else if(operation in H1Catalog.workOperations)H1Catalog.result(operation,result)
             else
             when(operation) {
                 "propose_revision" -> revisionKey(result)
@@ -142,7 +156,7 @@ internal sealed interface LogicalOutcome {
         override fun json()=obj("kind" to str("success"),"operation" to str(operation),"result" to result,"domainReplayed" to JBoolean(domainReplayed))
     }
     class Rejected(val domain: String,val code: String): LogicalOutcome {
-        init { integrity(when(domain) { "auth" -> code in H1Catalog.authCodes; "core" -> code in coreRejections; "work" -> H1Catalog.workCodes.values.any { code in it }; else -> false }) }
+        init { integrity(when(domain) { "auth" -> code in H1Catalog.authCodes; "core" -> code in coreRejections; "work" -> H1Catalog.workCodes.values.any { code in it }; "import" -> code in ImportPublicationCatalog.codes; else -> false }) }
         override fun json()=obj("kind" to str("rejected"),"domain" to str(domain),"code" to str(code))
     }
 }
@@ -159,6 +173,7 @@ internal class Receipt(val storeId: UUID,val identity: CommandIdentity,val finge
             // Legacy auth-service rejection is intentionally the original core/auth union (e.g.
             // core revoke_access can exhaust its AUTH guard). Never reinterpret fingerprints1/2.
             when(identity.operation) {
+                in ImportPublicationCatalog.operations -> integrity(outcome.domain=="import" && outcome.code in ImportPublicationCatalog.codes)
                 in H1Catalog.workOperations -> integrity(outcome.domain=="work" && outcome.code in H1Catalog.workCodes.getValue(identity.operation))
                 in H1Catalog.authOperations -> integrity(outcome.domain=="auth" && outcome.code in H1Catalog.authCodes)
                 else -> integrity(outcome.domain=="core" && outcome.code in coreRejections || outcome.domain=="auth" && outcome.code in authRejections)
@@ -172,6 +187,28 @@ internal class Receipt(val storeId: UUID,val identity: CommandIdentity,val finge
         if(outcome is LogicalOutcome.Success && !outcome.domainReplayed)validateEffectShape(outcome)
     }
     private fun validateEffectShape(o: LogicalOutcome.Success) {
+        if(o.operation in ImportPublicationCatalog.operations) {
+            if(o.operation==ImportPublicationCatalog.ACTIVATE) {
+                integrity(writes.size==2 && writes.all { it.record.namespace=="imports" } &&
+                    writes.map { it.record.family }.toSet()==setOf("registry","format"))
+                integrity(writes.single { it.record.family=="registry" }.beforeDigest!=null &&
+                    writes.single { it.record.family=="format" }.beforeDigest==null)
+            } else {
+                val key=ImportPublicationCatalog.key(o.result)
+                val primary=writes.singleOrNull { it.path==key.path } ?: fail(StoreProblem.INTEGRITY)
+                integrity(primary.afterDigest==digest(o.result.fields("key","generation","digest").getValue("digest")).hex)
+                integrity((primary.beforeDigest==null)==(o.operation==ImportPublicationCatalog.OPEN))
+                if(o.operation=="import_finalize_import") {
+                    val extra=writes.filter { it.path!=key.path }
+                    integrity(extra.all { it.record.namespace=="core" && it.record.family in setOf("heads","generations") &&
+                        it.beforeDigest==null && it.afterDigest!=null })
+                    val heads=extra.filter { it.record.family=="heads" }.map { StrictJson.encode(it.record.key).decodeToString() }.toSet()
+                    val guards=extra.filter { it.record.family=="generations" }.map { StrictJson.encode(it.record.key).decodeToString() }.toSet()
+                    integrity(heads==guards && extra.size==heads.size*2)
+                } else integrity(writes.size==1)
+            }
+            return
+        }
         fun key(namespace: String,family: String,value: JsonValue)=RecordKey(namespace,family,value)
         fun required(k: RecordKey,new: Boolean=false,delete: Boolean=false) {
             val w=writes.singleOrNull { it.path==k.path } ?: fail(StoreProblem.INTEGRITY)
@@ -268,7 +305,7 @@ internal class StorePorts(namespaces: Map<String,NamespaceValidator>,
     val validateHistoricalReceipt: (StoreSnapshot,Receipt)->Unit,
     val fileRead: (String)->Unit={ },val h1: H1PublicationBindings?=null) {
     val namespaces: Map<String,NamespaceValidator> = Collections.unmodifiableMap(LinkedHashMap(namespaces))
-    init { integrity(namespaces.keys.all { it in if(h1==null)setOf("auth","policy") else setOf("auth","policy","work") }) }
+    init { integrity(namespaces.keys.all { it in if(h1==null)setOf("auth","policy") else setOf("auth","policy","work","imports") }) }
 }
 internal data class StoreBounds(val attempts: Int=3,val commandMillis: Long=45000,val treeBytes: Int=16*1024*1024,val files: Int=32768,val historyCommits: Int=4096,val auditBytes: Long=128L*1024*1024,val auditMillis: Long=45000) {
     init { require(attempts in 1..3 && commandMillis in 1..45000 && treeBytes in 1..16*1024*1024 && files in 1..32768 && historyCommits in 1..4096 && auditBytes in 1..128L*1024*1024 && auditMillis in 1..45000) }

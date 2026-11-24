@@ -63,7 +63,8 @@ export class NativeWorkerRestoration {
     const residual = contextJSON({ formatVersion: 1, kind: "restored-residual-not-norms", checkpoint: ref,
       originalAssignment: checkpoint.payload.assignment, handoff: checkpoint.payload.handoff,
       tracker: parse(frame.planJSON), entries, pending: checkpoint.payload.pending,
-      retainedHistoricalArtifacts: checkpoint.payload.artifacts, report,
+      retainedHistoricalArtifacts: checkpoint.payload.artifacts,
+      ...(checkpoint.payload.stageResults?.length?{retainedStageResults:checkpoint.payload.stageResults}:{}),report,
       provenance: { locatorId: source.locatorId, packetDigest: cut.payload.packetDigest, nativeMessages: cut.payload.nativeMessages } },256*1024)
     return Object.freeze({ checkpoint: ref, packet: frame.packet, residual, safeContextAccess: latest.safeContextAccess === true })
   }

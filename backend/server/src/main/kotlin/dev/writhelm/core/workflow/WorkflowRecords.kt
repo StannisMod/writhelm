@@ -5,6 +5,7 @@ import dev.writhelm.core.knowledge.ClauseId
 import dev.writhelm.core.knowledge.ClauseReference
 import dev.writhelm.core.knowledge.ContextReference
 import dev.writhelm.core.knowledge.DocumentKey
+import dev.writhelm.core.knowledge.Digest
 import dev.writhelm.core.knowledge.KnowledgeReference
 import dev.writhelm.core.knowledge.Utf8Content
 import java.util.Collections
@@ -113,13 +114,33 @@ class ConsistencyAssessment(
     }
 }
 
-class ApprovalTrace internal constructor(
+/** Exact retained origin of a migrated rule; it is NOT a historical owner decision. */
+data class ImportedAuthorityOrigin(
+    val importId: UUID,
+    val sourceId: UUID,
+    val sourceDigest: Digest,
+    val start: Int,
+    val end: Int,
+    val scopeDecisionId: UUID,
+) {
+    init { require(start >= 0 && end > start) }
+}
+
+class ApprovalTrace private constructor(
     val origin: KnowledgeReference,
-    val requestId: UUID,
-    val approvedBy: UUID,
-    assessmentIds: List<UUID> = emptyList(),
+    val requestId: UUID?,
+    val approvedBy: UUID?,
+    val imported: ImportedAuthorityOrigin?,
+    assessmentIds: List<UUID>,
 ) {
     val assessmentIds = frozenList(assessmentIds)
+    internal constructor(origin: KnowledgeReference,requestId: UUID,approvedBy: UUID,assessmentIds: List<UUID> = emptyList()):
+        this(origin,requestId,approvedBy,null,assessmentIds)
+    internal fun continued(assessment: UUID)=ApprovalTrace(origin,requestId,approvedBy,imported,assessmentIds+assessment)
+    internal companion object {
+        fun inherited(origin: KnowledgeReference,imported: ImportedAuthorityOrigin,assessments: List<UUID> = emptyList())=
+            ApprovalTrace(origin,null,null,imported,assessments)
+    }
 }
 
 class ApprovalResolution internal constructor(

@@ -39,11 +39,51 @@ internal class H1BoundaryValidator(private val cache: H1SnapshotCache) {
         } else cache.load(candidateC) // bounded historical cold restore, never normal-body rescanning
         validateAuthPreservation(before,after,receipt)
         validateRecordedActors(after,receipt)
+        validateKnowledgeConsumption(before,after,receipt)
         if(receipt.identity.operation=="bind_dispatch_attempt" && receipt.outcome is LogicalOutcome.Success)
             validateDispatchAttempt(parentH,before,after,receipt)
         if(receipt.identity.operation in H1Catalog.workOperations)validateWork(before,after,credential,receipt)
         else validateAuthority(before,after,credential,receipt)
         cache.remember(after)
+    }
+    /** Frozen provenance alone cannot prove a pin/link was permitted before a later withdrawal.
+     * Reconstruct the immutable successful operation against ORIGINAL H, never today's authority. */
+    private fun validateKnowledgeConsumption(h:H1BoundState,c:H1BoundState,r:Receipt) {
+        val outcome=r.outcome as? LogicalOutcome.Success ?: return
+        if(outcome.operation !in setOf("pin_consumer","record_assessment"))return
+        val after=c.core.snapshot(8192)
+        val id=uuid(outcome.result)
+        val actor=Actor(r.identity.principalId)
+        val paths=linkedSetOf<String>()
+        fun path(family:String,key:JsonValue) { paths.add(RecordKey("core",family,key).path) }
+        val payload:CommandPayload
+        val expected:ApprovalWorkflow
+        if(outcome.operation=="pin_consumer") {
+            val manifest=after.manifests[id] ?: fail(StoreProblem.INTEGRITY)
+            integrity(manifest.projectId==r.identity.projectId)
+            payload=CommandPayload.Pin(id,manifest.consumerId,manifest.clauses,manifest.contexts,manifest.dependencies,manifest.assessmentId)
+            val result=h.core.pin(actor,r.identity.projectId,id,manifest.consumerId,manifest.clauses,
+                manifest.contexts,manifest.dependencies,manifest.assessmentId) as? WorkflowResult.Success ?: fail(StoreProblem.INTEGRITY)
+            expected=result.value.state
+            path("manifests",uuid(id))
+        } else {
+            val assessment=after.assessments[id]?.assessment ?: fail(StoreProblem.INTEGRITY)
+            integrity(assessment.projectId==r.identity.projectId)
+            payload=CommandPayload.Assess(assessment)
+            val result=h.core.assess(actor,assessment) as? WorkflowResult.Success ?: fail(StoreProblem.INTEGRITY)
+            expected=result.value.state
+            path("assessments",uuid(id))
+            assessment.links.forEach { path("continuity",reference(it.target)) }
+            assessment.blocked.forEach { path("blocked",reference(it)) }
+        }
+        integrity(CommandCodec().fingerprint(CoreCommand(r.identity.requestKey,r.identity.projectId,payload)).hex==r.fingerprint)
+        fun records(state:ApprovalWorkflow)=CoreRecordCodec.records(state.snapshot(8192)).filter { it.path(4*1024*1024) in paths }
+            .associate { it.path(4*1024*1024) to StrictJson.encode(CoreRecordCodec.envelope(it.family,it.key,it.payload())) }
+        val beforeRecords=records(h.core)
+        val expectedRecords=records(expected).filter { (key,bytes)->beforeRecords[key]?.contentEquals(bytes)!=true }
+        integrity(r.writes.map { it.path }.toSet()==expectedRecords.keys)
+        val actualRecords=records(c.core)
+        expectedRecords.forEach { (key,bytes)->integrity(bytes.contentEquals(actualRecords[key])) }
     }
     private fun validateDispatchAttempt(parent:StoreSnapshot,h:H1BoundState,c:H1BoundState,r:Receipt) {
         val result=H1Catalog.result(r.identity.operation,(r.outcome as LogicalOutcome.Success).result)

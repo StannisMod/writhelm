@@ -4,13 +4,13 @@ package dev.writhelm.core.codec
 /**
  * Interpreter for the finite retained structural JSON Schema vocabulary. No filesystem/network ref
  * resolution and no executable source. WorkCodec still owns exact numeric/token/byte limits, domain
- * construction, same-project and semantic laws. Every exported model shape is this same resource.
+ * construction, same-project and semantic laws. Export includes the explicit additive T4 extension.
  */
 internal object WorkProtocol {
     private val contract:JObject by lazy {
         val raw=WorkProtocol::class.java.getResourceAsStream("/writhelm/model-work-v1.json")
             ?.use {it.readBytes()} ?: error("Missing packaged work protocol")
-        StrictJson.decode(raw,JsonLimits(bytes=2*1024*1024,collection=8192,tokens=200000)) as JObject
+        TaskStagesProtocol.extend(StrictJson.decode(raw,JsonLimits(bytes=2*1024*1024,collection=8192,tokens=200000)) as JObject)
     }
     private val definitions get()=(contract.entries.getValue("\$defs") as JObject).entries
     private fun table(kind:String)=(contract.entries.getValue(kind) as JObject).entries

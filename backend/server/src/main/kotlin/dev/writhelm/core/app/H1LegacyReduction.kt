@@ -27,7 +27,7 @@ internal class H1LegacyReduction(private val limits: AppLimits=AppLimits()) {
                     integrity(grantDigest(e.projectId,e.principalId,old)==p.beforeDigest)
                     val grants=s.grants.filterNot { it.principalId==e.principalId && it.projectId==e.projectId }+
                         listOfNotNull(p.capabilities?.let { Grant(e.principalId,e.projectId,it) })
-                    core=ApprovalWorkflow.restoreValidated(WorkflowSnapshot(s.revisions,grants,s.proposals,s.requests,s.resolutions,s.approvals,s.continuity,s.assessments,s.manifests,s.heads,s.generations,s.blocked))
+                    core=ApprovalWorkflow.restoreValidated(WorkflowSnapshot(s.revisions,grants,s.proposals,s.requests,s.resolutions,s.approvals,s.continuity,s.assessments,s.manifests,s.heads,s.generations,s.blocked,s.imported))
                 }
                 val payload=command.payload as JObject
                 val resultId=when(command.operation) {

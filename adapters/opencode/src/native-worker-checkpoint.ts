@@ -82,7 +82,8 @@ export class NativeWorkerCheckpoints {
     const data = { task, assignment, manifest: parse(frame.manifestJSON), loadedView: view.key, sourceCutId: cutKey.id,
       plan: plan.key, planGeneration: plan.payload.generation, memory: memoryKey, planSteps: plan.payload.steps,
       artifacts: checkpoint?.payload.artifacts ?? [], pending: pendingItems, report,
-      handoff: "unfinished", retrospective: null, result: null, notification: null }
+      handoff: "unfinished", retrospective: null, result: null, notification: null,
+      ...(checkpoint?.payload.stageResults?.length?{stageResults:checkpoint.payload.stageResults}:{}) }
     const checkpointRecord = record("checkpoints", checkpointKey, data)
     if (!Array.isArray(frame.reusableBodies)) nativeUnavailable()
     const reusable = new Map<string, number>()

@@ -423,6 +423,7 @@ internal class WorkState private constructor(
                 is WSourceCutsPayload -> { val v=p.value;val b=(bind(v.assignment).payload as WAssignmentBindingsPayload).value
                     graph(b.task==v.task && b.profile==v.profile && b.execution.nativeHostId==v.nativeHostId && b.execution.nativeSessionId==v.nativeSessionId) }
                 is WCheckpointsPayload -> { val v=p.value;val b=(bind(v.assignment).payload as WAssignmentBindingsPayload).value
+                    validateStageResults((task(v.task).payload as WTaskRevisionsPayload).value,v.stageResults)
                     graph(b.task==v.task && b.manifest==v.manifest)
                     val m=(required(WorkFamily.MEMORY,v.memory).payload as WMemoryPayload).value
                     graph(m.assignment==v.assignment && m.task==v.task && m.sourceCutId==v.sourceCutId)

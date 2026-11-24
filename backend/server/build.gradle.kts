@@ -12,14 +12,38 @@ application {
     applicationName = "writhelm-test-client"
 }
 
+// Explicit Linux cleanup adapter, not a portable default or a runtime compiler.
+// Other platform packages intentionally contain no Linux executable.
+if (System.getProperty("os.name") == "Linux") {
+    val helper = layout.buildDirectory.file("generated/import-cleanup/writhelm/native/linux/import-cleanup")
+    val compileImportCleanup = tasks.register<Exec>("compileLinuxImportCleanup") {
+        inputs.file("native/import-cleanup/linux/main.c")
+        outputs.file(helper)
+        outputs.file(helper.map { it.asFile.resolveSibling("import-cleanup.sha256") })
+        doFirst { helper.get().asFile.parentFile.mkdirs() }
+        commandLine("/usr/bin/cc", "-std=c11", "-O2", "-D_FORTIFY_SOURCE=2", "-fstack-protector-strong",
+            "-Wall", "-Wextra", "-Werror", "-o", helper.get().asFile.absolutePath,
+            layout.projectDirectory.file("native/import-cleanup/linux/main.c").asFile.absolutePath)
+        doLast {
+            val bytes=helper.get().asFile.readBytes()
+            val digest=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            helper.get().asFile.resolveSibling("import-cleanup.sha256").writeText(digest)
+        }
+    }
+    tasks.named<ProcessResources>("processResources") {
+        dependsOn(compileImportCleanup)
+        from(layout.buildDirectory.dir("generated/import-cleanup"))
+    }
+}
+
 // The canonical codecs are the current wire-format authority, not a handwritten approximation
 // advertised as a complete JSON Schema. Ship exact public contract sources with content digests.
 val clientContractGroups = mapOf(
-    "work-command3" to listOf("work/WorkCodec.kt", "work/WorkValues.kt", "work/WorkValueRegistry.kt", "work/WorkValueDecoders.kt", "work/WorkValueEncoders.kt", "codec/WorkProtocol.kt", "protocol/model-work-v1.json"),
+    "work-command3" to listOf("work/WorkCodec.kt", "work/WorkValues.kt", "work/WorkValueRegistry.kt", "work/WorkValueDecoders.kt", "work/WorkValueEncoders.kt", "work/TaskStages.kt", "codec/WorkProtocol.kt", "codec/TaskStagesProtocol.kt", "protocol/model-work-v1.json"),
     "work-execution-values" to listOf("work/ExecutionDescriptors.kt", "work/Model2Values.kt", "work/ResultDescriptors.kt"),
     "knowledge-command1" to listOf("codec/CommandCodec.kt", "codec/ReviewSubmission.kt", "codec/CoreRecordCodec.kt", "codec/CoreSnapshotCodec.kt", "codec/KnowledgeProtocol.kt", "workflow/WorkflowRecords.kt", "workflow/ReviewPacket.kt"),
     "knowledge-read1" to listOf("app/H1LegacyReads.kt", "app/H1ProtectedReads.kt", "app/H1Navigation.kt", "codec/CoreRecordCodec.kt", "knowledge/References.kt"),
-    "work-read2" to listOf("work/WorkCodec.kt", "work/WorkValues.kt", "work/WorkValueRegistry.kt", "work/WorkValueDecoders.kt", "work/WorkValueEncoders.kt", "codec/WorkProtocol.kt", "protocol/model-work-v1.json"),
+    "work-read2" to listOf("work/WorkCodec.kt", "work/WorkValues.kt", "work/WorkValueRegistry.kt", "work/WorkValueDecoders.kt", "work/WorkValueEncoders.kt", "work/TaskStages.kt", "codec/WorkProtocol.kt", "codec/TaskStagesProtocol.kt", "protocol/model-work-v1.json"),
     "wire-json" to listOf("codec/StrictJson.kt", "codec/WorkIdentityCodec.kt"),
 )
 val clientContractsDirectory = layout.buildDirectory.dir("generated/client-contracts")
@@ -60,6 +84,7 @@ val generateModelContracts by tasks.registering(JavaExec::class) {
     outputs.file(output)
     inputs.file(layout.projectDirectory.file("src/main/resources/writhelm/model-work-v1.json"))
     outputs.file(modelProtocolDirectory.get().file("writhelm/model-work-export-v1.json"))
+    outputs.file(modelProtocolDirectory.get().file("writhelm/model-import-v1.json"))
 }
 sourceSets["main"].resources.srcDir(modelProtocolDirectory)
 tasks.processResources { dependsOn(generateModelContracts) }
@@ -100,6 +125,12 @@ tasks.withType<Test>().configureEach {
     val nativeJS = providers.environmentVariable("WRITHELM_NATIVE_JS")
     inputs.property("nativeJSConfigured", nativeJS.isPresent)
     if (nativeJS.isPresent) inputs.files(fileTree(nativeJS.get()) { include("**/*.js", "**/*.cjs") })
+    val importDriver = providers.environmentVariable("WRITHELM_IMPORT_NATIVE_DRIVER")
+    inputs.property("importDriverConfigured", importDriver.isPresent)
+    if (importDriver.isPresent) {
+        inputs.file(importDriver.get())
+        inputs.files(fileTree(file(importDriver.get()).parentFile.parentFile.resolve("src")) { include("**/*.js") })
+    }
     // Explicit model-free external adapter journey: changing its compiled driver, adapter or GUI
     // must invalidate a prior pass/skip; a path-only environment variable is not a Gradle input.
     val approvalClient = providers.environmentVariable("WRITHELM_APPROVAL_CLIENT")

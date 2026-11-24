@@ -78,7 +78,8 @@ internal data class WTaskRevisions(
     val `executionProfile`: WorkKey.Profile?,
     val `verificationPlan`: WorkKey.Revision?,
     val `approvedDesign`: List<KnowledgeReference>,
-    val `unresolved`: List<String>
+    val `unresolved`: List<String>,
+    val stages: List<WTaskStage> = emptyList(),
 )
 
 internal data class WTaskHeads(
@@ -285,7 +286,8 @@ internal data class WCheckpoints(
     val `handoff`: String,
     val `retrospective`: WorkReference?,
     val `result`: WorkReference?,
-    val `notification`: WorkKey.Id?
+    val `notification`: WorkKey.Id?,
+    val stageResults: List<WStageResult> = emptyList(),
 )
 
 internal data class WDeliveries(
@@ -841,7 +843,8 @@ internal data class CRecordCheckpointData(
     val `handoff`: String,
     val `retrospective`: WorkReference?,
     val `result`: WorkReference?,
-    val `notification`: WorkKey.Id?
+    val `notification`: WorkKey.Id?,
+    val stageResults: List<WStageResult> = emptyList(),
 )
 
 internal data class CRecordCheckpointBodiesItem(

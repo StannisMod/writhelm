@@ -118,7 +118,7 @@ internal class AppReduction(private val binding: AppBinding) {
         integrity(grantMap(AccessPolicy(grants))==grantMap(next.policy))
         // ONLY this validated reducer-produced exact grant patch reaches the internal snapshot seam.
         // All immutable graph collections/records are retained, not reinterpreted or replayed.
-        return ApprovalWorkflow.restoreValidated(WorkflowSnapshot(s.revisions,grants,s.proposals,s.requests,s.resolutions,s.approvals,s.continuity,s.assessments,s.manifests,s.heads,s.generations,s.blocked))
+        return ApprovalWorkflow.restoreValidated(WorkflowSnapshot(s.revisions,grants,s.proposals,s.requests,s.resolutions,s.approvals,s.continuity,s.assessments,s.manifests,s.heads,s.generations,s.blocked,s.imported))
     }
     private fun roots(c: CoreCommand,s: WorkflowSnapshot): List<KnowledgeReference> = when(val p=c.payload) {
         is CommandPayload.Request -> p.packet.references
@@ -186,4 +186,4 @@ internal class AppReduction(private val binding: AppBinding) {
         }
     }
 }
-private fun sameHistory(a: WorkflowSnapshot,b: WorkflowSnapshot)=a.revisions==b.revisions && a.proposals==b.proposals && a.requests==b.requests && a.resolutions==b.resolutions && a.approvals==b.approvals && a.continuity==b.continuity && a.assessments==b.assessments && a.manifests==b.manifests && a.heads==b.heads && a.generations==b.generations && a.blocked==b.blocked
+private fun sameHistory(a: WorkflowSnapshot,b: WorkflowSnapshot)=a.revisions==b.revisions && a.proposals==b.proposals && a.requests==b.requests && a.resolutions==b.resolutions && a.approvals==b.approvals && a.continuity==b.continuity && a.assessments==b.assessments && a.manifests==b.manifests && a.heads==b.heads && a.generations==b.generations && a.blocked==b.blocked && a.imported==b.imported

@@ -194,10 +194,13 @@ internal class ControllerPhaseAdmission(private val project:UUID,
         environment.assignment(state,subject,execution)!=null
     }catch(_:Exception){false}}
     override fun qualified(state:H1BoundState,command:WorkCommand):Boolean {
-        val data=(command.operation as? CSubmitResultOperation)?.value?.data ?: return false
-        val assignment=state.work[command.projectId]?.assignment(data.assignment.assignmentId) ?: return false
+        val data=(command.operation as? CSubmitResultOperation)?.value?.data
+        val checkpoint=(command.operation as? CRecordCheckpointOperation)?.value?.data
+        val subject=data?.assignment ?: checkpoint?.assignment ?: return false
+        if(data==null && checkpoint?.stageResults.isNullOrEmpty())return false
+        val assignment=state.work[command.projectId]?.assignment(subject.assignmentId) ?: return false
         val execution=assignment.execution ?: return false
-        val result=data.artifacts.singleOrNull() ?: return false
-        return qualified(state,command.projectId,data.assignment,execution.executionId,result)
+        val result=(data?.artifacts ?: checkpoint!!.artifacts).singleOrNull() ?: return false
+        return qualified(state,command.projectId,subject,execution.executionId,result)
     }
 }

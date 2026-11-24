@@ -18,7 +18,7 @@ import { createServer } from "node:net"
 import { provisionExecutionDeployment } from "../src/primary-bootstrap.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
-async function fixture(template="executor-v1"){
+async function fixture(template="executor-v1",staged=false){
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
   const root=await fs.mkdtemp(path.join(base,"initial-")),work=path.join(root,"work");await fs.mkdir(work)
   const hooks=new Map<string,(e:any)=>Promise<void>>(),instructions:Array<{key:string;value:string}>=[],messages:any[]=[]
@@ -27,7 +27,8 @@ async function fixture(template="executor-v1"){
     intentId:id(3),correlationId:id(4),nativeHostId:id(5),nativeSessionId:"ses_initial_worker",messageId:"msg_initial_original",text:"Begin exact bounded task",
     metadata:{nativeIntentId:id(3),assignmentId:id(2),executionGeneration:"0"},delivery:"queue",resume:true}
   const raw=contextJSON(envelope),packet=contextJSON([{key:"writhelm-task",value:"EXACT pinned contract, no summary substitution"},
-    {key:"writhelm-record-binding",value:contextJSON({family:"assignment-bindings",key:binding.key,payload:{intendedExecution:{template}}})}].sort((a,b)=>a.key.localeCompare(b.key)))
+    {key:"writhelm-record-binding",value:contextJSON({family:"assignment-bindings",key:binding.key,payload:{intendedExecution:{template}}})},
+    ...(staged?[{key:"writhelm-task-stage-fixture",value:"Exact planner-defined stage contract"}]:[])].sort((a,b)=>a.key.localeCompare(b.key)))
   const profile={formatVersion:1,family:"profiles",key:{projectId:id(1),profileId:id(6),revision:0},payload:{
     nativeProfileId:"explicit-test-native",qualificationEvidence:[],model:{providerId:"MOCK",modelId:"no-call",variant:null},
     platform:"linux",qualification:"unqualified",contextTokens:8192,outputReserveTokens:512,toolReserveTokens:512,compactionReserveTokens:512,
@@ -53,7 +54,9 @@ async function fixture(template="executor-v1"){
   let nativeVariant:string|undefined
   const native={session:{get:async()=>({id:envelope.nativeSessionId,location:{directory:work},model:{providerID:"MOCK",id:"no-call",...(nativeVariant===undefined?{}:{variant:nativeVariant})},permissions,cost:0}),
     context:async()=>messages,inbox:{list:async()=>[]}}} as unknown as OpenCodeClient
+  let stageJSON=contextJSON({currentStage:{id:id(70),result:"First bounded stage"},completedStageIds:[],cleanCommits:[]})
   const registry={inspect:async()=>({scope:"assignment",assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding),workRoot:work,epoch}),
+    stageContext:async()=>({formatVersion:1,stageJSON}),
     initialContext:async()=>{
       if(blockedFrame){frameEntered();await blockedFrame}
       return {envelopeJSON:raw,envelopeDigest:createHash("sha256").update(raw).digest("hex"),packetJSON:packet,profileJSON:contextJSON(profile),
@@ -76,6 +79,7 @@ async function fixture(template="executor-v1"){
   return {adapter,hooks,envelope,root,event,admission:(purpose:string)=>contextJSON({subject:{assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding)},
       sessionID:envelope.nativeSessionId,profileJSON:contextJSON(profile),purpose,epoch:"b".repeat(64)}),
     subject:{assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding)},
+    advanceStage:()=>{stageJSON=contextJSON({currentStage:{id:id(71),result:"Next bounded stage"},completedStageIds:[id(70)],cleanCommits:[]})},
     restart:create,changeEpoch:()=>{epoch="c".repeat(64)},revokePolicy:()=>{policyReady=false},nativeVariant:(value:string)=>{nativeVariant=value},
     restrict:()=>{permissions=[...permissions,{action:"read",resource:"private.txt",effect:"deny"}]},denyAll:()=>{permissions=[{action:"*",resource:"*",effect:"deny"}]},
     permissionUpdates:()=>permissionUpdates,losePermissionReply:()=>{losePermissionReply=true},failPermissionBefore:()=>{failPermissionBefore=true},
@@ -88,6 +92,23 @@ async function fixture(template="executor-v1"){
     cooperative:(expire=false)=>{cooperative=true;expireCooperative=expire;cooperativeReads=0},
     active:()=>{active=true;dispatch=false},revoke:()=>{active=false;dispatch=false},lose:()=>{lost=true},noBoundary:()=>{suppressBoundary=true},wakes:()=>wakes,boundary:()=>boundary,permissions:()=>permissions}
 }
+
+test("staged context switches from canonical state and stale cached tools hold until fresh context",async()=>{
+  const f=await fixture("executor-v1",true)
+  try{
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active();await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+    await f.adapter.admitTool(f.envelope.nativeSessionId,"read")
+    f.advanceStage()
+    await assert.rejects(()=>f.adapter.admitTool(f.envelope.nativeSessionId,"read"))
+    const event=f.event()
+    await f.adapter.configure(event as any)
+    assert.match(JSON.stringify(event.system),/Next bounded stage/)
+    await f.adapter.admitTool(f.envelope.nativeSessionId,"read")
+    assert.equal(f.wakes(),1)
+  }finally{await f.adapter.close()}
+})
 
 test("phase admission observes deployment identity and applied restrictions without a model call or campaign",async()=>{
   const f=await fixture("reviewer-v1")

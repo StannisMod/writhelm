@@ -52,6 +52,21 @@ export const Review = Ipc.define({ id: "writhelm-opencode.review", methods: {
   workList: { input: Inputs.workList, output: Reply }, workOpen: { input: Inputs.workOpen, output: Reply },
   workBody: { input: Inputs.workBody, output: Reply },
 } })
+export const ImportInputs={
+  view:closed(Schema.Struct({session:Session})),
+  start:closed(Schema.Struct({session:Session,intentId:uuid,warningDigest:digest,editorsClosed:Schema.Boolean})),
+  answer:closed(Schema.Struct({session:Session,requestKey:uuid,importId:uuid,version:text(19),generation:text(19),
+    questionId:uuid,subject:digest,answer:text(8192)})),
+  cleanup:closed(Schema.Struct({session:Session,sourceId:uuid,version:text(19),recover:Schema.Boolean})),
+  checkpoint:closed(Schema.Struct({session:Session,version:text(19)})),
+  decline:closed(Schema.Struct({session:Session,warningDigest:digest,version:text(19)})),
+}
+export const ImportPresentation=Ipc.define({id:"writhelm-opencode.import",methods:{
+  view:{input:ImportInputs.view,output:Reply},start:{input:ImportInputs.start,output:Reply},
+  answer:{input:ImportInputs.answer,output:Reply},
+  cleanup:{input:ImportInputs.cleanup,output:Reply},checkpoint:{input:ImportInputs.checkpoint,output:Reply},
+  decline:{input:ImportInputs.decline,output:Reply},
+}})
 /** Native GUI/main only. A rendered acknowledgement does not submit an owner decision. */
 export const PresentationRequest=closed(Schema.Struct({session:Session,
   language:Schema.optional(text(12).check(Schema.isPattern(/^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2}|-[0-9]{3})?$/)))}))

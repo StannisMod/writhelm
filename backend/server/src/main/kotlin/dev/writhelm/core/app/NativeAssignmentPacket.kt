@@ -30,6 +30,13 @@ internal object NativeAssignmentPacket {
             entries[key]=text
             workRequire(entries.size<=256 && entries.values.sumOf { it.toByteArray(Charsets.UTF_8).size.toLong() }<=2*1024*1024,WorkProblem.INCOMPLETE_HANDOFF)
         }
+        val task=work.task(a.task)
+        if(task.stages.isNotEmpty()){
+            val basis=obj("task" to StrictJson.decode(identityCodec.encodeKey(a.task)),
+                "stages" to JArray(task.stages.map(::encodeWTaskStage)),
+                "scopeRule" to str("Execute only the current planner-defined result stage. Stage classification and instructions select its declared scope; source availability does not make every SOP global. Preserve all genuinely task-wide obligations. Record attributed self-check for every criterion and exact observed clean committed snapshots before advancing. Retain the final stage checkpoint as an observed source in the result retrospective; self-check is not independent review or acceptance."))
+            add("task-stage",StrictJson.encode(basis),basis)
+        }
         allowed.forEach { resource -> when(resource) {
             is ProtectedResource.ImmutableWork -> {
                 workRequire(resource.reference.identity.family !in setOf(WorkFamily.CONDITIONS,WorkFamily.CONDITION_CONFIRMATIONS,

@@ -35,7 +35,8 @@ internal class H1Options(val runtime: H1RuntimeFacts,val app: AppOptions=AppOpti
     val workModelVersion:Int=2,val retentionEffectQualification:RetentionEffectQualification=RetentionEffectQualification { _,_,_,_,_->false },
     val candidateAssemblyProof:(UUID)->JsonValue?={null},
     val candidateAssemblyProofByController:(UUID,UUID)->JsonValue?={ operation,_->candidateAssemblyProof(operation) },
-    val candidateReviewTickets:(UUID)->CandidateReviewTicketIssuer?={null}) {
+    val candidateReviewTickets:(UUID)->CandidateReviewTicketIssuer?={null},
+    val importEvidence:H1ImportEvidence?=null,val importCleanupPlans:H1ImportCleanupPlanProducer?=null) {
     init { require(app.admission.formatVersion==2 && commandReplyBytes in 1024..65536 && workModelVersion in setOf(2,4)) }
 }
 internal class H1Genesis(val core: ApprovalWorkflow,val auth: Collection<Auth2Record>,val work: Map<UUID,WorkState>)
@@ -64,9 +65,12 @@ internal class H1Application private constructor(private val storeId: UUID,priva
     private val protected=H1ProtectedReads()
     private val navigation=H1Navigation(options.navigationClock)
     private val legacyReads=H1LegacyReads(navigation)
+    private val imports=options.importEvidence?.let { H1Imports(storeId,it,options.app.limits) }
+    internal val importsEnabled get()=imports!=null
     private class Request(val presentation: PresentedCredential,val command: StoreCommand) {
         var candidate: H1JointCandidate?=null
         val observations=LinkedHashMap<GitOid,H1ObservedFacts>()
+        val importObservations=LinkedHashMap<ImportEvidenceContext,RetainedImportEvidence>()
         override fun toString()="H1Request(redacted)"
     }
     private var active: Request?=null
@@ -92,8 +96,17 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         return AutoCloseable { synchronized(this) { publishedObservers.remove(observer) } }
     }
     private fun request(c: StoreCommand): Request=(active ?: fail(StoreProblem.INTEGRITY)).also { integrity(it.command===c) }
-    private val bindings=H1PublicationBindings(reduction::canonicalize,
-        { h,c -> authorize(cache.load(h),request(c)) },
+    private val bindings:H1PublicationBindings=H1PublicationBindings({ bytes ->
+        val parsed=StrictJson.decode(bytes,JsonLimits(bytes=2*1024*1024,stringBytes=1536*1024,collection=16384,tokens=500000)) as? JObject
+            ?: fail(StoreProblem.INTEGRITY)
+        if(parsed.entries["operation"]?.string() in ImportPublicationCatalog.operations) {
+            if(imports==null)fail(StoreProblem.UNSUPPORTED)
+            ImportStoreWire.canonicalize(bytes)
+        } else reduction.canonicalize(bytes)
+    },
+        { h,c -> if(c.operation in ImportPublicationCatalog.operations)
+            imports?.authorize(cache.load(h),h,c,request(c).presentation) ?: CurrentCommandScope.Denied
+            else authorize(cache.load(h),request(c),h) },
         { h,c ->
             val request=request(c);val plan=request.candidate ?: fail(StoreProblem.INTEGRITY);integrity(plan.before.basis==h.oid)
             if(c.operation=="bind_dispatch_attempt" && plan.evaluation.outcome is LogicalOutcome.Success) {
@@ -112,17 +125,43 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         { key,bytes,historical -> when(key.namespace) {
             "auth" -> Auth2RecordCodec(if(historical)auth2History() else auth2Admission()).decode(bytes,key.path)
             "work" -> { val codec=WorkCodec(modelVersion=options.workModelVersion);val r=codec.decodeRecord(bytes,historical);integrity(identityCodec.recordPath(r.identity)==key.path && bytes.contentEquals(codec.encodeRecord(r,historical))) }
+            "imports" -> { integrity(imports!=null);ImportStoreRecord.decode(bytes,key.path) }
             else -> fail(StoreProblem.UNSUPPORTED)
         } },
         { _,c,_ -> preflight(c) },
         { h,c,r ->
+            if(r.identity.operation in ImportPublicationCatalog.operations) {
+                (imports ?: fail(StoreProblem.UNSUPPORTED)).validateBoundary(cache.load(h),h,c,r,bindingsForImport())
+                val normal=active?.takeIf { it.command.fingerprint==r.fingerprint &&
+                    it.command.requestKey==r.identity.requestKey &&
+                    it.presentation.credentialId==r.authenticatedByCredentialId &&
+                    it.candidate?.before?.basis==h.oid }?.candidate
+                if(normal!=null) {
+                    var bytes=normal.before.entryBytes
+                    normal.evaluation.changes.forEach { change ->
+                        val expected=change.bytes() ?: fail(StoreProblem.INTEGRITY)
+                        integrity(expected.contentEquals(c.file(change.key.path)))
+                        bytes-=h.file(change.key.path)?.size ?: 0
+                        bytes+=expected.size
+                    }
+                    bytes+=JournalCodec.encode(r).size
+                    cache.remember(cache.candidate(normal,c.oid,bytes,r))
+                }
+            } else {
+            imports?.validateHistoricalWrites(h,c,r)
             val normal=active?.takeIf { it.command.fingerprint==r.fingerprint && it.command.requestKey==r.identity.requestKey &&
                 it.command.operation==r.identity.operation && it.presentation.credentialId==r.authenticatedByCredentialId &&
                 it.candidate?.before?.basis==h.oid }?.candidate
             boundary.validate(h,c,r,normal)
-        })
-    private fun authorize(base: H1BoundState,r: Request): CurrentCommandScope {
+            }
+        },imports?.let { registry -> { h:StoreSnapshot -> importedAuthorities(registry.restore(h)) } })
+    private fun bindingsForImport():H1PublicationBindings=bindings
+    private fun authorize(base: H1BoundState,r: Request,h:StoreSnapshot): CurrentCommandScope {
         val c=r.command;val key=r.presentation
+        if(imports!=null) {
+            val credential=base.authority.authenticate(key,c.projectId) ?: return CurrentCommandScope.Denied
+            if(!imports.allowsOrdinary(base,h,c.projectId,c.operation,credential))return CurrentCommandScope.Denied
+        }
         if(c.operation=="close_dispatch_inputs") {
             if(options.workModelVersion!=4)return CurrentCommandScope.Denied
             val command=DispatchClosureCommandCodec().decode(c.bytes())
@@ -169,8 +208,13 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         } else Auth2Policy(base.authority,base.projection).authorizeLegacyCommand(key,c.projectId,c.operation)
         return credential?.let { CurrentCommandScope.NewEffect(AuthenticatedActor(it.credential.principalId,it.credential.id)) } ?: CurrentCommandScope.Denied
     }
-    private fun evaluate(base: H1BoundState,r: Request): H1JointCandidate {
+    private fun evaluate(base: H1BoundState,r: Request,snapshot:StoreSnapshot): H1JointCandidate {
         val c=r.command
+        if(c.operation in ImportPublicationCatalog.operations) {
+            integrity(snapshot.oid==base.basis)
+            return (imports ?: fail(StoreProblem.UNSUPPORTED)).evaluate(base,snapshot,c,r.presentation.credentialId,
+                observations=r.importObservations)
+        }
         return if(c.operation=="close_dispatch_inputs") {
                 val command=DispatchClosureCommandCodec().decode(c.bytes())
                 val admission=reduction.authorizeDispatchClosure(base,command,r.presentation) ?: fail(StoreProblem.DENIED)
@@ -255,6 +299,13 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             } else if(c.fingerprintVersion!=3)legacy.evaluate(base,c,r.presentation)
             else if(c.operation in H1Catalog.authOperations)reduction.auth3(base,Auth3CommandCodec().decode(c.bytes()),r.presentation)
             else WorkCodec().decodeCommand(c.bytes()).let { command ->
+                val create=command.operation as? CCreateTaskRevisionOperation
+                if(create!=null && imports?.historicalRevisionReserved(snapshot,create.value.key)==true)
+                    return@let H1JointCandidate(base,base.core,base.authority,base.work,
+                        Evaluation(LogicalOutcome.Rejected("work",WorkProblem.DUPLICATE_ID.name),emptyList()))
+                if(create!=null && imports?.permitsHistoricalRevision(snapshot,create.value.key,create.value.data)==false)
+                    return@let H1JointCandidate(base,base.core,base.authority,base.work,
+                        Evaluation(LogicalOutcome.Rejected("work",WorkProblem.NOT_READY.name),emptyList()))
                 val facts=r.observations.getOrPut(base.basis) { options.runtime.capture(base,command) }
                 reduction.work(base,command,r.presentation,facts)
             }
@@ -265,13 +316,14 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         "policy" to NamespaceValidator(obj("formatVersion" to num(2))) { h ->
             integrity(h.entries.keys.filter { it.startsWith("policy/") }.toSet()==setOf("policy/format.json","policy/admission.json"))
             integrity(AdmissionPolicy.decode(h.file("policy/admission.json") ?: fail(StoreProblem.INTEGRITY)).formatVersion==2)
-        }),
+        })+(if(imports!=null)mapOf("imports" to NamespaceValidator(obj("formatVersion" to num(1))) { h -> imports.restore(h) })else emptyMap()),
         { h,c,actor,evaluation ->
             val r=request(c);val base=cache.load(h)
-            val actual=authorize(base,r)
+            val actual=if(c.operation in ImportPublicationCatalog.operations)
+                imports?.authorize(base,h,c,r.presentation) ?: CurrentCommandScope.Denied else authorize(base,r,h)
             val authenticated=when(actual) { is CurrentCommandScope.NewEffect -> actual.actor; else -> fail(StoreProblem.DENIED) }
             integrity(authenticated==actor)
-            val expected=evaluate(base,r)
+            val expected=evaluate(base,r,h)
             integrity(StrictJson.encode(expected.evaluation.outcome.json()).contentEquals(StrictJson.encode(evaluation.outcome.json())))
             val a=evaluation.changes.sortedBy { it.key.path };val b=expected.evaluation.changes.sortedBy { it.key.path }
             integrity(a.map { it.key.path }==b.map { it.key.path })
@@ -286,6 +338,10 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         val state=cache.load(h);val c=state.authority.retainedCredential(r.authenticatedByCredentialId,r.identity.projectId) ?: fail(StoreProblem.INTEGRITY)
         integrity(c.credential.principalId==r.identity.principalId)
         val op=r.identity.operation
+        if(op in ImportPublicationCatalog.operations) {
+            (imports ?: fail(StoreProblem.UNSUPPORTED)).historicalMetadata(state,h,r);return
+        }
+        imports?.let { integrity(it.allowsOrdinary(state,h,r.identity.projectId,op,c)) }
         if(op in H1Catalog.workOperations) {
             val operation=AuthorityOperation.entries.single { it.tag==op }
             val b=(c.scope as? CredentialScope.Assignment)?.let { state.authority.delegations.getValue(it.delegationId).binding }
@@ -323,7 +379,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             check(active==null);val request=Request(key,command);active=request
             val outcome=try {
                 store.execute(command,CommandAccess { _,_ -> fail(StoreProblem.INTEGRITY) },CommandEvaluator { h,c,_ ->
-                    evaluate(cache.load(h),request(c)).also { request.candidate=it }.evaluation
+                    evaluate(cache.load(h),request(c),h).also { request.candidate=it }.evaluation
                 })
             } finally { active=null }
             if(outcome is CommandResult.Settled && outcome.receipt.outcome is LogicalOutcome.Success)
@@ -331,14 +387,180 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             return outcome
         }
     }
-    private fun <T> capture(token: String,block: (H1BoundState,PresentedCredential)->T): T {
+    @Synchronized internal fun readImport(token:String,project:UUID,operation:UUID):JsonValue {
+        val importer=imports ?: throw H1ReadFault("UNSUPPORTED")
+        val parsed=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
+        return parsed.use { key ->
+            var credential:ScopedCredential?=null
+            store.read(project,ReadAccess { h,_ ->
+                val base=cache.load(h)
+                val c=base.authority.authenticate(key,project) ?: return@ReadAccess false
+                if(c.scope is CredentialScope.Assignment || !base.authority.allows(c,project,Capability.READ))return@ReadAccess false
+                credential=c;true
+            }) { h ->
+                val record=importer.record(h,project,operation) ?: throw H1ReadFault("NOT_FOUND")
+                val base=cache.load(h);val c=credential ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+                val full=base.authority.owner(c,project) ||
+                    base.authority.controller(c,project)==record.state.owner.controllerId
+                obj("formatVersion" to num(1),"projectId" to uuid(project),"importId" to uuid(operation),
+                    "basis" to h.oid.json(),
+                    "phase" to str(record.state.phase.name),"version" to str(record.state.version.toString()),
+                    "state" to if(full)StrictJson.decode(dev.writhelm.core.importing.ImportCodec.encode(record.state),
+                        JsonLimits(bytes=16*1024*1024,stringBytes=2*1024*1024,collection=16384,tokens=500000))else JNull)
+            }
+        }
+    }
+    /** Private native admission only, independently authenticated at current H.
+     * No paths/edits/source IDs or owner assertions are accepted from the caller. */
+    @Synchronized internal fun nativeImportEnrollment(token:String,project:UUID,controller:UUID,host:UUID):JsonValue =
+        capture(token,allowImportStatus=true) { base,key ->
+            val c=base.authority.authenticate(key,project) ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+            if(c.scope!=CredentialScope.Controller(controller) ||
+                !base.authority.allows(c,project,Capability.READ) ||
+                !base.authority.allows(c,project,Capability.PROPOSE) ||
+                !base.authority.workAllows(c,project,WorkPermission.TASK_PLAN))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+            NativeRuntimeAccess(controller,host).controllerPlanningAdmission(base,key,project)
+            (options.importCleanupPlans ?: throw H1ReadFault("UNSUPPORTED")).enrollment(project,controller,host)
+        }
+    @Synchronized internal fun nativeImportCleanupPlan(token:String,project:UUID,controller:UUID,
+        host:UUID,intentId:UUID):JsonValue {
+        val importer=imports ?: throw H1ReadFault("UNSUPPORTED")
+        val producer=options.importCleanupPlans ?: throw H1ReadFault("UNSUPPORTED")
+        val parsed=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
+        return parsed.use { key ->
+            store.read(project,ReadAccess { h,_ ->
+                val base=cache.load(h)
+                val c=base.authority.authenticate(key,project) ?: return@ReadAccess false
+                if(c.scope!=CredentialScope.Controller(controller) ||
+                    !base.authority.workAllows(c,project,WorkPermission.TASK_PLAN) ||
+                    !base.authority.allows(c,project,Capability.PROPOSE) ||
+                    !base.authority.allows(c,project,Capability.READ))return@ReadAccess false
+                NativeRuntimeAccess(controller,host).controllerPlanningAdmission(base,key,project)
+                true
+            }) { h ->
+                val matches=importer.restore(h).filter {it.state.projectId==project}
+                    .flatMap { record->record.state.cleanup.values.filter {it.intentId==intentId}.map {record to it.sourceId} }
+                if(matches.size!=1)throw H1ReadFault("NOT_FOUND")
+                val (record,sourceId)=matches.single()
+                val binding=Auth2Policy(cache.load(h).authority,cache.load(h).projection).sessionBinding(key,project)
+                    ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+                // AUTH binds the chat's controller scope; native session/root/generation
+                // are additionally matched by the trusted producer registration.
+                if(record.state.owner.controllerId!=controller || binding.scope!=CredentialScope.Controller(controller))
+                    throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+                val context=ImportEvidenceContext(storeId,h.oid,project,record.state.importId,record.state.owner,
+                    record.sourceRootBinding,record.state.version,intentId,"native-import-cleanup-plan",cleanupPlanDigest(record.state))
+                producer.prepare(context,record,sourceId,host)
+            }
+        }
+    }
+    @Synchronized internal fun nativeImportGitPlan(token:String,project:UUID,controller:UUID,host:UUID,
+        importId:UUID):JsonValue {
+        val importer=imports ?: throw H1ReadFault("UNSUPPORTED")
+        val producer=options.importCleanupPlans ?: throw H1ReadFault("UNSUPPORTED")
+        val parsed=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
+        return parsed.use { key ->
+            store.read(project,ReadAccess { h,_ ->
+                val base=cache.load(h)
+                val c=base.authority.authenticate(key,project) ?: return@ReadAccess false
+                if(c.scope!=CredentialScope.Controller(controller) ||
+                    !base.authority.workAllows(c,project,WorkPermission.TASK_PLAN) ||
+                    !base.authority.allows(c,project,Capability.READ) ||
+                    !base.authority.allows(c,project,Capability.PROPOSE))return@ReadAccess false
+                NativeRuntimeAccess(controller,host).controllerPlanningAdmission(base,key,project);true
+            }) { h ->
+                val record=importer.record(h,project,importId) ?: throw H1ReadFault("NOT_FOUND")
+                val state=record.state
+                if(state.owner.controllerId!=controller)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+                producer.requireOwner(ImportEvidenceContext(storeId,h.oid,project,importId,state.owner,
+                    record.sourceRootBinding,state.version,importId,"native-import-git-plan",cleanupPlanDigest(state)),state,host)
+                dev.writhelm.core.importing.importRequire(!state.ownershipFrozen && state.phase==dev.writhelm.core.importing.ImportPhase.FINALIZING &&
+                    state.cleanup.values.all {it.confirmedEvidence!=null},dev.writhelm.core.importing.ImportProblem.INVALID_PHASE)
+                state.validateGraph()
+                obj("formatVersion" to num(1),"projectId" to uuid(project),"importId" to uuid(importId),
+                    "rootBinding" to digest(record.sourceRootBinding),"cleanupPlan" to digest(cleanupPlanDigest(state)),
+                    "sources" to JArray(state.sources.values.sortedBy {it.id.toString()}.map { s ->
+                        val item=state.cleanup.getValue(s.id)
+                        obj("sourceId" to uuid(s.id),"intentId" to uuid(item.intentId),"evidence" to digest(checkNotNull(item.confirmedEvidence)),
+                            "path" to str(s.path),"before" to digest(item.before),"after" to (item.after?.let(::digest) ?: JNull))
+                    }))
+            }
+        }
+    }
+    @Synchronized internal fun nativeImportOwnershipPlan(token:String,project:UUID,controller:UUID,host:UUID,
+        importId:UUID,transferId:UUID):JsonValue {
+        val importer=imports ?: throw H1ReadFault("UNSUPPORTED")
+        val producer=options.importCleanupPlans ?: throw H1ReadFault("UNSUPPORTED")
+        val parsed=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
+        return parsed.use { key->
+            store.read(project,ReadAccess { h,_->
+                val base=cache.load(h)
+                val c=base.authority.authenticate(key,project) ?: return@ReadAccess false
+                c.scope==CredentialScope.Controller(controller) &&
+                    base.authority.workAllows(c,project,WorkPermission.TASK_PLAN) &&
+                    base.authority.allows(c,project,Capability.READ) && base.authority.allows(c,project,Capability.PROPOSE)
+            }) { h->
+                val record=importer.record(h,project,importId) ?: throw H1ReadFault("NOT_FOUND")
+                val state=record.state
+                val transfer=state.ownership.lastOrNull() ?: throw H1ReadFault("NOT_FOUND")
+                if(!state.ownershipFrozen || transfer.id!=transferId || transfer.target.controllerId!=controller ||
+                    transfer.host!=host)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+                val subject=ownershipSubject(transfer)
+                producer.ownershipPlan(ImportEvidenceContext(storeId,h.oid,project,importId,state.owner,
+                    record.sourceRootBinding,state.version,transferId,"native-ownership-fence",subject),state,controller,host)
+            }
+        }
+    }
+    @Synchronized internal fun nativeImportMode(token:String,project:UUID,controller:UUID):JsonValue {
+        val parsed=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
+        return parsed.use { key->
+            store.read(project,ReadAccess { h,_->
+                val base=cache.load(h)
+                val c=base.authority.authenticate(key,project) ?: return@ReadAccess false
+                c.scope==CredentialScope.Controller(controller) && base.authority.allows(c,project,Capability.READ)
+            }) { h->
+                val base=cache.load(h)
+                val eligible=base.work[project]?.records?.keys.orEmpty().none {
+                    it.family in setOf(WorkFamily.TASK_REVISIONS,WorkFamily.ASSIGNMENTS,WorkFamily.RESULTS)
+                }
+                val mode=imports?.mode(h,project,controller) ?: obj("formatVersion" to num(1),"importId" to JNull,
+                    "phase" to JNull,"version" to JNull,"generation" to JNull,"role" to str("planner"))
+                JObject((mode as JObject).entries+("onboardingEligible" to JBoolean(imports!=null && eligible)))
+            }
+        }
+    }
+    /** Project-scoped planning data only. Assignment credentials cannot read the historical backlog.
+     * Source recovery bytes remain behind readImport's owner/import-controller boundary. */
+    @Synchronized internal fun readImportedTasks(token:String,project:UUID):JsonValue {
+        val importer=imports ?: throw H1ReadFault("UNSUPPORTED")
+        val parsed=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
+        return parsed.use { key ->
+            store.read(project,ReadAccess { h,_ ->
+                val base=cache.load(h)
+                val c=base.authority.authenticate(key,project) ?: return@ReadAccess false
+                if(c.scope is CredentialScope.Assignment || !base.authority.allows(c,project,Capability.READ))
+                    return@ReadAccess false
+                importer.allowsRead(base,h,project,c)
+            }) { h ->
+                val rows=ImportedTaskHistory.derive(importer.restore(h),project)
+                val work=cache.load(h).work[project]
+                ImportedTaskHistory.validateWork(rows,work)
+                obj("formatVersion" to num(1),"projectId" to uuid(project),"basis" to h.oid.json(),
+                    "tasks" to JArray(rows.map { it.json(work) }))
+            }
+        }
+    }
+    private fun <T> capture(token: String,allowImportStatus:Boolean=false,block: (H1BoundState,PresentedCredential)->T): T {
         val key=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         return key.use { presentation ->
             var captured: H1BoundState?=null
             store.read(storeId,ReadAccess { h,_ ->
                 val state=cache.load(h)
                 val target=state.authority.credentials[presentation.credentialId] ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
-                if(state.authority.authenticate(presentation,target.credential.projectId)==null)throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
+                val credential=state.authority.authenticate(presentation,target.credential.projectId)
+                    ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
+                if(!allowImportStatus && imports?.allowsRead(state,h,target.credential.projectId,credential)==false)
+                    throw H1ReadFault("IMPORT_IN_PROGRESS")
                 captured=state;true
             }) { h -> val state=checkNotNull(captured);integrity(state.basis==h.oid);block(state,presentation) }
         }
@@ -347,7 +569,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         capture(token) {state,key->NativeRuntimeAccess(controller,host).controllerPlanningAdmission(state,key,project)}
     @Synchronized internal fun nativePlannerTaskProgress(token:String,project:UUID,controller:UUID,host:UUID,ref:WorkReference):JsonValue=
         capture(token) {state,key->NativeRuntimeAccess(controller,host).plannerTaskProgress(state,key,project,ref)}
-    @Synchronized fun inspectAccess(token: String): AppAccessView=capture(token) { state,key ->
+    @Synchronized fun inspectAccess(token: String): AppAccessView=capture(token,allowImportStatus=true) { state,key ->
         val target=state.authority.credentials[key.credentialId] ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         val c=state.authority.authenticate(key,target.credential.projectId) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         if(Auth2Policy(state.authority,state.projection).sessionBinding(key,c.credential.projectId)==null)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
@@ -691,7 +913,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
     /** Only installed on the separately authenticated private native transport, never a work tool
      * or generic raw-state read. Capture and actor policy are shared with ordinary service requests. */
     @Synchronized internal fun nativeRuntimeRead(token: String,project: UUID,controller: UUID,host: UUID,
-        subject: WAssignmentSubject?,binding: WorkReference?,continuation: UUID?,packet: Boolean=false,sourceIdentity: Boolean=false): JsonValue=capture(token) { state,key ->
+        subject: WAssignmentSubject?,binding: WorkReference?,continuation: UUID?,packet: Boolean=false,sourceIdentity: Boolean=false): JsonValue=capture(token,allowImportStatus=subject==null) { state,key ->
         val access=NativeRuntimeAccess(controller,host)
         if(subject==null) {
             require(binding==null && continuation==null)
@@ -701,6 +923,8 @@ internal class H1Application private constructor(private val storeId: UUID,priva
     }
     @Synchronized internal fun nativeWorkerContext(token: String,project: UUID,controller: UUID,host: UUID): JsonValue=
         capture(token) { state,key -> NativeWorkerContext.read(state,key,project,controller,host,options.nativeSafety,options.candidateReviewTickets(controller)) }
+    @Synchronized internal fun nativeStageContext(token:String,project:UUID,controller:UUID,host:UUID):JsonValue=
+        capture(token){state,key->NativeRuntimeAccess(controller,host).stageContext(state,key,project)}
     @Synchronized internal fun nativeRetentionPermit(token:String,project:UUID,controller:UUID,host:UUID,
         subject:WAssignmentSubject,execution:UUID,result:WSnapshot):JsonValue=
         capture(token) { state,key ->
@@ -786,11 +1010,13 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             // Other service OS targets require separately qualified adapters, not POSIX fallbacks.
             if(System.getProperty("os.name")!="Linux")fail(StoreProblem.UNSUPPORTED)
             val app=H1Application(storeId,options)
+            integrity(genesis.core.snapshot(options.app.limits.coreRecords).imported.isEmpty())
             val validated=H1BoundState.checked(storeId,GitOid("sha1","0".repeat(40)),genesis.core,genesis.auth,genesis.work,options.app.limits,options.workModelVersion)
             val files=ArrayList<StoreFile>()
             CoreSnapshotCodec().export(validated.core) { files.add(StoreFile(it.path,it.bytes())) }
             Auth2SnapshotCodec().export(validated.authority).forEach { files.add(StoreFile(it.first,it.second)) }
             files.add(StoreFile("work/format.json",StrictJson.encode(obj("formatVersion" to num(1),"modelVersion" to num(options.workModelVersion)))))
+            if(options.importEvidence!=null)files.add(StoreFile("imports/format.json",StrictJson.encode(obj("formatVersion" to num(1)))))
             val bodies=HashSet<Digest>()
             validated.work.values.forEach { work ->
                 work.records.values.forEach { files.add(StoreFile(identityCodec.recordPath(it.identity),WorkCodec(modelVersion=options.workModelVersion).encodeRecord(it,true))) }

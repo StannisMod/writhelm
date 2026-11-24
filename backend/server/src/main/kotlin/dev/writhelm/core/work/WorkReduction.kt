@@ -136,6 +136,9 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
     private fun decision(d: KnowledgeReference)=workRequire(d in facts.approvedDecisions,WorkProblem.BLOCKED_INPUT)
     internal fun taskReady(task: WorkKey.TaskRevision,manifest: WorkReference,profile: WorkKey.Profile,prebinding:Boolean=false) {
         val t=h.task(task)
+        // Stage records can be prepared/restored now; the execution/checkpoint transition must
+        // enforce clean committed boundaries before this form can be launched.
+        workRequire(t.stages.isEmpty(),WorkProblem.NOT_READY)
         workRequire(t.state=="executable" && t.unresolved.isEmpty() && t.executionProfile==profile,WorkProblem.NOT_READY)
         workRequire(t.kind !in setOf("implementation","remediation") || t.approvedDesign.isNotEmpty(),WorkProblem.BLOCKED_INPUT)
         t.approvedDesign.forEach(::decision)
@@ -232,6 +235,22 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
         is CRecordCheckpointOperation -> checkpoint(op.value)
         is CSubmitResultOperation -> op.value.let { v ->val a=own(v.data.assignment,true,"executor-v1")
             workRequire(v.data.task==a.task && v.data.manifest==a.manifest,WorkProblem.WRONG_ASSIGNMENT)
+            val task=h.task(a.task)
+            if(task.stages.isNotEmpty()){
+                val checkpointRef=a.checkpoint ?: throw WorkFault(WorkProblem.INCOMPLETE_HANDOFF)
+                val checkpoint=(resolve(checkpointRef,WorkFamily.CHECKPOINTS).payload as WCheckpointsPayload).value
+                validateStageResults(task,checkpoint.stageResults)
+                workRequire(checkpoint.assignment==v.data.assignment && checkpoint.task==a.task &&
+                    checkpoint.stageResults.size==task.stages.size &&
+                    checkpoint.stageResults.last().commits.toSet()==v.data.artifacts.toSet(),WorkProblem.INCOMPLETE_HANDOFF)
+                // Reuse the result's immutable retrospective provenance rather than
+                // follow a later mutable assignment checkpoint during review.
+                val retrospective=(resolve(v.data.retrospective,WorkFamily.RETROSPECTIVES).payload as WRetrospectivesPayload).value
+                workRequire(retrospective.task==a.task && retrospective.assignment==v.data.assignment &&
+                    retrospective.observations.any {
+                        (it.observed as? WSourceVariant2Value)?.value?.reference==checkpointRef
+                    },WorkProblem.INCOMPLETE_HANDOFF)
+            }
             v.data.artifacts.forEach { workRequire(it in facts.retainedSnapshots,WorkProblem.INVALID_SUBJECT) }
             workRequire(WorkSubmittedDiff(v.data.task,v.data.artifacts,v.data.changes) in facts.submittedDiffs,WorkProblem.INVALID_SUBJECT)
             val d=v.data;put(v.key,WResultsPayload(WResults(d.task,d.assignment,a.execution!!,d.manifest,d.artifacts,d.changes,d.claimedCriteria,d.evidence,d.retrospective,d.pending))) }
@@ -387,6 +406,21 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
         workRequire(a.generation==v.expectedAssignmentGeneration,WorkProblem.STALE_GENERATION)
         val plan=(h.record(WorkFamily.PLANS,d.plan).payload as WPlansPayload).value
         workRequire(plan.assignment==d.assignment && plan.task==d.task && plan.generation==d.planGeneration && plan.steps==d.planSteps,WorkProblem.STALE_GENERATION)
+        val task=h.task(d.task)
+        validateStageResults(task,d.stageResults)
+        val prior=a.checkpoint?.let { (h.resolve(it).payload as WCheckpointsPayload).value }
+            ?.takeIf { it.task==d.task }?.stageResults.orEmpty()
+        workRequire(d.stageResults.size in prior.size..prior.size+1 &&
+            d.stageResults.take(prior.size)==prior,WorkProblem.INVALID_TRANSITION)
+        if(task.stages.isNotEmpty()) {
+            if(d.handoff=="finished")workRequire(d.stageResults.size==task.stages.size,WorkProblem.INCOMPLETE_HANDOFF)
+            d.stageResults.drop(prior.size).forEach { stage ->
+                task.stages[prior.size].inputs.forEach(::source)
+                stage.selfCheck.flatMap { it.evidence }.forEach(::source)
+                workRequire(stage.commits.toSet()==d.artifacts.toSet() &&
+                    stage.commits.all { it in facts.retainedSnapshots },WorkProblem.INVALID_SUBJECT)
+            }
+        }
         val result=put(v.key,WCheckpointsPayload(decodeWCheckpoints(encodeCRecordCheckpointData(d))))
         changeAssignment(d.assignment.assignmentId,a.copy(checkpoint=ref(result)))
         return result

@@ -1,5 +1,17 @@
 # Publication policy
 
+## P45 — Owner-authorized IMPORT-001 local implementation checkpoint
+
+The owner explicitly approved the exact additional source/generated-protocol/native-helper
+and synthetic-test paths enumerated in `docs/tasks/IMPORT-001.md`, checkpoint 13,
+“Proposed publication paths”, and the corresponding explicit `.gitignore` entries.
+Related changes to previously allowed files may be included in this local checkpoint.
+This is not approval of private source corpora, credentials, session/history records,
+installed state, dependencies, toolchains, build outputs or retained local evidence.
+No push, completed IMPORT-001, staged-execution readiness, independent review or
+cross-platform/installed qualification is implied. Stage explicit files and inspect
+the complete staged diff. Keep remaining implementation and acceptance work open.
+
 ## P44 — Owner-requested import design task checkpoint
 
 The owner explicitly requested a local commit of `docs/tasks/IMPORT-001.md`.

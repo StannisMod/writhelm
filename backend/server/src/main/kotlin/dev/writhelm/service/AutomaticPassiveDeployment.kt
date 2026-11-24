@@ -18,7 +18,9 @@ internal class AutomaticPassiveDeployment(private val worktrees:Path,private val
         require(System.getProperty("os.name")=="Linux" && source.isAbsolute && source.toRealPath()==source &&
             git.isAbsolute)
         dev.writhelm.core.store.LinuxSystemGit.observe(git,dev.writhelm.core.store.LinuxSystemGit.Profile.WORKTREE)
-        require(Files.isDirectory(source.resolve(".git"),LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(source.resolve(".git")))
+        // Metadata deployment is also needed by non-Git import/onboarding.
+        // Actual worktree preparation still independently requires its selected
+        // clean Git commit; provisioning must neither initialize Git nor claim it.
         require(listOf(source,privateRoot).none {worktrees.startsWith(it)||it.startsWith(worktrees)})
         LinuxConnectedCustody(worktrees)
         val projectRoot=worktrees.resolve(project.toString());LinuxConnectedCustody(projectRoot)

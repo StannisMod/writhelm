@@ -68,6 +68,10 @@ export class NativeInitialAdapter {
   private readonly gates=new Map<string,Gate>()
   private closed=false
   private registered=false
+  private readonly stageContexts=new Map<string,string>()
+  private staged(gate:Gate){
+    return parse(gate.original.packet).some((entry:any)=>typeof entry.key==="string"&&entry.key.startsWith("writhelm-task-stage-"))
+  }
   constructor(private readonly ctx:Plugin.Context,private readonly native:Native,private readonly registry:NativeCredentialRegistry,
     private readonly custody:LinuxNativeCustody,private readonly deployment:LinuxNativeCustody,private readonly controllerSessionID:string,
     private readonly connected:(sessionID:string)=>boolean=()=>false,
@@ -317,7 +321,15 @@ export class NativeInitialAdapter {
       // The reviewer receives a read/report surface, not assessed-code mutation or nested agents.
       const binding=await this.registry.inspect(sessionID)
       if(binding?.scope!=="assignment")nativeUnavailable()
-      const frame=await this.frame(gate),a=parse(frame.assignmentJSON).payload
+       const frame=await this.frame(gate),a=parse(frame.assignmentJSON).payload
+       if(this.staged(gate)){
+         const current=await this.registry.stageContext(sessionID)
+         if(typeof current.stageJSON!=="string")nativeUnavailable()
+         const stage=parse(current.stageJSON)
+         event.system.push({type:"text",text:"Current canonical task stage (producer self-check is not acceptance): "+current.stageJSON})
+         if(stage.currentStage===null)event.system.push({type:"text",text:"All task stages have boundary records. Do not begin another coding stage; prepare the exact final result and independent review handoff."})
+         this.stageContexts.set(sessionID,hash(current.stageJSON))
+       }
       if(a.intendedExecution.template==="reviewer-v1")for(const name of Object.keys(event.tools))
          if(!reviewerToolAllowed(name))delete event.tools[name]
   }
@@ -338,6 +350,10 @@ export class NativeInitialAdapter {
     if(!gate||this.closed||gate.closed)nativeUnavailable()
     const complete=await this.packet(gate),frame=await this.frame(gate)
     if(this.gates.get(sessionID)!==gate||this.closed||gate.closed||!complete||!frame.active)nativeUnavailable()
+    if(this.staged(gate)){
+      const current=await this.registry.stageContext(sessionID)
+      if(typeof current.stageJSON!=="string"||this.stageContexts.get(sessionID)!==hash(current.stageJSON))nativeUnavailable()
+    }
     if(toolName!==undefined&&parse(frame.assignmentJSON).payload.intendedExecution.template==="reviewer-v1"&&!reviewerToolAllowed(toolName))nativeUnavailable()
   }
   async awaitBoundary(sessionID:string,signal:AbortSignal){

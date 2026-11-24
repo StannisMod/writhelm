@@ -18,9 +18,13 @@ import {ModelKnowledge} from "./model-knowledge.js"
 import {selectReviewDisplay} from "./review-display.js"
 import type {ReviewDisplayCustody} from "./review-display-custody.js"
 import {knowledgeProtocol,operationSchema,validateModelContract,typedKnowledgeReadInput,typedReadInput,modelContractHelp} from "./model-contracts.js"
+import {importerTools,importerInstructions} from "./native-import-role.js"
+import {importerCommands,importerReads} from "./connected-tools.js"
+import importProtocol from "./generated/model-import.js"
 
 export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_command", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_checks", "writhelm_prepare_dispatch", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
 primaryTools.add("writhelm_work_contract")
+primaryTools.add("writhelm_prepare_staged_task")
 export const primaryInstructions = `You are the Writhelm primary PLANNER, not a coding executor.
 The owner's ordinary message is the objective, not an executable implementation contract. First read applicable canonical knowledge and existing tasks. Clarify consequential missing requirements, intended users, scope, constraints and acceptance; do not invent a stack or prototype merely to start coding. Ask only questions that materially affect the work.
 Preserve the originating owner's project objective. Bounded diagnostic, authoring and harness-repair instructions are subordinate operations, not replacement product goals. Do not ask the owner to choose between their product and its review/tooling interface unless they explicitly changed the objective. Operation-specific limits do not erase the parent objective or grant execution authority.
@@ -193,19 +197,31 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     }
     return result
   }
+  const importMode=async(sessionID:string)=>registry.importMode(sessionID)
+  const requireRole=async(sessionID:string,tool?:string)=>{
+    const mode=await importMode(sessionID)
+    if(mode.role==="held"||mode.role==="awaiting-consent")
+      throw new Error("Writhelm import held: use the native import owner surface; no ordinary project work is admitted")
+    if(tool && !(mode.role==="importer"?importerTools:primaryTools).has(tool))
+      throw new Error("Tool not available in the current canonical Writhelm role")
+    return mode
+  }
   try {
     if(config.admissionHooks!==false){
     registrations.push(await ctx.session.hook("prompt",async event=>{if(await applies(event.sessionID))await selected(event.sessionID,true)}))
     registrations.push(await ctx.session.hook("context",async event=>{
       if(!await applies(event.sessionID)||await selected(event.sessionID)!=="controller")return
+      const mode=await requireRole(event.sessionID)
       const displayLanguage=config.reviewDisplay?await config.reviewDisplay.custody.interfaceLanguage(
         config.reviewDisplay.storeId,config.projectId,event.sessionID):undefined
-      event.system.push({type:"text",text:primaryInstructions+"\nCanonical projectId: "+config.projectId+
+      event.system.push({type:"text",text:(mode.role==="importer"?importerInstructions:primaryInstructions)+
+        "\nCanonical import state: "+JSON.stringify(mode)+"\nCanonical projectId: "+config.projectId+
         (config.reviewDisplay?"\nNative interface review language: "+(displayLanguage??"awaiting interface preparation; do not publish a review yet"):"")})
-      for(const name of Object.keys(event.tools))if(!primaryTools.has(name))delete event.tools[name]
+      for(const name of Object.keys(event.tools))if(!(mode.role==="importer"?importerTools:primaryTools).has(name))delete event.tools[name]
     }))
     registrations.push(await ctx.session.hook("model.request",async event=>{
       if(!await applies(event.sessionID)||await selected(event.sessionID)!=="controller")return
+      await requireRole(event.sessionID)
       if(event.kind!=="primary"){
         if(!context)nativeUnavailable()
         await context().request(event)
@@ -213,6 +229,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     }))
     registrations.push(await ctx.session.hook("generate",async event=>{
       if(!await applies(event.sessionID)||await selected(event.sessionID)!=="controller")return
+      await requireRole(event.sessionID)
       if(!context)nativeUnavailable()
       await context().generate(event)
     }))
@@ -225,8 +242,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
       if(await applies(event.sessionID)&&await selected(event.sessionID)==="controller")event.result="Writhelm — governed planning"
     }))
     registrations.push(await ctx.tool.hook("execute.before",async event=>{
-      if(await applies(event.sessionID)&&await selected(event.sessionID)==="controller"&&!primaryTools.has(event.tool))
-        throw new Error("Writhelm primary is planning-only; implementation requires a canonical ready task and bound worker")
+      if(await applies(event.sessionID)&&await selected(event.sessionID)==="controller")await requireRole(event.sessionID,event.tool)
     }))
     registrations.push(await ctx.permission.hook("evaluate",async event=>{
       if(!await applies(event.sessionID))return
@@ -239,6 +255,20 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     }
     await config.activationStage?.("tools-transform-requested")
     registrations.push(await ctx.tool.transform(editor=>{
+      for(const route of ["commands","reads"] as const)editor.add({
+        name:route==="commands"?"writhelm_import_command":"writhelm_import_read",
+        description:"Exact scoped import "+route+". No consent, owner answer, ownership transition or effect confirmation. Keep original requestKey and bytes after uncertainty.",
+        input:importProtocol[route] as any,
+        async execute(args,actual){
+          if(await selected(actual.sessionID)!=="controller"||(await requireRole(actual.sessionID)).role!=="importer")nativeUnavailable()
+          validateModelContract(importProtocol[route],args)
+          const field=route==="commands"?"command":"read"
+          const p=closedObject(args,[field])
+          const value=p[field]
+          if(!(route==="commands"?importerCommands:importerReads).has(value.operation)||value.projectId!==config.projectId)nativeUnavailable()
+          return {content:await (await registry.importChannel(actual)).send(route,contextJSON(value),actual.signal)}
+        },
+      })
       for(const [name,route,allowed] of [["writhelm_knowledge_command","commands",planningKnowledgeCommands],
         ["writhelm_knowledge_read","reads",planningKnowledgeReads]] as const)editor.add({name,
         description:route==="reads"
@@ -335,13 +365,14 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     await config.activationStage?.("tools-reload-requested")
     await ctx.tool.reload()
     await config.activationStage?.("tools-reload-completed")
-    return {selected,async close(){closed=true;for(const r of registrations.reverse())await r.dispose()}}
+    return {selected,requireRole,async close(){closed=true;for(const r of registrations.reverse())await r.dispose()}}
   } catch(error){closed=true;for(const r of registrations.reverse())await r.dispose();throw error}
 }
 
 export type AutomaticSessionRuntime=Readonly<{
   sessionID:string;projectId:string;workRoot:string;role:"controller"|"assignment"
   current():Promise<void>
+  primaryMode?():Promise<{role:"planner"|"importer"|"awaiting-consent"|"held"}>
   admitPrompt(event:unknown):Promise<void>;admitContext(event:unknown):Promise<void>;admitModel(event:unknown):Promise<void>
   admitTool(sessionID:string,toolName?:string):Promise<void>;admitGenerate(event:unknown):Promise<void>;admitCompaction(event:unknown):Promise<void>
   close():Promise<void>
@@ -429,8 +460,11 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
       if(!await belongs(event.sessionID))return
       const runtime=await ensure(event.sessionID);await runtime.admitContext(event)
       if(runtime.role==="controller"){
-        event.system.push({type:"text",text:primaryInstructions+"\nCanonical projectId: "+runtime.projectId})
-        for(const name of Object.keys(event.tools))if(!primaryTools.has(name))delete event.tools[name]
+        const mode=await runtime.primaryMode?.()
+        const importing=mode?.role==="importer"
+        if(mode?.role==="held"||mode?.role==="awaiting-consent")nativeUnavailable()
+        event.system.push({type:"text",text:(importing?importerInstructions:primaryInstructions)+"\nCanonical projectId: "+runtime.projectId})
+        for(const name of Object.keys(event.tools))if(!(importing?importerTools:primaryTools).has(name))delete event.tools[name]
       }
     }))
     registrations.push(await ctx.session.hook("model.request",async event=>{if(await belongs(event.sessionID))await (await ensure(event.sessionID)).admitModel(event)}))
@@ -442,7 +476,10 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
     registrations.push(await ctx.tool.hook("execute.before",async event=>{
       if(!await belongs(event.sessionID))return
       const runtime=await ensure(event.sessionID)
-      if(runtime.role==="controller"&&!primaryTools.has(event.tool))throw Error("Writhelm planner cannot execute project mutations")
+      if(runtime.role==="controller"){
+        const mode=await runtime.primaryMode?.()
+        if(!(mode?.role==="importer"?importerTools:primaryTools).has(event.tool))throw Error("Tool unavailable in current Writhelm role")
+      }
       await runtime.admitTool(event.sessionID,event.tool)
     }))
     registrations.push(await ctx.permission.hook("evaluate",async event=>{

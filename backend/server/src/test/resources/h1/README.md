@@ -30,6 +30,35 @@ JVM/HTTP/Node/DOM fixtures from actual pinned-native journeys; neither establish
 physical writer-fencing or live-model qualification.
 Do not silently treat its exclusion from the portable `test` task as that native gate passing.
 
+## Model-free packaged import cleanup
+
+On Linux, builds package the production cooperative helper using `/usr/bin/cc`. Installation
+extracts a digest-named private executable and controller enrollment provisions the protected
+bootstrap profile; no runtime compilation, root privileges or hand-written bootstrap JSON.
+
+After compiling `adapters/opencode`, explicitly select `WRITHELM_NODE` and
+`WRITHELM_IMPORT_NATIVE_DRIVER` (the absolute path to
+`adapters/opencode/build/tests/installed-import-driver.js`), then run:
+
+```sh
+bash ./gradlew test --tests 'dev.writhelm.core.app.H1ImportCleanupPlansTest' \
+  --tests 'dev.writhelm.service.PackagedImportCleanupTest' installDist
+```
+
+The driver uses actual protected bootstrap loading, native custody, private HTTP, H1 admission,
+the packaged C helper and Git publication on disposable synthetic sources. Native-control and
+publisher restart precede effect confirmation; cold audit runs with native transport offline.
+Its Git case pins HEAD before cleanup, retains staged/unstaged/untracked owner changes, commits
+only owned cleanup, holds finalization while owner dirt remains, and reconciles an injected lost
+successful publisher CAS reply. Owner resolution of unrelated dirt is an explicit fixture-user
+action, not an automatic reset/stash/add-all. Native Git dispatches with an unknown outcome remain
+held; the test does not claim abnormal Git-writer fencing.
+It supplies no synthetic admission callback and no hand-authored cleanup profile. Its chat binding
+and project are fixtures: this is not an OpenCode Desktop/CLI launch, importer UI, current fencing,
+cross-filesystem, other-OS or complete IMPORT-001 qualification. No model is called.
+Without the explicit driver/Node selections that cross-language method is skipped, not passed.
+Generated driver configuration contains test credentials and must never be published.
+
 ## Installed Linux CLI/TUI acceptance adapters
 
 The installed automatic reviewer journey also places a real `project-check-v1` Node test in the

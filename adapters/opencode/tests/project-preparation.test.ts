@@ -6,7 +6,8 @@ import path from "node:path"
 import {randomUUID,createHash} from "node:crypto"
 import {execFile} from "node:child_process"
 import {promisify} from "node:util"
-import {ProjectPreparation,observePreparationProfile,projectTaskSchema,preparationIdentity,type PreparationScope} from "../src/project-preparation.js"
+import {ProjectPreparation,observePreparationProfile,projectTaskSchema,preparationIdentity,requireInheritedDecision,type PreparationScope} from "../src/project-preparation.js"
+import {exactJSON} from "../src/strict-json.js"
 import {prepareProjectChecks} from "../src/project-check-preparation.js"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {LinuxGitWitness} from "../src/linux-git-witness.js"
@@ -53,7 +54,37 @@ test("task authoring rejects missing exact approvals and rounded revision counte
   validateModelContract(schema,terms)
   assert.throws(()=>validateModelContract(schema,{...terms,approvalRequestIds:[]}))
   assert.throws(()=>validateModelContract(schema,{...terms,revision:9007199254740992}))
+  const reference={kind:"clause",revision:{document:{projectId:scope.projectId,documentId:randomUUID()},revisionId:randomUUID()},
+    revisionDigest:"a".repeat(64),clauseId:"RULE",contentDigest:"b".repeat(64)}
+  validateModelContract(schema,{...terms,approvalRequestIds:[],inheritedDecisionReferences:[reference]})
+  assert.throws(()=>validateModelContract(schema,{...terms,approvalRequestIds:[],inheritedDecisionReferences:[]}))
   assert.ok(JSON.stringify(schema).length<10000,"Ordinary preparation must not load the whole work protocol")
+})
+test("inherited decisions retain exact provenance without invented owner approvals",()=>{
+  const reference={kind:"clause",revision:{document:{projectId:scope.projectId,documentId:randomUUID()},revisionId:randomUUID()},
+    revisionDigest:"a".repeat(64),clauseId:"RULE",contentDigest:"b".repeat(64)}
+  const trace={kind:"imported",origin:reference,importId:randomUUID(),sourceId:randomUUID(),sourceDigest:"c".repeat(64),
+    start:0,end:15,scopeDecisionId:randomUUID(),assessmentIds:[]}
+  const read=(t:any=trace,observation="IMPORTED")=>exactJSON(JSON.stringify({kind:"read",
+    data:{reference,trace:t,observation}}),()=>{throw Error("invalid fixture")})
+  assert.equal(requireInheritedDecision(read(),reference),reference)
+  assert.throws(()=>requireInheritedDecision(read({...trace,approvedBy:randomUUID()}),reference))
+  assert.throws(()=>requireInheritedDecision(read({...trace,end:0}),reference))
+  assert.throws(()=>requireInheritedDecision(read(trace,"BLOCKED_INPUT"),reference),/IMPORTED_DECISION_UNAVAILABLE/)
+  assert.throws(()=>requireInheritedDecision(read(),{...reference,clauseId:"OTHER"}),/IMPORTED_DECISION_UNAVAILABLE/)
+})
+test("staged task input reaches channel admission without rejecting its stages field",async()=>{
+  const stage={id:randomUUID(),result:"Exact result",classification:["implementation"],
+    instructions:["Preserve inputs"],inputs:[],selfCheckCriteria:["Result matches contract"]}
+  const input={intentId:"task",projectIntentId:"project",taskId:null,revision:"0",title:"Synthetic task",
+    approvalRequestIds:[randomUUID()],objective:"Exact approved meaning",
+    scope:{read:"Inputs",write:"Own area",decision:"Implementation",exclusions:[]},
+    constraints:[],criteria:["Exact result"],escalation:["Missing input"],expectedOutput:"Result and evidence",
+    dependencies:[],assessmentRationale:"Declared applicable closure",stages:[stage]}
+  validateModelContract(projectTaskSchema(true),input)
+  const prep=new ProjectPreparation(scope,{} as any,{} as any,native())
+  const channel:any={scope:"assignment",projectID:scope.projectId}
+  await assert.rejects(()=>prep.task(input,channel,channel,new AbortController().signal),/native runtime unavailable or forbidden/)
 })
 test("preparation graph channel cannot reserve, start, approve or cross projects",async()=>{
   let calls=0

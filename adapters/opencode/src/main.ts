@@ -17,6 +17,7 @@ import { contextJSON } from "./native-context-codec.js"
 import { ReviewDraftStore } from "./review-drafts.js"
 import { ReviewDisplayCustody } from "./review-display-custody.js"
 import {selectReviewDisplay,ReviewDisplayPending} from "./review-display.js"
+import {ImportPresentation,ImportInputs} from "./contracts.js"
 
 export const main: Plugin.MainSetup = async ctx => {
   requireThat(ctx.app.platform === "desktop" && ctx.app.version === "2.2.5", "UNAVAILABLE")
@@ -58,6 +59,35 @@ export const main: Plugin.MainSetup = async ctx => {
     if (!connected && saved.value.root) { await controller.attach(await openProtected(saved.value.root, await projects(s))); connected = true }
   }
   const safe = async (body: () => Promise<Reply>) => { try { return await body() } catch (e) { return reply(e instanceof Fault ? e.code : "UNAVAILABLE") } }
+  ctx.provide(ImportPresentation,{
+    view:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.view)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window)).view())})
+    }),
+    start:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.start)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window))
+        .start(i.intentId,i.warningDigest,i.editorsClosed))})
+    }),
+    answer:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.answer)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window))
+        .answer(i.requestKey,i.importId,i.version,i.generation,i.questionId,i.subject,i.answer))})
+    }),
+    cleanup:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.cleanup)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window))
+        .cleanup(i.sourceId,i.version,i.recover))})
+    }),
+    checkpoint:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.checkpoint)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window)).checkpoint(i.version))})
+    }),
+    decline:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.decline)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window)).decline(i.warningDigest,i.version))})
+    }),
+  })
   const drafts=async(input:Input<"open">,caller:Parameters<Controller["dispatch"]>[2],writing=false)=>{
     await verify(input.session,caller.window);requireThat(automatic&&automaticRoot,"UNCONFIGURED")
     const client=await automatic.get(input.session,caller.window)

@@ -100,6 +100,48 @@ export class NativeRuntimeClient {
       createHash("sha256").update(value.planJSON,"utf8").digest("hex")!==ref.digest||!Array.isArray(plan.payload?.candidateChecks)||!plan.payload.candidateChecks.length)nativeUnavailable()
     return plan.payload.candidateChecks as Array<{checkId:string;command:string[];safeRepeat:boolean;dependencies:string[]}>
   }
+  async importCleanupPlan(token:string,intentId:string,signal?:AbortSignal){
+    if(!uuidPattern.test(intentId))nativeUnavailable()
+    const p=closedObject(await this.request(token,{operation:"import-cleanup-plan",intentId},signal,3*1024*1024),
+      ["formatVersion","intentId","requestBase64","fenceBase64"])
+    if(p.intentId!==intentId)nativeUnavailable()
+    const bytes=(v:unknown)=>{
+      if(typeof v!=="string"||v.length>1900000)nativeUnavailable()
+      const b=Buffer.from(v,"base64");if(b.toString("base64")!==v)nativeUnavailable();return b
+    }
+    return {request:bytes(p.requestBase64),fence:bytes(p.fenceBase64)}
+  }
+  async importEnrollment(token:string,signal?:AbortSignal){
+    const p=closedObject(await this.request(token,{operation:"import-enrollment"},signal),
+      ["formatVersion","rootBinding","sessionId","generation","sourceRoot"])
+    if(typeof p.rootBinding!=="string"||!/^[0-9a-f]{64}$/.test(p.rootBinding)||
+      typeof p.sessionId!=="string"||!p.sessionId.startsWith("ses")||
+      typeof p.generation!=="string"||!/^(0|[1-9][0-9]{0,18})$/.test(p.generation)||
+      typeof p.sourceRoot!=="string"||!p.sourceRoot.length)nativeUnavailable()
+    return p as {rootBinding:string;sessionId:string;generation:string;sourceRoot:string}
+  }
+  async importGitPlan(token:string,importId:string,signal?:AbortSignal){
+    if(!uuidPattern.test(importId))nativeUnavailable()
+    const p=closedObject(await this.request(token,{operation:"import-git-plan",importId},signal,4*1024*1024),
+      ["formatVersion","projectId","importId","rootBinding","cleanupPlan","sources"])
+    if(p.projectId!==this.projectId||p.importId!==importId||!Array.isArray(p.sources))nativeUnavailable()
+    return {formatVersion:1,projectId:p.projectId,importId:p.importId,rootBinding:p.rootBinding,cleanupPlan:p.cleanupPlan,sources:p.sources} as import("./native-import-git.js").ImportGitPlan
+  }
+  async importOwnershipPlan(token:string,importId:string,transferId:string,signal?:AbortSignal){
+    if(!uuidPattern.test(importId)||!uuidPattern.test(transferId))nativeUnavailable()
+    const p=closedObject(await this.request(token,{operation:"import-ownership-plan",importId,transferId},signal,65536),
+      ["formatVersion","importId","transferId","requests"])
+    if(p.importId!==importId||p.transferId!==transferId||!Array.isArray(p.requests))nativeUnavailable()
+    return {formatVersion:1,importId,transferId,requests:p.requests} as import("./native-import-ownership.js").ImportOwnershipPlan
+  }
+  async importMode(token:string,signal?:AbortSignal){
+    const p=closedObject(await this.request(token,{operation:"import-mode"},signal),
+      ["formatVersion","importId","phase","version","generation","role","onboardingEligible"])
+    if(!["planner","importer","awaiting-consent","held"].includes(p.role)||
+      p.importId!==null&&(typeof p.importId!=="string"||!uuidPattern.test(p.importId)))nativeUnavailable()
+    return p as {role:"planner"|"importer"|"awaiting-consent"|"held";importId:string|null;
+      phase:string|null;version:string|null;generation:string|null;onboardingEligible:boolean}
+  }
   async candidateTestPermit(token:string,assemblyJSON:string,planRefJSON:string,jobJSON:string,signal?:AbortSignal){
     const value=closedObject(await this.request(token,{operation:"candidate-test-permit",assemblyJSON,planRefJSON,jobJSON},signal),
       ["formatVersion","kind","jobDigest","planDigest","assemblyDigest"])
@@ -252,10 +294,16 @@ export class NativeRuntimeClient {
     if (value.kind !== "native-hint") nativeUnavailable()
   }
   async workerContext(token: string, signal?: AbortSignal) {
-    return closedObject(await this.request(token, { operation: "worker-context" }, signal, 4 * 1024 * 1024),
+    const value=await this.request(token, { operation: "worker-context" }, signal, 4 * 1024 * 1024)
+    return closedObject(value,
       ["formatVersion", "basis", "nativeReady", "finishedHandoff", "assignmentId", "executionGeneration", "recordGeneration", "bindingJSON", "taskJSON", "manifestJSON",
         "profileJSON", "profileRecordJSON", "planJSON", "loadedViewJSON", "memoryJSON", "checkpointJSON", "checkpointReferenceJSON",
-        "checkpointMemoryJSON", "checkpointSourceJSON", "safeContextAccess", "reusableBodies", "obligationIds", "packet"])
+        "checkpointMemoryJSON", "checkpointSourceJSON", "safeContextAccess", "reusableBodies", "obligationIds", "packet",
+        ...(value.stageJSON===undefined?[]:["stageJSON"])])
+  }
+  async stageContext(token:string,signal?:AbortSignal){
+    return closedObject(await this.request(token,{operation:"stage-context"},signal,2*1024*1024),
+      ["formatVersion","stageJSON"])
   }
   async retentionPermit(token:string,request:{assignmentId:string;generation:string;executionId:string;snapshot:unknown},signal?:AbortSignal):Promise<boolean>{
     const value=closedObject(await this.request(token,{operation:"retention-permit",assignmentId:request.assignmentId,

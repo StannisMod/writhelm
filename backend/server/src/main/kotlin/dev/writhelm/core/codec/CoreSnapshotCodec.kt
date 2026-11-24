@@ -75,10 +75,11 @@ internal class CoreSnapshotCodec(private val admission: JsonLimits=JsonLimits(),
         bodies.values.sortedBy { it.digest.hex }.forEach { meter.consume(0,it.sizeBytes.toLong()); if(it.sizeBytes.toLong()>meter.remaining())refuse(CodecProblem.RESOURCE_UNAVAILABLE); emit(bodyPath(it.digest),it.bytes()) }
         sortedRecords.forEach { (path,r) -> json(path) { JsonConstruction.reuse(r.key); CoreRecordCodec.envelope(r.family,r.key,r.payload()) } }
     }
-    fun restore(entries: Sequence<CoreEntry>): ApprovalWorkflow = boundary {
+    fun restore(entries: Sequence<CoreEntry>,imported: Map<KnowledgeReference,ApprovalTrace> = emptyMap()): ApprovalWorkflow = boundary {
+        if(imported.size>budget.records)refuse(CodecProblem.RESOURCE_UNAVAILABLE)
         val meter=SnapshotMeter(budget); val bodies=LinkedHashMap<Digest,Utf8Content>(); val builder=SnapshotBuilder()
         val seen=HashSet<CoreEntryKey>()
-        var header=false; var previous: String?=null; var records=0; var bodyCount=0
+        var header=false; var previous: String?=null; var records=imported.size; var bodyCount=0
         for(entry in entries) {
             meter.bytes(entry.size)
             if(!seen.add(entry.key))refuse(CodecProblem.DUPLICATE_IDENTITY)
@@ -99,7 +100,7 @@ internal class CoreSnapshotCodec(private val admission: JsonLimits=JsonLimits(),
             }
         }
         graph(header)
-        val s=builder.snapshot(); graph(bodies.keys==s.revisions.map { it.content.digest }.toSet())
+        val s=builder.snapshot(imported); graph(bodies.keys==s.revisions.map { it.content.digest }.toSet())
         WorkflowSnapshotValidator.restore(s,budget.edges,budget.depth)
     }
     /** New metadata admission does not execute a transition or tighten historical reads. */
@@ -176,5 +177,6 @@ private class SnapshotBuilder {
             else -> refuse(CodecProblem.UNSUPPORTED_FORMAT)
         }
     }
-    fun snapshot()=WorkflowSnapshot(revisions.values,grants.values,proposals,requests,resolutions,approvals,continuity,assessments,manifests,heads,generations,blocked)
+    fun snapshot(imported: Map<KnowledgeReference,ApprovalTrace> = emptyMap())=
+        WorkflowSnapshot(revisions.values,grants.values,proposals,requests,resolutions,approvals,continuity,assessments,manifests,heads,generations,blocked,imported)
 }

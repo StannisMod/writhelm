@@ -19,6 +19,20 @@ export type PreparationScope=Readonly<{storeId:string;projectId:string;controlle
 export class ProjectPreparationHold extends Error {
   constructor(readonly code:string){super(`Project preparation held: ${code}. Preserve the original intentId; no launch authorized.`)}
 }
+/** Imported authority is not an owner request/resolution. Never synthesize either to use it. */
+export function requireInheritedDecision(read:any,reference:any){
+  if(read.kind!=="read"||read.data?.observation!=="IMPORTED"||
+    contextJSON(read.data.reference)!==contextJSON(reference))throw new ProjectPreparationHold("IMPORTED_DECISION_UNAVAILABLE")
+  const trace=closedObject(read.data.trace,["kind","origin","importId","sourceId","sourceDigest","start","end","scopeDecisionId","assessmentIds"])
+  const start=Number(trace.start?.value),end=Number(trace.end?.value)
+  if(trace.kind!=="imported"||![trace.importId,trace.sourceId,trace.scopeDecisionId].every(id=>
+    typeof id==="string"&&uuidPattern.test(id))||typeof trace.sourceDigest!=="string"||
+    !/^[0-9a-f]{64}$/.test(trace.sourceDigest)||!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||
+    start<0||end<=start||end>1048576||!Array.isArray(trace.assessmentIds)||
+    trace.assessmentIds.some((id:unknown)=>typeof id!=="string"||!uuidPattern.test(id)))
+    throw new ProjectPreparationHold("IMPORTED_DECISION_UNAVAILABLE")
+  return reference
+}
 export function preparationIdentity(scope:PreparationScope,intentId:string,purpose:string){
   if(typeof intentId!=="string"||!intentId.length||intentId.length>128)nativeUnavailable()
   return knowledgeIntentIdentity(contextJSON([scope.storeId,scope.projectId,scope.controllerId,scope.sessionID,"project-preparation-v1"]),intentId,purpose)
@@ -51,7 +65,7 @@ export async function observePreparationProfile(native:Native,scope:PreparationS
 }
 
 export type PreparedProject=Readonly<{formatVersion:1;intentId:string;snapshot:GitSnapshot;profileRecord:Record<string,any>}>
-export function projectTaskSchema(){
+export function projectTaskSchema(staged=false){
   const work=workOperationSchema("commands","create_task_revision")
   const dependency=work.$defs["work-model2--dependency"]
   const definitions={...work.$defs,"work-model2--dependency":{...dependency,properties:{...dependency.properties,
@@ -65,10 +79,14 @@ export function projectTaskSchema(){
     properties:{intentId:{...text,maxLength:128},projectIntentId:{...text,maxLength:128},
       taskId:{anyOf:[{type:"null"},{type:"string",pattern:uuidPattern.source}]},
       revision:{type:"string",pattern:"^(0|[1-9][0-9]{0,18})$"},title:{...text,maxLength:256},
-      approvalRequestIds:{type:"array",minItems:1,maxItems:32,uniqueItems:true,items:{type:"string",pattern:uuidPattern.source}},
+       approvalRequestIds:{type:"array",minItems:0,maxItems:32,uniqueItems:true,items:{type:"string",pattern:uuidPattern.source}},
+       inheritedDecisionReferences:{type:"array",minItems:1,maxItems:256,items:{$ref:"#/$defs/core-codec-v1--reference"}},
       objective:text,scope:{$ref:"#/$defs/work-model2--scope"},constraints:{...texts,minItems:0},criteria:texts,escalation:texts,
-      expectedOutput:text,dependencies:{type:"array",minItems:0,maxItems:128,items:{$ref:"#/$defs/work-model2--dependency"}},
-      assessmentRationale:text}}
+       expectedOutput:text,dependencies:{type:"array",minItems:0,maxItems:128,items:{$ref:"#/$defs/work-model2--dependency"}},
+       ...(staged?{stages:work.$defs["work-model2--task-revisions"].properties.stages}:{}),
+       assessmentRationale:text},
+     anyOf:[{properties:{approvalRequestIds:{minItems:1}}},
+       {required:["inheritedDecisionReferences"]}]}
   const selected:Record<string,any>={}
   const visit=(value:any)=>{
     if(!value||typeof value!=="object")return
@@ -167,9 +185,11 @@ export class ProjectPreparation {
     return [...new Map(refs.map(ref=>[contextJSON(ref),ref])).values()]
   }
   async task(input:any,work:BoundWorkChannel,knowledge:BoundWorkChannel,signal:AbortSignal){
-    validateModelContract(projectTaskSchema(),input)
+    validateModelContract(projectTaskSchema(input?.stages!==undefined),input)
     closedObject(input,["intentId","projectIntentId","taskId","revision","title","approvalRequestIds","objective","scope","constraints",
-      "criteria","escalation","expectedOutput","dependencies","assessmentRationale"])
+       "criteria","escalation","expectedOutput","dependencies","assessmentRationale",
+       ...(Object.hasOwn(input,"inheritedDecisionReferences")?["inheritedDecisionReferences"]:[]),
+       ...(Object.hasOwn(input,"stages")?["stages"]:[])])
     if(work.scope!=="controller"||knowledge.scope!=="controller"||work.projectID!==this.scope.projectId||knowledge.projectID!==this.scope.projectId)nativeUnavailable()
     const intent=input.intentId
     const key={projectId:this.scope.projectId,taskId:input.taskId??this.id(intent,"task"),revision:BigInt(input.revision)}
@@ -179,7 +199,14 @@ export class ProjectPreparation {
     await this.custody.retain("task-preparation",this.key(intent),contextJSON(input))
     const prepared=await this.load(input.projectIntentId)
     await this.git.qualifySource(this.scope.workRoot,prepared.snapshot,signal)
-    const approved=await this.approved(knowledge,input.approvalRequestIds,signal)
+    const ownerApproved=await this.approved(knowledge,input.approvalRequestIds,signal)
+    const inherited:any[]=[]
+    for(const reference of input.inheritedDecisionReferences??[]){
+      const read=parse(await knowledge.send("reads",contextJSON({formatVersion:1,projectId:this.scope.projectId,
+        operation:"read_approval_trace",subject:reference}),signal))
+      inherited.push(requireInheritedDecision(read,reference))
+    }
+    const approved=[...new Map([...ownerApproved,...inherited].map(reference=>[contextJSON(reference),reference])).values()]
     const sources=approved.map(reference=>({kind:"knowledge",reference}))
     const assessmentId=this.id(intent,"assessment"),manifestId=this.id(intent,"knowledge-manifest")
     await this.command(knowledge,intent,"assess",1,"record_assessment",{assessmentId,references:approved,rationale:input.assessmentRationale,links:[],blocked:[]},signal)
@@ -201,7 +228,8 @@ export class ProjectPreparation {
     const data={kind:"implementation",state:"executable",objective:input.objective,base,scope:input.scope,
       constraints:input.constraints,dependencies:input.dependencies.map((d:any)=>({...d,producer:{...d.producer,revision:BigInt(d.producer.revision)}})),
       criteria,escalation:input.escalation,expectedOutput:input.expectedOutput,
-      executionProfile:prepared.profileRecord.key,verificationPlan:verificationKey,approvedDesign:approved,unresolved:[]}
+       executionProfile:prepared.profileRecord.key,verificationPlan:verificationKey,approvedDesign:approved,unresolved:[],
+       ...(input.stages?{stages:input.stages}:{})}
     const verification={task:key,previous:null,criteria,gates:[
       {id:this.id(intent,"tests-gate"),criterionIds:criteria.map((c:any)=>c.id),boundary:"native",independent:false,stage:"acceptance",groupId:null,deferred:false,
         reason:"Required actual project checks on the exact assembled candidate; missing or failed checks block acceptance, not passive preparation"},
@@ -210,7 +238,9 @@ export class ProjectPreparation {
       reason:input.assessmentRationale,authorizedChanges:[]}
     await this.command(work,intent,"create-task",3,"create_task_revision",{key,data,newVerificationPlan:{key:verificationKey,data:verification},bodies:[]},signal)
     const inputKey={projectId:this.scope.projectId,id:this.id(intent,"inputs")}
-    const inputData={task:key,base,applicability,items:sources.map(source=>({source,mandatory:true,reason:input.assessmentRationale,exactFragments:[]})),
+    const stageSources=(input.stages??[]).flatMap((stage:any)=>stage.inputs)
+    const mandatory=[...new Map([...sources,...stageSources].map(source=>[contextJSON(source),source])).values()]
+    const inputData={task:key,base,applicability,items:mandatory.map(source=>({source,mandatory:true,reason:input.assessmentRationale,exactFragments:[]})),
       declaredClosureAssessment:{kind:"work",reference:applicabilityReference},knownGaps:[]}
     await this.command(work,intent,"pin-inputs",3,"pin_input_manifest",{key:inputKey,data:inputData,bodies:[]},signal)
     const inputRecord={formatVersion:1,family:"input-manifests",key:inputKey,payload:inputData}

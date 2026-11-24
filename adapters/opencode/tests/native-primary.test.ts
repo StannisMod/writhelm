@@ -618,6 +618,7 @@ async function fixture(withApproval=false,strictDisplay=false) {
   await installFreshPrimaryPolicy(work)
   const hooks=new Map<string,(event:any)=>Promise<void>>(),tools=new Map<string,any>(),sessions=new Map<string,any>()
   let readable=true,scope:"controller"|"assignment"="controller",binds=0,knowledgeReads=0
+  let role:"planner"|"importer"|"awaiting-consent"|"held"="planner"
   const bound=new Set<string>()
   for(const sessionID of ["ses_primary","ses_competitor","ses_child"])
     sessions.set(sessionID,{id:sessionID,location:{directory:work},parentID:sessionID==="ses_child"?"ses_primary":undefined,permissions:[]})
@@ -628,6 +629,7 @@ async function fixture(withApproval=false,strictDisplay=false) {
     data:{snapshotId:id,nextCursor:null,complete:true,items:[]}})
   let responder:((route:string,raw:string)=>string)|undefined
   const registry={scopeKind:(id:string)=>bound.has(id)?scope:undefined,bound:(id:string)=>bound.has(id),
+    importMode:async()=>({role,importId:role==="planner"?null:id,phase:null,version:null,generation:null}),
     restore:async()=>false,
     bind:async(sessionID:string)=>{binds++;bound.add(sessionID)},inspect:async()=>({scope,credentialId:id}),
     sourceIdentity:async()=>{if(!readable)throw Error("MOCK current READ withdrawn");return {scope,projectId:id,controllerId:id}},
@@ -649,8 +651,33 @@ async function fixture(withApproval=false,strictDisplay=false) {
   const invoke=(name:string,event:any)=>hooks.get(name)!(event)
   return {root,work,hooks,tools,sessions,governor,invoke,delivery,display,reply:(raw:string)=>{knowledgeReply=raw},
     respond:(callback:(route:string,raw:string)=>string)=>{responder=callback},
+    setRole:(value:typeof role)=>{role=value},
     binds:()=>binds,knowledgeReads:()=>knowledgeReads,revoke:()=>{readable=false},assignment:()=>{scope="assignment"}}
 }
+
+test("canonical import role replaces planner in the same chat and freezes cached ordinary tools",async()=>{
+  const f=await fixture()
+  try{
+    await f.invoke("session:prompt",{sessionID:"ses_primary"})
+    f.setRole("awaiting-consent")
+    await assert.rejects(()=>f.invoke("session:context",{sessionID:"ses_primary",system:[],tools:{read:{}}}))
+    f.setRole("importer")
+    const event={sessionID:"ses_primary",system:[] as any[],tools:{read:{},shell:{},writhelm_import_read:{},writhelm_prepare_task:{}}}
+    await f.invoke("session:context",event)
+    assert.match(event.system[0].text,/IMPORTER/)
+    assert.doesNotMatch(event.system[0].text,/You are the Writhelm primary PLANNER/)
+    assert.deepEqual(Object.keys(event.tools),["read","writhelm_import_read"])
+    await assert.rejects(()=>f.invoke("tool:execute.before",{sessionID:"ses_primary",tool:"writhelm_prepare_task"}))
+    f.setRole("held")
+    await assert.rejects(()=>f.invoke("tool:execute.before",{sessionID:"ses_primary",tool:"read"}))
+    f.setRole("planner")
+    const finished={sessionID:"ses_primary",system:[] as any[],tools:{read:{},writhelm_import_read:{},writhelm_prepare_task:{}}}
+    await f.invoke("session:context",finished)
+    assert.match(finished.system[0].text,/primary PLANNER/)
+    assert.deepEqual(Object.keys(finished.tools),["read","writhelm_prepare_task"])
+    assert.equal(f.binds(),1)
+  }finally{await f.governor.close()}
+})
 
 test("typed review uses a single submit command and delivers the exact native panel without per-source reads",async()=>{
   const f=await fixture(true)

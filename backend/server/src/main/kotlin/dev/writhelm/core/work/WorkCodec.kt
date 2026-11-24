@@ -276,8 +276,16 @@ internal fun validateWorkShape(p: WorkPayload) {
     when(p) {
         is WTaskRevisionsPayload -> p.value.let { v ->
             unique(v.criteria.map { it.id })
+            unique(v.stages.map { it.id })
             v.dependencies.forEach { family(it.selectedResult,WorkFamily.RESULTS) }
             if(v.state=="executable")shape(v.base!=null && v.executionProfile!=null && v.verificationPlan!=null && v.unresolved.isEmpty())
+            if(v.stages.isNotEmpty()) {
+                v.stages.forEach(::encodeWTaskStage)
+                v.base?.code?.forEach { shape(it.commit!=null && it.dirtyContentDigest==null) }
+                v.stages.flatMap { it.inputs }.filterIsInstance<WSourceVariant1Value>().forEach {
+                    shape(it.value.artifact.commit!=null && it.value.artifact.dirtyContentDigest==null)
+                }
+            }
         }
         is WPlansPayload -> { unique(p.value.steps.map { it.id });family(p.value.previousCheckpoint,WorkFamily.CHECKPOINTS) }
         is WVerificationPlansPayload -> { unique(p.value.criteria.map { it.id });unique(p.value.gates.map { it.id }) }

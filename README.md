@@ -83,3 +83,6 @@ Third-party code reuse must preserve its provenance, license and required notice
 The standalone server requires JDK 21. From `backend/server/`, use `bash ./gradlew test` on Linux
 or `gradlew.bat test` on Windows. Native integration tests require their separately documented
 isolated environment; a JVM test pass is not cross-platform runtime qualification.
+Linux builds also require the system C11 compiler at `/usr/bin/cc` to package the cooperative
+import-cleanup helper. The installed runtime does not compile code or need elevated privileges.
+Windows/macOS cleanup adapters remain unavailable; the Linux binary is not packaged for them.

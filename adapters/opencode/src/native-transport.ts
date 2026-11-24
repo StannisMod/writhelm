@@ -10,6 +10,11 @@ import type { NativeContextSources } from "./native-context-source.js"
 import type { NativePassiveWorkers } from "./native-passive-worker.js"
 import type { NativeInitialAdapter } from "./native-initial.js"
 import type { NativeResultRetention, RetentionRequest } from "./native-result-retention.js"
+import type {NativeImportObservations} from "./native-import-observations.js"
+import type {NativeImportCleanup} from "./native-import-cleanup.js"
+import type {NativeImportGit} from "./native-import-git.js"
+import type {NativeImportOwnership} from "./native-import-ownership.js"
+import {contextJSON} from "./native-context-codec.js"
 
 /** Private service -> in-process native host transport, deliberately separate from service HTTP
  * admission. Immutable reconciliation authenticates the retained peer proof without calling current
@@ -17,7 +22,7 @@ import type { NativeResultRetention, RetentionRequest } from "./native-result-re
  * This transport installs no plugin/profile and starts no model or native host. */
 export async function listenNativeTransport(origin: string, proof: Uint8Array, bridge: ProtectedNativeBridge,
   adapter: ConnectedNativeAdapter, sources?: NativeContextSources, workers?: NativePassiveWorkers,initial?:NativeInitialAdapter,
-  _legacySelector?:unknown,retention?:NativeResultRetention): Promise<Readonly<{ close(): Promise<void> }>> {
+  _legacySelector?:unknown,retention?:NativeResultRetention,imports?:NativeImportObservations,cleanup?:NativeImportCleanup,importGit?:NativeImportGit,ownership?:NativeImportOwnership): Promise<Readonly<{ close(): Promise<void> }>> {
   exactLoopback(origin, nativeUnavailable)
   if (process.platform !== "linux" || proof.length !== 32) nativeUnavailable()
   const secret = Buffer.from(proof), url = new URL(origin)
@@ -52,7 +57,50 @@ export async function listenNativeTransport(origin: string, proof: Uint8Array, b
       const input = exactJSON(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)), nativeUnavailable)
       if (!isLosslessNumber(input.formatVersion) || input.formatVersion.value !== "1") nativeUnavailable()
       let result: unknown = null
-      if(input.operation==="host-capabilities"){
+      if(input.operation==="stage-boundary-proof"){
+        closedObject(input,["formatVersion","operation","assignmentId","generation","executionId","snapshot"])
+        if(!workers||typeof input.assignmentId!=="string"||typeof input.generation!=="string"||
+          typeof input.executionId!=="string")nativeUnavailable()
+        result=await workers.resultRetentionWorktree(input.assignmentId,input.generation,input.executionId,
+          contextJSON(input.snapshot),AbortSignal.timeout(10000))
+      }else if(input.operation==="import-ownership-fence"){
+        closedObject(input,["formatVersion","operation","importId","transferId"])
+        if(!ownership||typeof input.importId!=="string"||typeof input.transferId!=="string")nativeUnavailable()
+        result=await ownership.fence(input.importId,input.transferId)
+      }else if(input.operation==="import-git-checkpoint"){
+        closedObject(input,["formatVersion","operation","importId"])
+        if(!importGit||typeof input.importId!=="string")nativeUnavailable()
+        result=await importGit.checkpoint(input.importId)
+      }else if(input.operation==="import-git-proof"){
+        closedObject(input,["formatVersion","operation","importId","cleanupPlan"])
+        if(!importGit||typeof input.importId!=="string"||typeof input.cleanupPlan!=="string")nativeUnavailable()
+        result=await importGit.proof(input.importId,input.cleanupPlan)
+      }else if(input.operation==="import-cleanup-plan-retain"){
+        closedObject(input,["formatVersion","operation","key","rawJSON"])
+        if(!imports||typeof input.key!=="string"||typeof input.rawJSON!=="string")nativeUnavailable()
+        await imports.retainCleanupPlan(input.key,input.rawJSON);result=true
+      }else if(input.operation==="import-cleanup-plan-proof"){
+        closedObject(input,["formatVersion","operation","key"])
+        if(!imports||typeof input.key!=="string")nativeUnavailable()
+        result=await imports.cleanupPlanOriginal(input.key)
+      }else if(input.operation==="import-cleanup"){
+        closedObject(input,["formatVersion","operation","intentId","mode"])
+        if(!cleanup||typeof input.intentId!=="string"||!["apply","recover"].includes(input.mode))nativeUnavailable()
+        result=await cleanup.execute(input.intentId,input.mode)
+      }else if(input.operation==="import-cleanup-proof"){
+        closedObject(input,["formatVersion","operation","intentId"])
+        if(!cleanup||typeof input.intentId!=="string")nativeUnavailable()
+        result=await cleanup.proof(input.intentId)
+      }else if(input.operation==="import-observation-retain"){
+        closedObject(input,["formatVersion","operation","locatorId","rawJSON"])
+        if(!imports||typeof input.locatorId!=="string"||typeof input.rawJSON!=="string")nativeUnavailable()
+        await imports.retain(input.locatorId,input.rawJSON)
+        result=true
+      }else if(input.operation==="import-observation-proof"){
+        closedObject(input,["formatVersion","operation","locatorId"])
+        if(!imports||typeof input.locatorId!=="string")nativeUnavailable()
+        result=await imports.proof(input.locatorId)
+      }else if(input.operation==="host-capabilities"){
         closedObject(input,["formatVersion","operation"])
         result={version:"2.2.5",protocol:"native-logical-host-v2"}
       } else if(input.operation==="execution-admission"){

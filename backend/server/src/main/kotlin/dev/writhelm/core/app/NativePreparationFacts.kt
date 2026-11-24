@@ -374,6 +374,7 @@ internal class NativeResultDiffFacts(private val delegate:H1RuntimeFacts,private
 
 internal fun interface NativeResultRetentionRawControl {
     fun retentionProof(assignment:UUID,generation:Long,execution:UUID,result:WSnapshot):JsonValue?
+    fun stageBoundaryProof(assignment:UUID,generation:Long,execution:UUID,result:WSnapshot):JsonValue?=null
 }
 
 /** A separately configured qualification must establish the retention profile's actual storage,
@@ -387,29 +388,40 @@ internal class NativeResultRetentionFacts(private val delegate:H1RuntimeFacts,pr
     override fun capture(state:H1BoundState,command:WorkCommand):H1ObservedFacts {
         val original=delegate.capture(state,command)
         if(original.basis!=state.basis)return original
-        val data=(command.operation as? CSubmitResultOperation)?.value?.data ?: return original
+        val submitted=(command.operation as? CSubmitResultOperation)?.value?.data
+        val checkpoint=(command.operation as? CRecordCheckpointOperation)?.value?.data
+        val task=submitted?.task ?: checkpoint?.task ?: return original
+        val subject=submitted?.assignment ?: checkpoint!!.assignment
+        val manifest=submitted?.manifest ?: checkpoint!!.manifest
+        val artifacts=submitted?.artifacts ?: checkpoint!!.artifacts
+        if(submitted==null && checkpoint?.stageResults.isNullOrEmpty())return original
         return try {
-            val work=state.work.getValue(command.projectId);val assignment=work.assignment(data.assignment.assignmentId)
+            val work=state.work.getValue(command.projectId);val assignment=work.assignment(subject.assignmentId)
             val execution=assignment.execution ?: return original
             val delegation=assignment.delegationId?.let { state.authority.delegations[it] } ?: return original
             val credential=state.authority.credentials[execution.credentialId] ?: return original
             val base=work.task(assignment.task).base?.code?.singleOrNull() ?: return original
-            val result=data.artifacts.singleOrNull() ?: return original
-            if(assignment.state!="active" || data.assignment.generation!=0L || assignment.executionGeneration!=0L ||
-                assignment.task!=data.task || assignment.manifest!=data.manifest ||
+            val result=artifacts.singleOrNull() ?: return original
+            if(assignment.state!="active" || subject.generation!=0L || assignment.executionGeneration!=0L ||
+                assignment.task!=task || assignment.manifest!=manifest ||
                 execution.executionId!=assignment.intendedExecution.executionId ||
                 delegation.status!=CredentialStatus.ACTIVE || credential.credential.status!=CredentialStatus.ACTIVE ||
                 credential.credential.replacedBy!=null || credential.scope!=CredentialScope.Assignment(delegation.id) ||
-                delegation.binding.assignmentId!=data.assignment.assignmentId || delegation.binding.executionGeneration!=data.assignment.generation ||
+                delegation.binding.assignmentId!=subject.assignmentId || delegation.binding.executionGeneration!=subject.generation ||
                 delegation.binding.executionId!=execution.executionId || base.commit==null || result.commit==null ||
                 base.dirtyContentDigest!=null || result.dirtyContentDigest!=null || base.repositoryId!=result.repositoryId ||
                 base.commit.algorithm!=result.commit.algorithm || !qualification.qualified(state,command))return original
-            val raw=native.retentionProof(data.assignment.assignmentId,data.assignment.generation,execution.executionId,result) ?: return original
+            if(checkpoint!=null){
+                val prior=assignment.checkpoint?.let {(work.resolve(it).payload as WCheckpointsPayload).value.stageResults}.orEmpty()
+                if(checkpoint.stageResults.size!=prior.size+1 || checkpoint.stageResults.take(prior.size)!=prior)return original
+                if(native.stageBoundaryProof(subject.assignmentId,subject.generation,execution.executionId,result)!=JBoolean(true))return original
+            }
+            val raw=native.retentionProof(subject.assignmentId,subject.generation,execution.executionId,result) ?: return original
             if(raw===JNull)return original
             val frame=StrictJson.decode(raw.string().toByteArray(),JsonLimits(bytes=65536,stringBytes=32768))
                 .fields("formatVersion","assignmentId","generation","executionId","snapshot")
-            if(frame.getValue("formatVersion").long()!=1L || uuid(frame.getValue("assignmentId"))!=data.assignment.assignmentId ||
-                frame.getValue("generation").string()!=data.assignment.generation.toString() ||
+            if(frame.getValue("formatVersion").long()!=1L || uuid(frame.getValue("assignmentId"))!=subject.assignmentId ||
+                frame.getValue("generation").string()!=subject.generation.toString() ||
                 uuid(frame.getValue("executionId"))!=execution.executionId || decodeWSnapshot(frame.getValue("snapshot"))!=result)return original
             H1ObservedFacts(original.basis,original.facts.copy(retainedSnapshots=original.facts.retainedSnapshots+result),original.qualifiedProfiles,original.executionAdmission)
         } catch(_:Exception) { original }

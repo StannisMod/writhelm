@@ -10,6 +10,7 @@ import { NativeRuntimeClient, NativeRuntimeReadHold, closedObject, nativeUnavail
 import { boundedWorkChannel, boundedPlanningKnowledgeChannel, boundedDelegationEnrollmentChannel, boundedDispatchAttemptChannel, boundedDispatchPlanChannel, boundedDispatchMaterializationChannel, LinuxWorkRequestCustody, type BoundWorkChannel, type NativeWorkCredentialResolver } from "./connected-tools.js"
 import { exactJSON } from "./strict-json.js"
 import { contextJSON } from "./native-context-codec.js"
+import {boundedImportChannel} from "./connected-tools.js"
 
 type SecretRecord = Readonly<{ formatVersion: 1; kind: "native-scoped-key-v1"; storeId: string; projectId: string
   principalId: string; credentialId: string; token: string }>
@@ -238,6 +239,32 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const key=await this.verifiedCredential(sessionID)
     return this.#service.controllerPlanningAdmission(key.token,signal)
   }
+  async importCleanupPlan(sessionID:string,intentId:string,signal?:AbortSignal){
+    if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
+    return this.#service.importCleanupPlan((await this.verifiedCredential(sessionID)).token,intentId,signal)
+  }
+  async importEnrollment(sessionID:string,signal?:AbortSignal){
+    if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
+    const p=await this.#service.importEnrollment((await this.verifiedCredential(sessionID)).token,signal)
+    if(p.sessionId!==sessionID)nativeUnavailable()
+    return p
+  }
+  async importGitPlan(sessionID:string,importId:string,signal?:AbortSignal){
+    if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
+    return this.#service.importGitPlan((await this.verifiedCredential(sessionID)).token,importId,signal)
+  }
+  async importOwnershipPlan(sessionID:string,importId:string,transferId:string,signal?:AbortSignal){
+    if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
+    return this.#service.importOwnershipPlan((await this.verifiedCredential(sessionID)).token,importId,transferId,signal)
+  }
+  async importMode(sessionID:string,signal?:AbortSignal){
+    if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
+    return this.#service.importMode((await this.verifiedCredential(sessionID)).token,signal)
+  }
+  async stageContext(sessionID:string,signal?:AbortSignal){
+    if((await this.inspect(sessionID))?.scope!=="assignment")nativeUnavailable()
+    return this.#service.stageContext((await this.verifiedCredential(sessionID)).token,signal)
+  }
   async plannerTaskProgress(sessionID:string,taskReferenceJSON:string,signal:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
     return this.#service.plannerTaskProgress((await this.verifiedCredential(sessionID)).token,taskReferenceJSON,signal)
@@ -313,6 +340,13 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     return {...boundedPlanningKnowledgeChannel(bound.projectID,this.#serviceOrigin,key.token,this.#requests,
       JSON.stringify([this.#service.storeId,this.#service.projectId,this.#epoch,actual.sessionID,"primary-knowledge-v1"]),undefined,bindings),
       readBinding:bound.readBinding}
+  }
+  async importChannel(actual:Pick<ToolContext,"sessionID"|"messageID"|"id"|"signal">):Promise<BoundWorkChannel>{
+    const bound=await this.resolve(actual)
+    if(bound?.scope!=="controller")nativeUnavailable()
+    const key=await this.verifiedCredential(actual.sessionID)
+    return boundedImportChannel(this.#service.projectId,this.#serviceOrigin,key.token,this.#requests,
+      contextJSON([this.#service.storeId,this.#service.projectId,this.#service.controllerId,actual.sessionID,"import-v1"]))
   }
   /** Internal current-controller observation, not a fabricated native ToolContext or model tool.
    * No command route, caller-selected credential/principal or persisted authorization cache. */

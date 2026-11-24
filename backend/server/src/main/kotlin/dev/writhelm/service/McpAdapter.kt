@@ -4,6 +4,7 @@ package dev.writhelm.service
 import dev.writhelm.core.app.AppAccessView
 import dev.writhelm.core.codec.*
 import dev.writhelm.core.workflow.Capability
+import dev.writhelm.core.importing.ImportProtocol
 import io.modelcontextprotocol.kotlin.sdk.server.*
 import io.modelcontextprotocol.kotlin.sdk.shared.*
 import io.modelcontextprotocol.kotlin.sdk.types.*
@@ -39,6 +40,12 @@ internal class McpAdapter(private val service: WrithelmService,private val now: 
     }
     private fun sdkSchema(s: JsonObject)=ToolSchema(properties=s["properties"]?.jsonObject,
         required=s["required"]?.jsonArray?.map { it.jsonPrimitive.content },defs=s["\$defs"]?.jsonObject)
+    private fun toolSchema(name:String):JsonObject=when(name) {
+        "writhelm_import_read" -> json.parseToJsonElement(StrictJson.encode(ImportProtocol.readToolSchema(),262144).decodeToString()).jsonObject
+        "writhelm_import_command" -> json.parseToJsonElement(StrictJson.encode(ImportProtocol.commandToolSchema(),262144).decodeToString()).jsonObject
+        "writhelm_read" -> schema("read-tool")
+        else -> schema("command-tool")
+    }
     private suspend fun create(a: AppAccessView): Session {
         sessions.values.filter { now()-it.born>=300000 }.toList().forEach { old ->
             sessions.remove(old.id);old.server.close()
@@ -46,10 +53,14 @@ internal class McpAdapter(private val service: WrithelmService,private val now: 
         if(sessions.size>=8)stop("UNAVAILABLE",503)
         val bridge=Bridge();val server=Server(Implementation("writhelm","0.1.0"),ServerOptions(ServerCapabilities(tools=ServerCapabilities.Tools(listChanged=false))))
         val s=Session(UUID.randomUUID().toString(),a.principalId,a.projectId,a.storeId,a.scope,now(),bridge,server)
-        for((name,field) in listOf("writhelm_read" to "read","writhelm_command" to "command")) {
-            server.addTool(name=name,description="Exact Writhelm $field; current authority is checked on every call.",inputSchema=sdkSchema(schema("$field-tool"))) { request ->
+        val tools=listOf("writhelm_read" to "read","writhelm_command" to "command")+
+            if(service.importsEnabled)listOf("writhelm_import_read" to "read","writhelm_import_command" to "command")else emptyList()
+        for((name,field) in tools) {
+            server.addTool(name=name,description="Exact Writhelm $field; current authority is checked on every call. Import tools grant no consent, approval or machine-effect authority.",inputSchema=sdkSchema(toolSchema(name))) { request ->
                 val args=request.arguments
                 val result=if(args==null || args.keys!=setOf(field) || s.domain==null)error("INVALID_INPUT",400)
+                else if(name=="writhelm_import_read")service.importRead(checkNotNull(s.token),checkNotNull(s.domain))
+                else if(name=="writhelm_import_command")service.importCommand(checkNotNull(s.token),checkNotNull(s.domain))
                 else if(field=="read")service.read(checkNotNull(s.token),checkNotNull(s.domain),agent=true)
                 else service.command(checkNotNull(s.token),checkNotNull(s.domain),agent=true)
                 val bytes=result.bytes(service.limits.responseBytes);val structured=json.parseToJsonElement(bytes.decodeToString()).jsonObject
@@ -126,11 +137,14 @@ internal class McpAdapter(private val service: WrithelmService,private val now: 
             if(method=="tools/list" && response is JSONRPCResponse) {
                 val result=wire.getValue("result").jsonObject
                 val tools=result.getValue("tools").jsonArray.filter { tool ->
-                    if(tool.jsonObject.getValue("name").jsonPrimitive.content=="writhelm_read")Capability.READ in a.capabilities
+                    if(tool.jsonObject.getValue("name").jsonPrimitive.content in setOf("writhelm_read","writhelm_import_read"))Capability.READ in a.capabilities
                     else a.scope !is dev.writhelm.core.auth2.CredentialScope.Assignment && a.capabilities.any { it==Capability.PROPOSE || it==Capability.PLAN }
                 }.map { tool ->
-                    val t=tool.jsonObject;val name=if(t.getValue("name").jsonPrimitive.content=="writhelm_read")"read" else "command"
-                    JsonObject(t+("inputSchema" to schema("$name-tool"))+("outputSchema" to schema("result")))
+                    val t=tool.jsonObject;val name=t.getValue("name").jsonPrimitive.content
+                    // The legacy knowledge output schema does not describe import records/traces.
+                    // Do not advertise that incompatible schema for the additive import tools.
+                    JsonObject(t+("inputSchema" to toolSchema(name))+
+                        if(name.startsWith("writhelm_import_"))emptyMap()else mapOf("outputSchema" to schema("result")))
                 }
                 wire=JsonObject(wire+("result" to JsonObject(result+("tools" to JsonArray(tools)))))
             }

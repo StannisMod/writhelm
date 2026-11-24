@@ -109,11 +109,14 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
       await primary.selected(binding.sessionID,true)
       const current=async()=>{await primary!.selected(binding.sessionID)}
       const context=()=>nativeContextAdmission(selected.root,selected.hostId,binding.workRoot)
-      return {sessionID:binding.sessionID,projectId:binding.projectId,workRoot:binding.workRoot,role:"controller" as const,current,
-        admitPrompt:current,admitContext:current,admitTool:current,
-        admitModel:async(event:unknown)=>{await current();if((event as {kind:string}).kind!=="primary")await context().request(event as never)},
-        admitGenerate:async(event:unknown)=>{await current();await context().generate(event as never)},
-        admitCompaction:async(event:unknown)=>{await current();await context().compaction(event as never)},
+       return {sessionID:binding.sessionID,projectId:binding.projectId,workRoot:binding.workRoot,role:"controller" as const,current,
+         primaryMode:()=>registry.importMode(binding.sessionID),
+         admitPrompt:async()=>{await current();await primary!.requireRole(binding.sessionID)},
+         admitContext:async()=>{await current();await primary!.requireRole(binding.sessionID)},
+         admitTool:async(sessionID:string,tool?:string)=>{await current();await primary!.requireRole(sessionID,tool)},
+         admitModel:async(event:unknown)=>{await current();await primary!.requireRole(binding.sessionID);if((event as {kind:string}).kind!=="primary")await context().request(event as never)},
+         admitGenerate:async(event:unknown)=>{await current();await primary!.requireRole(binding.sessionID);await context().generate(event as never)},
+         admitCompaction:async(event:unknown)=>{await current();await primary!.requireRole(binding.sessionID);await context().compaction(event as never)},
         close:async()=>{await primary!.close();await runtime?.close();serviceProof.fill(0);transportProof.fill(0)}}
     }catch(error){
       // Retain code locations only: exception messages/transport payloads may contain credentials.

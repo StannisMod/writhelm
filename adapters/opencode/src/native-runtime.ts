@@ -50,13 +50,24 @@ import {prepareProjectChecks,projectCheckRecipes} from "./project-check-preparat
 export function resultSubmissionPreflight(registry:NativeCredentialRegistry,custody:LinuxNativeCustody,sourceRoot:string,
   getWorker:()=>NativePassiveWorkers|undefined,getWitness:()=>LinuxGitWitness|undefined) {
   return async(raw:string,fresh:boolean,actual:ToolContext)=>{
-    const outcome=await registry.originalResultReceipt(actual.sessionID,raw,actual.signal)
-    if(outcome==="match")return
-    const worker=getWorker(),witness=getWitness()
-    if(outcome!=="missing"||!fresh||!worker||!witness)nativeUnavailable()
     const command=exactJSON(raw,nativeUnavailable),data=command.payload?.data
+    const stage=command.operation==="record_checkpoint"
+    if(stage){
+      const frame=await registry.workerContext(actual.sessionID,actual.signal)
+      const checkpoint=frame.checkpointJSON?exactJSON(frame.checkpointJSON,nativeUnavailable):null
+      const prior=checkpoint?.payload.stageResults??[],next=data?.stageResults??[]
+      if(contextJSON(prior)===contextJSON(next))return // Context checkpoint, not a new boundary.
+      if(next.length!==prior.length+1||contextJSON(next.slice(0,prior.length))!==contextJSON(prior)||
+        contextJSON(next.at(-1)?.commits)!==contextJSON(data.artifacts))nativeUnavailable()
+    }else{
+      const outcome=await registry.originalResultReceipt(actual.sessionID,raw,actual.signal)
+      if(outcome==="match")return
+      if(outcome!=="missing"||!fresh)nativeUnavailable()
+    }
+    const worker=getWorker(),witness=getWitness()
+    if(!worker||!witness)nativeUnavailable()
     const binding=await registry.inspect(actual.sessionID)
-    if(command.operation!=="submit_result"||binding?.scope!=="assignment"||
+    if(!["submit_result","record_checkpoint"].includes(command.operation)||binding?.scope!=="assignment"||
       data?.assignment?.assignmentId!==binding.assignmentId||data.assignment.generation?.value!==binding.executionGeneration||
       !Array.isArray(data.artifacts)||data.artifacts.length!==1)nativeUnavailable()
     const snapshot=data.artifacts[0] as RetentionRequest["snapshot"]
@@ -430,8 +441,21 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         }})
       })
   }
+    const {NativeImportObservations}=await import("./native-import-observations.js")
+    const {loadNativeImportCleanup,loadImportCustody}=await import("./native-import-cleanup.js")
+    const {NativeImportGit}=await import("./native-import-git.js")
+    const {NativeImportOwnership}=await import("./native-import-ownership.js")
+    const importCustody=await loadImportCustody(deployment,custody,controller.workRoot)
+    const importOriginals=new NativeImportObservations(importCustody,{projectId:config.projectId,
+      controllerId:config.controllerId,sessionID:config.controllerSessionID})
+    const importGit=new NativeImportGit(controller.workRoot,config.projectId,importCustody,path.join(path.dirname(importCustody.root),"import-git"),
+      importId=>registry.importGitPlan(config.controllerSessionID,importId,AbortSignal.timeout(7000)))
+    const importCleanup=await loadNativeImportCleanup(deployment,importCustody,controller.workRoot,
+      intentId=>registry.importCleanupPlan(config.controllerSessionID,intentId,AbortSignal.timeout(7000)),importGit)
+    const importOwnership=importCleanup?new NativeImportOwnership(importCleanup,importGit,
+      (importId,transferId)=>registry.importOwnershipPlan(config.controllerSessionID,importId,transferId,AbortSignal.timeout(7000))):undefined
     transport = await listenNativeTransport(config.transportOrigin, config.transportProof, bridge, adapter, sources,workers,initial,
-      undefined,retentionProof)
+      undefined,retentionProof,importOriginals,importCleanup,importGit,importOwnership)
     await config.activationStage?.("runtime-transport-listening")
     const initialRecovery=await initial.restore() // no model wake, canonical transition or incarnation adoption
     await config.activationStage?.("runtime-initial-restored")
@@ -473,9 +497,9 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           const {work,preparation}=await preparationCaller(actual)
           return {content:contextJSON(await preparation.prepare((input as any).intentId,work,actual.signal))}
         },options:{codemode:false}})
-      editor.add({name:"writhelm_prepare_task",
+      for(const staged of [false,true])editor.add({name:staged?"writhelm_prepare_staged_task":"writhelm_prepare_task",
         description:"Prepare one exact executable implementation task from this chat's project preparation and complete approved request packets. Pins knowledge/applicability/verification/input manifests and publishes its task head. Semantic scope/closure remain planner obligations; no execution or owner approval is inferred. Use existing taskId and a new revision to finalize a retained draft. Retry identical intentId.",
-        input:projectTaskSchema(),execute:async(input,actual)=>{
+        input:projectTaskSchema(staged),execute:async(input,actual)=>{
           const {work,preparation}=await preparationCaller(actual)
           const knowledge=await registry.planningKnowledgeChannel(actual)
           const result=await preparation.task(input,work,knowledge,actual.signal)

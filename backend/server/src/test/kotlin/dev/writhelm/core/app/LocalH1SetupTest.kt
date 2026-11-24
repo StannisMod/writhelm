@@ -267,17 +267,22 @@ class LocalH1SetupTest {
             "subject" to obj("family" to str("task-heads"),"taskId" to JNull,"pageSize" to num(32),"cursor" to JNull))))
         assertTrue(listing is dev.writhelm.core.work.WorkRead.Listing)
     }
-    @Test fun launcherPreDiscoveryPreparationIsIdempotentAndPreservesUserBytesAndUnsafeGit() {
+    @Test fun launcherDiscoveryDoesNotInitializeGitAndPreservesUserBytesAndUnsafeGit() {
         val root=Files.createTempDirectory("writhelm-launch-preparation-")
         val workspace=Files.createDirectory(root.resolve("project"));val client=root.resolve("client")
         val git=Path.of("/usr/bin/git").toRealPath();val pin=Digest.of(Files.readAllBytes(git))
         Files.writeString(workspace.resolve("owner.txt"),"do not stage or commit\n")
         assertEquals(workspace,dev.writhelm.service.prepareAutomaticClientProject(workspace,client,git,pin))
-        val head=Files.readAllBytes(workspace.resolve(".git/refs/heads/main"))
+        assertFalse(Files.exists(workspace.resolve(".git")))
         assertEquals(workspace,dev.writhelm.service.prepareAutomaticClientProject(workspace,client,git,pin))
-        assertContentEquals(head,Files.readAllBytes(workspace.resolve(".git/refs/heads/main")))
+        assertFalse(Files.exists(workspace.resolve(".git")))
         assertEquals("do not stage or commit\n",Files.readString(workspace.resolve("owner.txt")))
         assertFalse(Files.exists(workspace.resolve(".git/index")),"User files must not be staged")
+        val controllerRoot=client.resolve("controller")
+        dev.writhelm.service.AutomaticPassiveDeployment(root.resolve("worktrees"),client,git,pin)
+            .provision(java.util.UUID.randomUUID(),java.util.UUID.randomUUID(),workspace,controllerRoot)
+        assertNotNull(dev.writhelm.service.PassiveRuntimeLayout.read(controllerRoot))
+        assertFalse(Files.exists(workspace.resolve(".git")),"Passive metadata must not initialize source Git")
         val inside=Files.createDirectories(client.resolve("project"))
         assertFails {dev.writhelm.service.prepareAutomaticClientProject(inside,client,git,pin)}
         assertFalse(Files.exists(inside.resolve(".git")))

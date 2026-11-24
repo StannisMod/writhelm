@@ -8,12 +8,32 @@ import { nativePanel } from "./panel.js"
 import { workPanel } from "./work-panel.js"
 import { approvalReference, exactLink, ownsReviewReference, type ExactLink } from "./link.js"
 import { main } from "./main.js"
+import {ImportPresentation} from "./contracts.js"
+import {importPanel} from "./import-panel.js"
 
 export default Plugin.define({ main, stores:{
   reviewLink:Store.session(Schema.Struct({reference:Schema.String}),{reference:""})
 },setup(ctx) {
   if (ctx.app.platform !== "desktop" || ctx.app.version !== "2.2.5") return
   const [links, setLinks] = createSignal<Record<string, ExactLink>>({})
+  createEffect(()=>{
+    const current=ctx.sessions.current();if(!current)return
+    let closed=false,busy=false,opened=false
+    const poll=async()=>{
+      if(closed||busy||ctx.sessions.current()?.key!==current.key)return
+      busy=true
+      try{
+        const result=await ctx.main(ImportPresentation).view({session:{key:current.key,id:current.id,server:current.server.id,
+          directory:current.directory,projectRoot:current.project?.worktree??current.directory}})
+        if(closed||ctx.sessions.current()?.key!==current.key||!result.ok)return
+        const view=JSON.parse(result.pageJSON)
+        if(!opened&&view.mode?.role==="awaiting-consent"){opened=true;ctx.layout.open(`${ctx.id}:import`,current)}
+      }catch{/* Unavailable onboarding is never consent or an ordinary-work permit. */}
+      finally{busy=false}
+    }
+    void poll();const timer=setInterval(()=>void poll(),3000)
+    onCleanup(()=>{closed=true;clearInterval(timer)})
+  })
   createEffect(()=>{
     const current=ctx.sessions.current();if(!current)return
     let closed=false,busy=false,last=""
@@ -112,6 +132,13 @@ export default Plugin.define({ main, stores:{
     list:input=>input.open.includes("owner-order")?[{id:"owner-order",title:"Порядок запуска Writhelm",closable:"compact",fallback:true}]:[],
     render:props=>ownerOrderPanel(()=>({key:props.session.key,id:props.session.id,server:props.session.server.id,
       directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),ctx.main(OwnerOrderPresentation))})
+  const importTab:PanelTab={id:"import",title:"Импорт знаний · Writhelm",closable:"compact",fallback:true}
+  ctx.add(Panel,{id:"import",region:"side",wide:true,
+    list:input=>input.open.includes("import")?[importTab]:[],
+    render:props=>importPanel(()=>({key:props.session.key,id:props.session.id,server:props.session.server.id,
+      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),ctx.main(ImportPresentation))})
+  ctx.add(Command,()=>({id:"import",title:"Импорт агентских знаний · Writhelm",enabled:!!ctx.sessions.current(),
+    run:()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:import`,session)}}))
   ctx.add(Command,()=>({id:"owner-order",title:"Порядок запуска Writhelm",enabled:!!ctx.sessions.current(),
     run:()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:owner-order`,session)}}))
   const workTab: PanelTab = { id:"work",title:"Writhelm governed work",closable:"compact",fallback:true }
