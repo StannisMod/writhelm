@@ -18,19 +18,30 @@ import kotlin.test.*
 /** Test-only native client/service owner. Production enrollment, manager and registered handlers;
  * no model calls. Handler call context is deliberately synthetic and recorded as such. */
 internal class InstalledCompositionHarness(private val root:Path,private val workspace:Path,
-    private val instance:LinuxTestClientInstance,private val checks:AutomaticProjectCheckDeployment):AutoCloseable {
+    private var instance:LinuxTestClientInstance,private val checks:AutomaticProjectCheckDeployment,
+    private val scriptedProvider:String?=null,private val sourceReconnectProbe:Boolean=false):AutoCloseable {
+    init {
+        scriptedProvider?.let {value->
+            val uri=java.net.URI(value)
+            require(uri.scheme=="http" && uri.host=="127.0.0.1" && uri.port>0 && uri.path=="/v1" &&
+                uri.userInfo==null && uri.query==null && uri.fragment==null)
+        }
+    }
     private val privateRoot=root.resolve("private")
+    private var sourceProbeWorkerRuntime:Path?=null
     private val cli=Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_CLI"))).toRealPath()
     private val node=Path.of(requireNotNull(System.getenv("WRITHELM_NODE"))).toRealPath()
     private val build=Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_ADAPTER")))
     private val plugin=root.resolve("plugin")
     private val registration=root.resolve("state/opencode/service.json")
     private val shared=SharedH1ControllerFacts()
+    val trustedOptions get()=shared.options()
     private val trustedCaptures=java.util.concurrent.atomic.AtomicInteger()
     val trustedFacts=H1RuntimeFacts {state,command->
         trustedCaptures.incrementAndGet();shared.capture(state,command)
     }
     fun trustedCaptureCount()=trustedCaptures.get()
+    fun connectedControllers()=shared.connectedControllers()
     private val configurationReads=java.util.concurrent.atomic.AtomicInteger()
     private val configurationSuccesses=java.util.concurrent.atomic.AtomicInteger()
     fun qualificationObserverEvidence(controller:java.util.UUID):JsonValue {
@@ -40,25 +51,30 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
             "qualificationRegistryPresent" to JBoolean(Files.exists(registry)),
             "requiredExecutionEvidence" to JArray(LinuxRegisteredProfileFacts.requiredChecks.sorted().map(::str)))
     }
-    private val router=NativeRuntimeEndpointRouter()
+    // Recreated on ordinary service restart: the previous manager's close() closes its router.
+    private var router=NativeRuntimeEndpointRouter()
     private val git=Path.of("/usr/bin/git").toRealPath()
     private fun port()=java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1")).use {it.localPort}
     private val nativePort=port()
     private val nativeOrigin="http://127.0.0.1:$nativePort"
     private val servicePort=port()
     private val serviceOrigin="http://127.0.0.1:$servicePort"
-    private val env=mapOf("HOME" to root.resolve("home").toString(),"PATH" to "/usr/bin:/bin","LANG" to "C.UTF-8",
+    private val env=mapOf("HOME" to root.resolve("home").toString(),"PATH" to "${node.parent}:/usr/bin:/bin","LANG" to "C.UTF-8",
         "XDG_CONFIG_HOME" to root.resolve("config").toString(),"XDG_DATA_HOME" to root.resolve("data").toString(),
         "XDG_STATE_HOME" to root.resolve("state").toString(),"XDG_CACHE_HOME" to root.resolve("cache").toString(),
         "XDG_RUNTIME_DIR" to root.resolve("runtime").toString(),"OPENCODE_DESKTOP_TEST_ROOT" to root.toString(),
-        "OPENCODE_DB" to root.resolve("data/native.db").toString(),"WRITHELM_PRIMARY_ROOT" to privateRoot.toString())
+        "OPENCODE_DB" to root.resolve("data/native.db").toString(),"WRITHELM_PRIMARY_ROOT" to privateRoot.toString())+
+        // Optional non-secret work-channel attempt diagnostics, forwarded only when the outer
+        // qualification run explicitly selects a capture file.
+        System.getenv("WRITHELM_WORK_CHANNEL_DIAGNOSTICS")?.let { mapOf("WRITHELM_WORK_CHANNEL_DIAGNOSTICS" to it) }.orEmpty()
     private val http=java.net.http.HttpClient.newHttpClient()
-    val broker=LinuxTestClientEnrollment(instance.app,privateRoot.resolve("enrollment"),instance.storeId,instance.anchorProjectId,
+    private fun newBroker()=LinuxTestClientEnrollment(instance.app,privateRoot.resolve("enrollment"),instance.storeId,instance.anchorProjectId,
         instance.ownerToken,LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git)))) {session->
         TestClientNativeSessions(nativeOrigin,authorization()).observe(session)
     }
+    var broker=newBroker();private set
     private val passive=AutomaticPassiveDeployment(root.resolve("worktrees"),privateRoot,git,Digest.of(Files.readAllBytes(git)))
-    private val manager=SharedH1ControllerRuntime(instance.app,router,privateRoot.resolve("controllers"),shared,
+    private fun newManager()=SharedH1ControllerRuntime(instance.app,router,privateRoot.resolve("controllers"),shared,
         configuration={source,area->
             val observer=LinuxNativeRuntimeEnvironment(nativeOrigin,registration,source,plugin,area,
                 PinnedNativeExecutable("2.2.5",Digest.parse("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050")),privateRoot)
@@ -74,9 +90,202 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
             passive.provision(binding.projectId,binding.controllerId,binding.workRoot,area)
             checks.provision(binding.workRoot,area,requireNotNull(PassiveRuntimeLayout.read(area)).worktreeParent)
         })
+    private var manager=newManager()
     private var enrollment:TestClientEnrollmentEndpoint?=null
     private var server:EmbeddedServer<CIOApplicationEngine,CIOApplicationEngine.Configuration>?=null
     private var started=false
+    private val workerStops=mutableListOf<()->Unit>()
+    private val workerResumes=mutableListOf<()->Unit>()
+    private val lifecycle=JourneyLifecycleTrace(root.resolve("lifecycle.jsonl"))
+    /** Trusted profile preparation only; never a model tool, host launch or qualification shortcut. */
+    fun prepareWorkerHostProfile(binding:LinuxTestClientEnrollment.Controller):JsonValue =
+        manager.prepareWorkerHostProfile(binding)
+    fun readWorkerHostProfile(binding:LinuxTestClientEnrollment.Controller):JsonValue {
+        val profile=StrictJson.decode(Files.readAllBytes(privateRoot.resolve("controllers/${binding.controllerId}.dispatch"))) as JObject
+        val request=java.net.http.HttpRequest.newBuilder(java.net.URI("$serviceOrigin/internal/native/v1"))
+            .header("Content-Type","application/json").header("Authorization","Bearer ${binding.token}")
+            .header("X-Writhelm-Native-Proof",profile.entries.getValue("serviceProof").string())
+            .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(StrictJson.encode(obj("formatVersion" to num(1),
+                "projectId" to uuid(binding.projectId),"operation" to str("worker-host-profile"))))).build()
+        var response=http.send(request,java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+        var retries=0
+        while(response.statusCode()==429&&retries++<24){
+            Thread.sleep(250)
+            response=http.send(request,java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+        }
+        check(response.statusCode()==200) { "Private worker profile route held (${response.statusCode()})" }
+        return StrictJson.decode(response.body())
+    }
+    fun connectWorkerPreparation(binding:LinuxTestClientEnrollment.Controller,profile:JsonValue):JsonValue {
+        val p=(profile as JObject).entries
+        fun query(operation:String)=http.send(java.net.http.HttpRequest.newBuilder(java.net.URI("$serviceOrigin/internal/native/v1"))
+            .header("Content-Type","application/json").header("Authorization","Bearer ${binding.token}")
+            .header("X-Writhelm-Native-Proof",p.getValue("serviceProof").string())
+            .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(StrictJson.encode(obj("formatVersion" to num(1),
+                "projectId" to uuid(binding.projectId),"operation" to str(operation))))).build(),
+            java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+        val response=query("connect-worker-preparation")
+        assertEquals(200,response.statusCode(),"Actual passive worker preparation connection held")
+        assertEquals(503,query("connect").statusCode(),"Passive connection is NOT a full execution runtime connection")
+        return StrictJson.decode(response.body())
+    }
+    /** Read-only actual worker SDK/service observation. No instruction/permission writes, model
+     * calls, synthetic tool context or test-owned readiness facts. */
+    fun awaitWorkerFixedContext(binding:LinuxTestClientEnrollment.Controller,session:String):JsonValue {
+        val code="""
+            import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';
+            const {OpenCode}=await import('@opencode/client');const {Service}=await import('@opencode/client/service');
+            const {LinuxNativeCustody}=await import(process.argv[1]);
+            const {LinuxWorkRequestCustody}=await import(process.argv[2]);
+            const {NativeRuntimeClient}=await import(process.argv[3]);
+            const {createNativeCredentialRegistry}=await import(process.argv[4]);
+            const p=JSON.parse(fs.readFileSync(0,'utf8')),sid=process.argv[5],origin=process.argv[6];
+            const endpoint=await Service.discover({file:path.join(p.root,'native-profile/state/opencode/service.json'),version:'2.2.5'});
+            assert.ok(endpoint);const native=OpenCode.make({baseUrl:endpoint.url,headers:Service.headers(endpoint)});
+            const custody=new LinuxNativeCustody(path.join(p.root,'native'),[p.workRoot]);
+            const requests=new LinuxWorkRequestCustody(path.join(p.root,'requests'),[p.workRoot]);
+            const service=new NativeRuntimeClient(origin,p.serviceProof,p.storeId,p.projectId,p.controllerId,p.hostId);
+            const registry=await createNativeCredentialRegistry({app:{version:'2.2.5'},session:native.session},
+              native,endpoint.url,custody,service,origin,requests);
+            const deadline=Date.now()+30000;let found;
+            while(Date.now()<deadline){
+              const mapped=await registry.inspect(sid);
+              if(mapped?.scope==='assignment'){
+                const frame=await registry.assignmentContext(sid);
+                const expected=JSON.parse(frame.packet).sort((a,b)=>a.key.localeCompare(b.key));
+                const actual=(await native.session.instructions.entry.list({sessionID:sid}))
+                  .filter(e=>e.key.startsWith('writhelm-')).sort((a,b)=>a.key.localeCompare(b.key));
+                if(JSON.stringify(actual)===JSON.stringify(expected)){
+                  const receiptRaw=await custody.read('worker-context-delivered',JSON.stringify([mapped.assignmentId,mapped.executionGeneration]));
+                  if(!receiptRaw){await new Promise(resolve=>setTimeout(resolve,100));continue;}
+                  const receipt=JSON.parse(receiptRaw);
+                  assert.equal(receipt.sessionID,sid);assert.equal(receipt.bindingJSON,frame.bindingJSON);
+                  assert.equal(receipt.packetDigest,crypto.createHash('sha256').update(frame.packet).digest('hex'));
+                  assert.deepEqual(JSON.parse(receipt.permissionsJSON),[{action:'*',resource:'*',effect:'deny'}]);
+                  assert.equal(receipt.cost,0);assert.equal(receipt.contextCount,0);assert.equal(receipt.executionGranted,false);
+                  found={passed:true,entries:actual.length,scope:mapped.scope,hostId:mapped.hostId,
+                    assignmentId:mapped.assignmentId,executionGranted:false,receiverCost:receipt.cost,
+                    evidence:'actual passive packet-delivery observation; not a claim that the receiver is still unstarted'};
+                  break;
+                }
+              }
+              await new Promise(resolve=>setTimeout(resolve,100));
+            }
+            assert.ok(found,'Full service packet did not arrive at the exact passive native receiver');
+            console.log(JSON.stringify(found));
+        """.trimIndent()
+        val src=build.resolve("src")
+        val output=root.resolve("worker-fixed-context-observation.json")
+        val profile=manager.prepareWorkerHostProfile(binding)
+        val actor=ProcessBuilder(node.toString(),"--input-type=module","-e",code,
+            src.resolve("native-runtime-custody.js").toUri().toString(),src.resolve("connected-tools.js").toUri().toString(),
+            src.resolve("native-runtime-client.js").toUri().toString(),src.resolve("native-host-identity.js").toUri().toString(),
+            session,serviceOrigin).directory(build.parent.toFile())
+            .redirectOutput(output.toFile()).redirectError(root.resolve("worker-fixed-context-observation.log").toFile())
+            .apply {environment().clear();environment().putAll(env)}.start()
+        try{
+            actor.outputStream.use {it.write(StrictJson.encode(profile))}
+            assertTrue(actor.waitFor(40,java.util.concurrent.TimeUnit.SECONDS),"Worker fixed-context observer timeout: $root")
+            assertEquals(0,actor.exitValue(),"Worker fixed-context observer refused: $root")
+            return StrictJson.decode(Files.readAllBytes(output))
+        }finally{if(actor.isAlive){actor.destroy();if(!actor.waitFor(5,java.util.concurrent.TimeUnit.SECONDS))actor.destroyForcibly()}}
+    }
+    /** Actual isolated native bootstrap seam, not a worker-ready shortcut. Uses the real package
+     * entrypoint and the service-generated original profile; never invokes a synthetic tool handler. */
+    fun startUnassignedWorkerHost(binding:LinuxTestClientEnrollment.Controller,profile:JsonValue):JsonValue {
+        require(scriptedProvider!=null) { "This worker bootstrap experiment requires the explicit finite loopback provider" }
+        val p=(profile as JObject).entries
+        val area=Path.of(p.getValue("root").string());LinuxConnectedCustody(area)
+        val install="""
+            import fs from 'node:fs';
+            const {installUnassignedWorkerBootstrap}=await import(process.argv[1]);
+            await installUnassignedWorkerBootstrap(JSON.parse(fs.readFileSync(0,'utf8')));
+        """.trimIndent()
+        val installer=ProcessBuilder(node.toString(),"--input-type=module","-e",install,
+            build.resolve("src/native-worker-host.js").toUri().toString())
+            .redirectOutput(area.resolve("install.log").toFile()).redirectError(area.resolve("install-error.log").toFile())
+            .apply {environment().clear();environment().putAll(mapOf("PATH" to "/usr/bin:/bin","LANG" to "C.UTF-8"))}.start()
+        installer.outputStream.use {it.write(StrictJson.encode(profile))}
+        assertTrue(installer.waitFor(15,TimeUnit.SECONDS));assertEquals(0,installer.exitValue())
+        val runtime=area.resolve("native-profile");LinuxConnectedCustody(runtime)
+        if(sourceReconnectProbe)sourceProbeWorkerRuntime=runtime
+        listOf("home","config/opencode","data","state/opencode","cache","runtime","plugin").forEach {
+            LinuxConnectedCustody(runtime.resolve(it))
+        }
+        val workerPlugin=runtime.resolve("plugin")
+        LinuxConnectedCustody(workerPlugin.resolve("build"))
+        Files.createSymbolicLink(workerPlugin.resolve("node_modules"),plugin.resolve("node_modules"))
+        Files.writeString(workerPlugin.resolve("package.json"),"""{"name":"writhelm-unassigned-worker-test","type":"module","exports":{".":"./build/index.js"}}""")
+        val providerSetup="""
+            await ctx.provider.transform(editor=>editor.add({
+              info:{...Provider.Info.empty(Provider.ID.make('writhelm-scripted')),activation:'enabled',
+                package:'@opencode/ai/providers/openai-compatible',
+                settings:{baseURL:${StrictJson.encode(str(scriptedProvider)).decodeToString()},apiKey:'offline-only'}},
+              models:[Model.Info.default(Provider.ID.make('writhelm-scripted'),Model.ID.make('offline'))]}));
+        """.trimIndent()
+        Files.writeString(workerPlugin.resolve("build/index.js"),"""
+            import primary from ${StrictJson.encode(str(plugin.resolve("build/src/primary-server.js").toUri().toString())).decodeToString()};
+            import {Provider,Model} from '@opencode/plugin';
+            export default {...primary,async setup(ctx){$providerSetup
+              ${if(sourceReconnectProbe)"""
+              const fs=await import('node:fs/promises'),session=new Proxy(ctx.session,{get(target,key){
+                if(key!=='hook')return Reflect.get(target,key);
+                return (name,callback)=>target.hook(name,async event=>{
+                  try{return await callback(event);}catch(error){
+                    await fs.appendFile(${StrictJson.encode(str(root.resolve("worker-source-hook-errors.jsonl").toString())).decodeToString()},
+                      JSON.stringify({name,sessionID:event.sessionID,time:Date.now(),stack:error?.stack})+'\n');
+                    throw error;
+                  }
+                });
+              }});
+              ctx=new Proxy(ctx,{get(target,key){return key==='session'?session:Reflect.get(target,key);}});
+              """ else ""}
+              return primary.setup(ctx);}};
+        """.trimIndent())
+        Files.write(runtime.resolve("config/opencode/opencode.json"),StrictJson.encode(obj(
+            "plugins" to JArray(listOf(str(workerPlugin.toString()))),
+            "compaction" to obj("auto" to JBoolean(true),"keep" to obj("tokens" to num(2048)),"buffer" to num(1024)),
+            "experimental" to obj("background_compaction" to JBoolean(false)),
+            "permissions" to JArray(listOf(obj("action" to str("*"),"resource" to str("*"),"effect" to str("deny")))))))
+        val workerEnv=mapOf("HOME" to runtime.resolve("home").toString(),"PATH" to "${node.parent}:/usr/bin:/bin","LANG" to "C.UTF-8",
+            "XDG_CONFIG_HOME" to runtime.resolve("config").toString(),"XDG_DATA_HOME" to runtime.resolve("data").toString(),
+            "XDG_STATE_HOME" to runtime.resolve("state").toString(),"XDG_CACHE_HOME" to runtime.resolve("cache").toString(),
+            "XDG_RUNTIME_DIR" to runtime.resolve("runtime").toString(),"OPENCODE_DB" to runtime.resolve("data/native.db").toString(),
+            "WRITHELM_WORKER_ROOT" to area.toString())+
+            System.getenv("WRITHELM_WORK_CHANNEL_DIAGNOSTICS")?.let { mapOf("WRITHELM_WORK_CHANNEL_DIAGNOSTICS" to it) }.orEmpty()
+        fun workerCli(vararg args:String){
+            require(args.firstOrNull()=="service"){"Headless fixture may only invoke native service commands"}
+            val child=ProcessBuilder(cli.toString(),*args).directory(runtime.resolve("home").toFile())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(area.resolve("native-cli.log").toFile()))
+                .apply {environment().clear();environment().putAll(workerEnv)}.start()
+            child.outputStream.close()
+            lifecycle.measure("worker-cli-${args.take(2).joinToString("-")}-join"){
+                assertTrue(child.waitFor(35,TimeUnit.SECONDS));assertEquals(0,child.exitValue(),"Isolated worker CLI held; inspect $area")
+            }
+        }
+        val listener=port();workerCli("service","set","port",listener.toString())
+        val stopNeeded=java.util.concurrent.atomic.AtomicBoolean(true)
+        workerStops+={if(stopNeeded.compareAndSet(true,false))workerCli("service","stop")}
+        workerCli("service","start")
+        workerResumes+={if(stopNeeded.compareAndSet(false,true))workerCli("service","start")}
+        val registration=StrictJson.decode(Files.readAllBytes(runtime.resolve("state/opencode/service.json"))) as JObject
+        val origin=registration.entries.getValue("url").string()
+        val authorization="Basic "+Base64.getEncoder().encodeToString(("opencode:"+registration.entries.getValue("password").string()).toByteArray())
+        fun workerRequest(method:String,path:String,body:JsonValue):java.net.http.HttpResponse<ByteArray> =
+            http.send(java.net.http.HttpRequest.newBuilder(java.net.URI(origin+path)).header("Authorization",authorization)
+                .header("Content-Type","application/json")
+                .header("x-opencode-directory",java.net.URLEncoder.encode(workspace.toString(),Charsets.UTF_8).replace("+","%20"))
+                .timeout(java.time.Duration.ofSeconds(20)).method(method,java.net.http.HttpRequest.BodyPublishers.ofByteArray(StrictJson.encode(body)))
+                .build(),java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+        val created=workerRequest("POST","/api/session",obj("title" to str("Unassigned worker negative probe"),
+            "location" to obj("directory" to str(workspace.toString())),"agent" to str("build"),
+            "model" to obj("providerID" to str("writhelm-scripted"),"id" to str("offline"))))
+        assertEquals(200,created.statusCode())
+        val session=((StrictJson.decode(created.body()) as JObject).entries.getValue("data") as JObject).entries.getValue("id").string()
+        val refused=workerRequest("POST","/api/session/$session/prompt",obj("text" to str("Unassigned execution must remain held.")))
+        assertTrue(refused.statusCode()>=400,"Unassigned worker must refuse the ordinary prompt before inference")
+        return manager.observeUnassignedWorkerHost(binding)
+    }
     private val readAdmissionFault=java.util.concurrent.atomic.AtomicBoolean(false)
     private val injectedReadRefusals=java.util.concurrent.atomic.AtomicInteger()
     fun holdReads(held:Boolean){readAdmissionFault.set(held)}
@@ -86,10 +295,14 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         return "Basic "+Base64.getEncoder().encodeToString(("opencode:"+f.getValue("password").string()).toByteArray())
     }
     private fun cli(vararg args:String){
+        require(args.firstOrNull()=="service"){"Headless fixture may only invoke native service commands"}
         val builder=ProcessBuilder(cli.toString(),*args).directory(root.resolve("home").toFile())
             .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(root.resolve("native-cli.log").toFile()))
         builder.environment().clear();builder.environment().putAll(env)
-        val child=builder.start();assertTrue(child.waitFor(35,TimeUnit.SECONDS));assertEquals(0,child.exitValue())
+        val child=builder.start();child.outputStream.close()
+        lifecycle.measure("primary-cli-${args.take(2).joinToString("-")}-join"){
+            assertTrue(child.waitFor(35,TimeUnit.SECONDS));assertEquals(0,child.exitValue())
+        }
     }
     private fun request(method:String,path:String,body:JsonValue?=null):JsonValue {
         val builder=java.net.http.HttpRequest.newBuilder(java.net.URI(nativeOrigin+path)).header("Authorization",authorization())
@@ -98,7 +311,9 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         if(body!=null)builder.header("Content-Type","application/json")
         val reply=http.send(builder.method(method,body?.let {java.net.http.HttpRequest.BodyPublishers.ofByteArray(StrictJson.encode(it))}
             ?: java.net.http.HttpRequest.BodyPublishers.noBody()).build(),java.net.http.HttpResponse.BodyHandlers.ofByteArray())
-        assertEquals(200,reply.statusCode());return StrictJson.decode(reply.body())
+        if(reply.statusCode()!=200)Files.write(root.resolve("native-http-error-${java.util.UUID.randomUUID()}.json"),reply.body())
+        assertEquals(200,reply.statusCode(),"Native request held; retained response in $root/native-http-error-*.json")
+        return StrictJson.decode(reply.body())
     }
     fun start():String {
         assertFalse(Files.exists(workspace.resolve(".git")),"This scenario starts with an empty, non-Git project")
@@ -108,21 +323,142 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         Files.newInputStream(cli).use {input->val buffer=ByteArray(65536);while(true){val n=input.read(buffer);if(n<0)break;cliHash.update(buffer,0,n)}}
         assertEquals("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050",cliHash.digest().joinToString(""){"%02x".format(it)})
         for(name in listOf("home","config/opencode","data","state/opencode","cache","runtime","plugin/build/src"))LinuxConnectedCustody(root.resolve(name))
-        Files.list(build.resolve("src")).use {paths->paths.forEach {if(Files.isRegularFile(it))Files.copy(it,plugin.resolve("build/src").resolve(it.fileName))}}
+        Files.walk(build.resolve("src")).use {paths->paths.forEach {source->
+            require(!Files.isSymbolicLink(source))
+            val target=plugin.resolve("build/src").resolve(build.resolve("src").relativize(source))
+            if(Files.isDirectory(source))Files.createDirectories(target)
+            else if(Files.isRegularFile(source))Files.copy(source,target)
+        }}
         Files.createSymbolicLink(plugin.resolve("node_modules"),build.parent.resolve("node_modules"))
+        if(sourceReconnectProbe)Files.writeString(plugin.resolve("build/src/native-context-source.js"),"""
+
+            // Test-only observation around the actual bound-worker source method; no bridge.
+            const sourceProbeOriginal=NativeContextSources.prototype.observeContext;
+            NativeContextSources.prototype.observeContext=async function(native,event,...args){
+              if(this.scopeKind(event.sessionID)!=='assignment')return sourceProbeOriginal.call(this,native,event,...args);
+              const fs=await import('node:fs/promises');
+              const directory=${StrictJson.encode(str(root.resolve("source-probe").toString())).decodeToString()};
+              await fs.mkdir(directory,{recursive:true});let config={round:0};
+              try{config=JSON.parse(await fs.readFile(directory+'/config.json','utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
+              if(config.affected===event.sessionID)event.messages.unshift({role:'user',content:[{type:'text',text:'Unfamiliar plugin notice, not canonical authority.'}],
+                metadata:{notice:'future-plugin-shape',instructionSources:['unobserved-plugin-source']}});
+              let observed;
+              try{observed=await sourceProbeOriginal.call(this,native,event,...args);}
+              catch(error){
+                await fs.writeFile(directory+'/'+event.sessionID+'-observe-error.json',JSON.stringify({
+                  message:String(error),stack:error?.stack,
+                  system:JSON.stringify(event.system,(k,v)=>v===undefined?'<<UNDEF>>':v).slice(0,8192),
+                  messages:JSON.stringify(event.messages,(k,v)=>v===undefined?'<<UNDEF>>':v).slice(0,65536)}));
+                throw error;
+              }
+              let originalReadable=null,foreignReadable=null;
+              const original=config.originals?.[event.sessionID],foreign=config.foreign?.[event.sessionID];
+              if(original){try{await this.read(event.sessionID,original.locatorId,original.digest);originalReadable=true;}catch{originalReadable=false;}}
+              if(foreign){try{await this.read(event.sessionID,foreign.locatorId,foreign.digest);foreignReadable=true;}catch{foreignReadable=false;}}
+              await fs.writeFile(directory+'/'+event.sessionID+'-'+config.round+'.json',JSON.stringify({
+                sessionID:event.sessionID,scope:await this.currentScope(event.sessionID),positive:!!observed,
+                source:observed?{locatorId:observed.artifact.locatorId,digest:observed.digest}:null,
+                originalReadable,foreignReadable,actualBoundWorkerHook:true}));
+              return observed;
+            };
+        """.trimIndent(),StandardOpenOption.APPEND)
+        // Trace inside each copied module: the native loader may instantiate entrypoint imports
+        // separately from its runtime module graph. Original methods/arguments/results are unchanged.
+        for((file,type,methods) in listOf(
+            Triple("native-worker-preparation.js","NativeWorkerPreparation",listOf("execute","assignment")),
+            Triple("native-passive-worker.js","NativePassiveWorkers",listOf("prepare")),
+            Triple("native-initial.js","NativeInitialAdapter",listOf("admission","admitContext")),
+            Triple("native-context-source.js","NativeContextSources",listOf("captureContext","read","currentScope")),
+            Triple("native-project-checks.js","NativeProjectChecks",listOf("runObserved")),
+            Triple("native-planner-progress.js","NativePlannerProgress",listOf("observe")),
+            Triple("native-planner-wait.js","NativePlannerWait",listOf("afterIdle","scan")),
+            Triple("native-launch-admission.js","NativeLaunchAdmission",listOf("preparation")),
+            Triple("native-credentials.js","NativeCredentialRegistry",listOf("prepare","workerContext")))){
+            Files.writeString(plugin.resolve("build/src/$file"),"""
+
+                for(const name of ${StrictJson.encode(JArray(methods.map(::str))).decodeToString()}){
+                  const original=$type.prototype[name];
+                  $type.prototype[name]=async function(...args){
+                    const fs=await import('node:fs/promises'),began=Date.now();
+                    const record=phase=>fs.appendFile(${StrictJson.encode(str(root.resolve("native-boundary-diagnostics.jsonl").toString())).decodeToString()},
+                      JSON.stringify({boundary:'$type.'+name,phase,time:Date.now(),elapsedMillis:Date.now()-began})+'\n',{mode:0o600});
+                    await record('entered');
+                    try{const value=await original.apply(this,args);await record('returned:'+String(value?.phase??''));return value}
+                    catch(error){
+                      if(name==='captureContext'){
+                        const unknown=args[1]?.messages?.filter(m=>typeof m.id!=='string'&&m.role!=='tool');
+                        if(unknown?.length)await fs.writeFile(${StrictJson.encode(str(root.resolve("native-unmapped-context.json").toString())).decodeToString()},
+                          JSON.stringify(unknown).slice(0,65536),{mode:0o600});
+                      }
+                      await fs.appendFile(${StrictJson.encode(str(root.resolve("native-boundary-diagnostics.jsonl").toString())).decodeToString()},
+                        JSON.stringify({boundary:'$type.'+name,time:Date.now(),elapsedMillis:Date.now()-began,
+                          messageShapes:name==='captureContext'?args[1]?.messages?.map(m=>({role:m.role,hasId:typeof m.id==='string',parts:m.content?.map(p=>({type:p.type,hasId:typeof p.id==='string',systemIndex:args[1]?.system?.findIndex(s=>s===p.text)}))})):undefined,
+                          frames:error instanceof Error?error.stack?.split('\n').filter(s=>/^\s+at /.test(s)&&!s.includes('http')).slice(0,12):[]})+'\n',{mode:0o600});
+                      throw error;
+                    }
+                  };
+                }
+            """.trimIndent(),StandardOpenOption.APPEND)
+        }
         Files.writeString(plugin.resolve("package.json"),"""{"name":"writhelm-composition-test","type":"module","exports":{".":"./build/src/composition-probe.js","./tui":"./build/src/primary-tui.js","./bootstrap":"./build/src/primary-bootstrap.js"}}""")
         val requestFile=StrictJson.encode(str(root.resolve("tool-request.json").toString())).decodeToString()
         val resultFile=StrictJson.encode(str(root.resolve("tool-result.json").toString())).decodeToString()
         val provenanceRoot=root.resolve("tool-provenance");LinuxConnectedCustody(provenanceRoot)
         val provenanceDirectory=StrictJson.encode(str(provenanceRoot.toString())).decodeToString()
+        val providerSetup=if(scriptedProvider==null)"" else """
+            await ctx.provider.transform(editor=>editor.add({
+              info:{...Provider.Info.empty(Provider.ID.make('writhelm-scripted')),name:'Finite offline Writhelm protocol',
+                activation:'enabled',package:'@opencode/ai/providers/openai-compatible',
+                settings:{baseURL:${StrictJson.encode(str(scriptedProvider)).decodeToString()},apiKey:'offline-only'}},
+              models:[Model.Info.default(Provider.ID.make('writhelm-scripted'),Model.ID.make('offline'))]
+            }));
+        """.trimIndent()
+        val modelBoundary=if(scriptedProvider==null)"""
+            await fs.appendFile(${StrictJson.encode(str(root.resolve("model-request-attempts.log").toString())).decodeToString()},'blocked\n',{mode:0o600});
+            throw Error('Test-only no-inference boundary');
+        """.trimIndent()else """
+            if(event.model?.providerID!=='writhelm-scripted'||event.model?.id!=='offline')
+              throw Error('Only the explicit test-only loopback provider is authorized');
+        """.trimIndent()
+        val sourceProbe=if(!sourceReconnectProbe)"" else """
+            const sourceDirectory=${StrictJson.encode(str(root.resolve("source-probe").toString())).decodeToString()};
+            await fs.mkdir(sourceDirectory,{recursive:true});
+            await ctx.session.hook('context',async event=>{
+              return; // Controller contexts are not the bound-worker source observation boundary.
+              let stage='config';try{
+              let config={round:0};try{config=JSON.parse(await fs.readFile(sourceDirectory+'/config.json','utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
+              stage='runtime';
+              const reference=nativeRuntimeForSession(event.sessionID);if(!reference)throw Error('Installed runtime missing');
+              stage='current-scope';
+              const runtime=reference.runtime,scope=await runtime.sources.currentScope(event.sessionID);
+              if(config.affected===event.sessionID)event.messages.unshift({role:'user',content:[{type:'text',text:'Unfamiliar plugin notice: not a Writhelm authority statement.'}]});
+              const entries=await ctx.session.instructions.entry.list({sessionID:event.sessionID});
+              const packet=contextJSON(entries.filter(x=>x.key.startsWith('writhelm-')).sort((a,b)=>a.key.localeCompare(b.key)));
+              const profile=contextJSON({projectId:scope.projectId,profileId:scope.controllerId,revision:0});
+              stage='observe-context';
+              const observed=await runtime.sources.observeContext({session:ctx.session},event,profile,packet);
+              const original=config.originals?.[event.sessionID];let originalReadable=null,foreignReadable=null;
+              if(original){try{await runtime.sources.read(event.sessionID,original.locatorId,original.digest);originalReadable=true;}catch{originalReadable=false;}}
+              const foreign=config.foreign?.[event.sessionID];
+              if(foreign){try{await runtime.sources.read(event.sessionID,foreign.locatorId,foreign.digest);foreignReadable=true;}catch{foreignReadable=false;}}
+              await fs.writeFile(sourceDirectory+'/'+event.sessionID+'-'+config.round+'.json',JSON.stringify({
+                round:config.round,sessionID:event.sessionID,scope,positive:!!observed,
+                source:observed?{locatorId:observed.artifact.locatorId,digest:observed.digest}:null,
+                originalReadable,foreignReadable,actualNativeHook:true,installedRuntime:true,
+                profileSelector:'test-only controller-shaped source label, not canonical work profile'}));
+              }catch(error){await fs.writeFile(sourceDirectory+'/'+event.sessionID+'-error.json',JSON.stringify({
+                stage,message:String(error),stack:error?.stack}));throw error;}
+            });
+        """.trimIndent()
         Files.writeString(plugin.resolve("build/src/composition-probe.js"),"""
             import primary from './primary-server.js';import fs from 'node:fs/promises';import {AsyncLocalStorage} from 'node:async_hooks';
+            import {Provider,Model} from '@opencode/plugin';
             import {NativeCredentialRegistry} from './native-credentials.js';import {NativeRuntimeClient} from './native-runtime-client.js';
+            import {nativeRuntimeForSession} from './native-runtime.js';import {contextJSON} from './native-context-codec.js';
             const callScope=new AsyncLocalStorage(),events=[];let instrumented=false;
             export default {...primary,async setup(ctx){
-              await ctx.session.hook('model.request',async()=>{
-                await fs.appendFile(${StrictJson.encode(str(root.resolve("model-request-attempts.log").toString())).decodeToString()},'blocked\n',{mode:0o600});
-                throw Error('Test-only no-inference boundary');});
+              $providerSetup
+              await ctx.session.hook('model.request',async(event)=>{$modelBoundary});
               const record=(tool,actual,phase,error)=>{if(events.length<4096)events.push({
                 tool,sessionID:actual.sessionID,id:actual.id,phase,aborted:actual.signal?.aborted===true,status:Number.isInteger(error?.status)?error.status:null,
                 frames:typeof error?.stack==='string'?error.stack.split('\n').filter(s=>/^\s+at /.test(s)&&!s.includes('http')).slice(0,16):[]});};
@@ -151,7 +487,8 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                       record(definition.name,actual,'returned');return value;}catch(e){record(definition.name,actual,'failed',e);throw e;}
                   }});}})));}});
               const scoped=new Proxy(ctx,{get(target,key){return key==='tool'?tools:Reflect.get(target,key)}});
-              const close=await primary.setup(scoped);let busy=false,last;const cached=new Map();
+              const close=await primary.setup(scoped);$sourceProbe
+              let busy=false,last;const cached=new Map();
               const timer=setInterval(async()=>{if(busy)return;busy=true;let q;
                 try{q=JSON.parse(await fs.readFile($requestFile,'utf8'));if(q.requestId===last)return;
                   if(q.tool==='test_only_reviewer_read_probe'){
@@ -202,34 +539,82 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                   frames:typeof e?.stack==='string'?e.stack.split('\n').filter(s=>/^\s+at /.test(s)&&!s.includes('http')).slice(0,8):[]}),{mode:0o600});}}
                 finally{busy=false}},100);return async()=>{clearInterval(timer);await close?.()};}};
         """.trimIndent())
-        val provision=obj("root" to str(privateRoot.toString()),"forbiddenAreas" to JArray(listOf(str(workspace.toString()))),
-            "storeId" to uuid(instance.storeId),"serviceOrigin" to str(serviceOrigin),"nativeOrigin" to str(nativeOrigin),
-            "nativeRegistrationFile" to str(registration.toString()),"clientPolicyFile" to str(root.resolve("config/opencode/opencode.json").toString()),
-            "plugin" to str(plugin.toString()),"schemas" to JObject(PackagedClientContracts.load().mapValues {str(it.value)}))
-        val code="const {readFileSync}=await import('node:fs');const {provisionAutomaticPrimary}=await import(process.argv[1]);await provisionAutomaticPrimary(JSON.parse(readFileSync(0,'utf8')))"
-        val builder=ProcessBuilder(node.toString(),"--input-type=module","-e",code,plugin.resolve("build/src/primary-bootstrap.js").toUri().toString())
-            .redirectError(root.resolve("provision.log").toFile()).redirectOutput(ProcessBuilder.Redirect.appendTo(root.resolve("provision.log").toFile()))
-        builder.environment().clear();builder.environment().putAll(env)
-        val child=builder.start();child.outputStream.use {it.write(StrictJson.encode(provision))}
-        assertTrue(child.waitFor(35,TimeUnit.SECONDS));assertEquals(0,child.exitValue())
-        val bootstrap=privateRoot.resolve("bootstrap/automatic-bootstrap-${Digest.of("current".toByteArray()).hex}.json")
-        val proof=Base64.getUrlDecoder().decode((StrictJson.decode(Files.readAllBytes(bootstrap)) as JObject).entries.getValue("enrollmentProof").string())
-        enrollment=TestClientEnrollmentEndpoint(broker,proof,manager::configure);proof.fill(0)
-        val adapter=HttpAdapter(WrithelmService(instance.app),HttpProfile(serviceOrigin),enrollmentEndpoint=enrollment,nativeEndpoints=router)
-        server=embeddedServer(CIO,host="127.0.0.1",port=servicePort){
-            intercept(ApplicationCallPipeline.Plugins){
-                if(readAdmissionFault.get()&&call.request.uri.substringBefore('?')=="/internal/native/v1"){
-                    injectedReadRefusals.incrementAndGet()
-                    call.respondText("{\"error\":\"test-only-read-admission\"}",ContentType.Application.Json,HttpStatusCode.TooManyRequests)
-                    finish()
-                }
-            }
-            adapter.install(this)
-        }.start(wait=false)
-        cli("service","set","port",nativePort.toString());cli("service","start");started=true
-        request("GET","/api/agent")
-        val created=request("POST","/api/session",obj("location" to obj("directory" to str(workspace.toString())))) as JObject
+        provisionClient()
+        bindServiceStack()
+        val creation=if(scriptedProvider==null)obj("location" to obj("directory" to str(workspace.toString())))else
+            obj("location" to obj("directory" to str(workspace.toString())),"title" to str("Finite Writhelm scripted protocol"),
+                "agent" to str("build"),"model" to obj("providerID" to str("writhelm-scripted"),"id" to str("offline")))
+        val created=request("POST","/api/session",creation) as JObject
         return (created.entries.getValue("data") as JObject).entries.getValue("id").string()
+    }
+    fun prompt(session:String,text:String){
+        require(session.matches(Regex("ses_[A-Za-z0-9]+")))
+        request("POST","/api/session/$session/prompt",obj("text" to str(text)))
+    }
+    fun createSourceProbeSession():String {
+        require(sourceReconnectProbe&&scriptedProvider!=null)
+        val created=request("POST","/api/session",obj("location" to obj("directory" to str(workspace.toString())),
+            "agent" to str("build"),"model" to obj("providerID" to str("writhelm-scripted"),"id" to str("offline")))) as JObject
+        return (created.entries.getValue("data") as JObject).entries.getValue("id").string()
+    }
+    fun promptSourceWorker(session:String,text:String) {
+        val registration=StrictJson.decode(Files.readAllBytes(requireNotNull(sourceProbeWorkerRuntime).resolve("state/opencode/service.json"))) as JObject
+        val origin=registration.entries.getValue("url").string()
+        val auth="Basic "+Base64.getEncoder().encodeToString(("opencode:"+registration.entries.getValue("password").string()).toByteArray())
+        val response=http.send(java.net.http.HttpRequest.newBuilder(java.net.URI("$origin/api/session/$session/prompt"))
+            .header("Authorization",auth).header("Content-Type","application/json")
+            .timeout(java.time.Duration.ofSeconds(30)).POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(
+                StrictJson.encode(obj("text" to str(text))))).build(),java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+        assertEquals(200,response.statusCode(),response.body().decodeToString())
+    }
+    /** Actual worker-service session state: the recorded terminal outcome of the last turn. */
+    private fun workerServiceSession(session:String):JObject {
+        val registration=StrictJson.decode(Files.readAllBytes(requireNotNull(sourceProbeWorkerRuntime).resolve("state/opencode/service.json"))) as JObject
+        val origin=registration.entries.getValue("url").string()
+        val auth="Basic "+Base64.getEncoder().encodeToString(("opencode:"+registration.entries.getValue("password").string()).toByteArray())
+        val response=http.send(java.net.http.HttpRequest.newBuilder(java.net.URI("$origin/api/session/$session"))
+            .header("Authorization",auth).timeout(java.time.Duration.ofSeconds(30)).GET().build(),
+            java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+        assertEquals(200,response.statusCode(),response.body().decodeToString())
+        return (StrictJson.decode(response.body()) as JObject).entries.getValue("data") as JObject
+    }
+    fun workerIdleMarker(session:String):String? {
+        val time=workerServiceSession(session).entries["time"] as? JObject?:return null
+        return time.entries["idle"]?.let {StrictJson.encode(it).decodeToString()}
+    }
+    fun workerOutcome(session:String):String? {
+        val outcome=workerServiceSession(session).entries["outcome"]?:return null
+        return if(outcome is JString)outcome.string() else StrictJson.encode(outcome).decodeToString()
+    }
+    /** Wait until the session records the exact terminal outcome value (a turn that already
+     *  completed before this call still satisfies it). */
+    fun awaitWorkerOutcomeValue(session:String,timeoutNanos:Long,expected:String,message:String) {
+        val deadline=System.nanoTime()+timeoutNanos
+        while(System.nanoTime()<deadline){
+            if(workerOutcome(session)==expected)return
+            Thread.sleep(250)
+        }
+        assertEquals(expected,workerOutcome(session),message)
+    }
+    /** Wait until the session records a NEW terminal outcome after the given marker; then
+     *  require the exact outcome. The caller captures the marker before prompting the turn. */
+    fun awaitWorkerOutcome(session:String,before:String?,timeoutNanos:Long,expected:String,message:String) {
+        val deadline=System.nanoTime()+timeoutNanos
+        var idle=workerIdleMarker(session)
+        while(idle==before&&System.nanoTime()<deadline){Thread.sleep(250);idle=workerIdleMarker(session)}
+        assertNotEquals(before,idle,"Worker turn must reach a recorded terminal outcome: $message")
+        assertEquals(expected,workerOutcome(session),message)
+    }
+    fun sourceProbeConfig(value:JsonValue) {
+        require(sourceReconnectProbe);Files.write(root.resolve("source-probe/config.json"),StrictJson.encode(value))
+    }
+    fun awaitSourceProbe(session:String,round:Int):JObject {
+        val file=root.resolve("source-probe/$session-$round.json");val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(35)
+        val error=root.resolve("source-probe/$session-error.json")
+        while(!Files.exists(file)&&!Files.exists(error)&&System.nanoTime()<deadline)Thread.sleep(100)
+        assertFalse(Files.exists(error),if(Files.exists(error))Files.readString(error) else "")
+        assertTrue(Files.exists(file),"Actual source context not observed: $file; inspect $root")
+        return StrictJson.decode(Files.readAllBytes(file)) as JObject
     }
     fun awaitConnected(controller:java.util.UUID){
         val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(40)
@@ -368,5 +753,70 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
             };Thread.sleep(100)
         };error("Registered tool outcome unknown; inspect $root")
     }
-    override fun close(){try {if(started)cli("service","stop")}finally{server?.stop(0,1000);manager.close();enrollment?.close();http.close()}}
+    /** Idempotent automatic primary provisioning; reused by the ordinary restart rebind. */
+    private fun provisionClient(){
+        val provision=obj("root" to str(privateRoot.toString()),"forbiddenAreas" to JArray(listOf(str(workspace.toString()))),
+            "storeId" to uuid(instance.storeId),"serviceOrigin" to str(serviceOrigin),"nativeOrigin" to str(nativeOrigin),
+            "nativeRegistrationFile" to str(registration.toString()),"clientPolicyFile" to str(root.resolve("config/opencode/opencode.json").toString()),
+            "plugin" to str(plugin.toString()),"schemas" to JObject(PackagedClientContracts.load().mapValues {str(it.value)}))
+        val code="const {readFileSync}=await import('node:fs');const {provisionAutomaticPrimary}=await import(process.argv[1]);await provisionAutomaticPrimary(JSON.parse(readFileSync(0,'utf8')))"
+        val builder=ProcessBuilder(node.toString(),"--input-type=module","-e",code,plugin.resolve("build/src/primary-bootstrap.js").toUri().toString())
+            .redirectError(root.resolve("provision.log").toFile()).redirectOutput(ProcessBuilder.Redirect.appendTo(root.resolve("provision.log").toFile()))
+        builder.environment().clear();builder.environment().putAll(env)
+        val child=builder.start();child.outputStream.use {it.write(StrictJson.encode(provision))}
+        assertTrue(child.waitFor(35,TimeUnit.SECONDS));assertEquals(0,child.exitValue())
+    }
+    /** Bind the enrollment/HTTP/native stack for the CURRENT instance on the original ports. */
+    private fun bindServiceStack(){
+        val bootstrap=privateRoot.resolve("bootstrap/automatic-bootstrap-${Digest.of("current".toByteArray()).hex}.json")
+        val proof=Base64.getUrlDecoder().decode((StrictJson.decode(Files.readAllBytes(bootstrap)) as JObject).entries.getValue("enrollmentProof").string())
+        enrollment=TestClientEnrollmentEndpoint(broker,proof,manager::configure);proof.fill(0)
+        val adapter=HttpAdapter(WrithelmService(instance.app),HttpProfile(serviceOrigin),enrollmentEndpoint=enrollment,nativeEndpoints=router)
+        server=embeddedServer(CIO,host="127.0.0.1",port=servicePort){
+            intercept(ApplicationCallPipeline.Plugins){
+                if(readAdmissionFault.get()&&call.request.uri.substringBefore('?')=="/internal/native/v1"){
+                    injectedReadRefusals.incrementAndGet()
+                    call.respondText("{\"error\":\"test-only-read-admission\"}",ContentType.Application.Json,HttpStatusCode.TooManyRequests)
+                    finish()
+                }
+            }
+            adapter.install(this)
+        }.start(wait=false)
+        cli("service","set","port",nativePort.toString());cli("service","start");started=true
+        request("GET","/api/agent")
+    }
+    /** Ordinary service stop for the restart qualification: no process rebinding, no state edits.
+     * The canonical store stays owned by the caller's instance until it is closed and reopened. */
+    @Synchronized fun suspendService(){
+        check(started){"Service suspend requires a running stack"}
+        // Worker CLIs stop with the service and are NOT restarted by resumeService: the retained
+        // worker session's assignment runtime binding is per-incarnation (measured hold), so a
+        // restarted worker CLI only re-runs a drain that must fail. Keeping them stopped makes the
+        // fail-closed restart witness deterministic; their stops here are idempotent via the
+        // retained stopNeeded guards, so close() stays safe.
+        workerStops.asReversed().forEach {it()}
+        cli("service","stop")
+        server?.stop(0,1000);server=null
+        manager.close();enrollment?.close();enrollment=null
+        started=false
+    }
+    /** Rebind the same origins/ports and retained bootstrap proof to a reopened instance. */
+    @Synchronized fun resumeService(reopened:LinuxTestClientInstance,restartWorkers:Boolean=false){
+        check(!started){"Service resume requires a suspended stack"}
+        instance=reopened
+        broker=newBroker()
+        router=NativeRuntimeEndpointRouter()
+        manager=newManager()
+        provisionClient()
+        if(restartWorkers)workerResumes.forEach {it()}
+        bindServiceStack()
+    }
+    override fun close(){try {lifecycle.measure("worker-native-stop"){workerStops.asReversed().forEach {it()}}}finally{
+        try {lifecycle.measure("primary-native-stop"){if(started)cli("service","stop")}}finally{
+            lifecycle.measure("service-server-stop"){server?.stop(0,1000)}
+            lifecycle.measure("controller-manager-close"){manager.close()}
+            lifecycle.measure("enrollment-close"){enrollment?.close()}
+            lifecycle.measure("http-client-close"){http.close()}
+        }
+    }}
 }
