@@ -2,6 +2,9 @@
 package dev.writhelm.core.app
 
 import dev.writhelm.core.codec.*
+import dev.writhelm.core.auth.*
+import dev.writhelm.core.auth2.*
+import dev.writhelm.core.workflow.Capability
 import dev.writhelm.core.knowledge.*
 import dev.writhelm.core.work.*
 import dev.writhelm.core.store.*
@@ -24,6 +27,14 @@ import kotlin.test.*
 /** Actual canonical reserve/enrollment/bind, Git bytes and bidirectional HTTP; native SDK/profile
  * qualification is an explicit fixture, never operational/native writer fencing evidence. */
 class NativeWorkerPreparationJourneyTest {
+    @Test @Timeout(180) fun canonicalAuthorityRaceWithRealNativePermissionStorage()=cycle(true,canonicalRecoveryRace=true)
+    @Test @Timeout(180) fun canonicalRestorationInterruptionsPreserveOriginalHistoryAndEffects()=cycle(true,canonicalInterruption=true)
+    @Test @Timeout(180) fun canonicalRestorationAfterAdapterProcessDeathRecoversTwice()=cycle(true,canonicalProcessDeath=true)
+    @Test @Timeout(180) fun canonicalRestorationAfterNativeServerDeathRecoversTwice()=cycle(true,canonicalProcessDeath=true,canonicalNativeDeath=true)
+    @Test @Timeout(180) fun canonicalBindingRevocationAndUnfencedRebindCannotReleaseStaleAdmission()=cycle(true,canonicalBindingRace=true)
+    @Test @Timeout(180) fun canonicalStartupCreationAckLossRecoversTwice()=cycle(true,canonicalStartupFault="creation-ack")
+    @Test @Timeout(180) fun canonicalStartupArmingAckLossRecoversTwice()=cycle(true,canonicalStartupFault="arming-ack")
+    @Test @Timeout(180) fun canonicalStartupDispatchAckLossRecoversTwice()=cycle(true,canonicalStartupFault="dispatch-ack")
     private fun copyAdapterSources(source:Path,target:Path) {
         Files.walk(source).use {paths->paths.forEach {file->
             require(!Files.isSymbolicLink(file))
@@ -57,6 +68,28 @@ class NativeWorkerPreparationJourneyTest {
         LocalH1SetupTest().runEnrolledComposition(true)
     }
     @Test @Timeout(240) fun automaticReviewerUsesInstalledNativePreparationWithoutModelCalls()=candidateReviewServiceJourney(true)
+    @Test @Timeout(240) fun ordinaryScriptedPromptUsesActualPreparationTool()=installedScriptedPreparationJourney()
+    @Test @Timeout(240) fun ordinaryScriptedPromptLaunchesOnlyAfterSeparateTestOwnerSelection()=installedScriptedPreparationJourney(true)
+    @Test @Timeout(240) fun ordinaryScriptedPromptDeliversFullServiceContextBeforeWorkerStart()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,contextOnly=true)
+    @Test @Timeout(300) fun ordinaryScriptedPromptPublishesActualWorkerResult()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true)
+    @Test @Timeout(420) fun ordinaryScriptedPromptPublishesFinishedWorkerHandoff()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true)
+    @Test @Timeout(420) fun ordinaryScriptedPromptStartsActualCandidateReviewer()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true)
+    @Test @Timeout(480) fun ordinaryScriptedPromptPublishesIndependentCandidateReport()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true)
+    @Test @Timeout(900) fun ordinaryScriptedJourneyAcceptsExactNativeCandidateThroughLineage()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true)
+    @Test @Timeout(5400) fun ordinaryScriptedJourneyJoinsIndependentProducersThroughExactAcceptance()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,replayDelivery=true)
+    @Test @Timeout(2700) fun ordinaryScriptedJourneyRevokedProducerRetainsWorkWithoutEffects()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,revokeProducer=true)
+    @Test @Timeout(5400) fun ordinaryScriptedJourneySurvivesServiceRestartBeforeCandidateActivation()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,restartService=true)
+    @Test @Timeout(5400) fun ordinaryScriptedJourneyRestoresWorkerRuntimeAndAcceptsAfterServiceRestart()=
+        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,restartService=true,recoverService=true)
     @Test @Timeout(180) fun authenticatedReviewIssuancePacketReportRestartAndRevocationWithoutModelCalls()=candidateReviewServiceJourney()
     @Test @Timeout(90) fun serviceIndependentlyObservesActualCandidateAssemblyAndCheckReceipts() {
         val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT"))),"candidate-review-receipts-")
@@ -91,7 +124,7 @@ class NativeWorkerPreparationJourneyTest {
         assertNull(observer.observe(project,assembly,testPlan,plan))
         assertEquals("implemented\n",Files.readString(root.resolve("source/result.txt")))
     }
-    @Test @Timeout(240) fun unifiedClientLauncherOwnsProvisioningServiceAndNativeRestart() {
+    @Test @Timeout(360) fun unifiedClientLauncherOwnsProvisioningServiceAndNativeRestart() {
         val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT"))),"owned-client-launch-")
         val build=Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_ADAPTER")))
         val plugin=Files.createDirectory(root.resolve("plugin"));val pluginSources=Files.createDirectories(plugin.resolve("build/src"))
@@ -110,7 +143,9 @@ class NativeWorkerPreparationJourneyTest {
                 info:{...Provider.Info.empty(providerID),activation:'enabled',package:'@opencode/ai/providers/openai-compatible',
                   settings:{baseURL:'http://127.0.0.1:1/v1'}},
                 models:[{...Model.Info.default(providerID,Model.ID.make('no-call')),
-                  limit:{context:8192,output:512}}]
+                  limit:{context:8192,output:512}},
+                  {...Model.Info.default(providerID,Model.ID.make('no-preparation-call')),
+                    limit:{context:131072,output:32768}}]
               }));
               const close=await primary.setup(ctx);let busy=false,done=false;
               const request=${StrictJson.encode(str(root.resolve("check-discovery-request.json").toString())).toString(Charsets.UTF_8)};
@@ -198,7 +233,13 @@ class NativeWorkerPreparationJourneyTest {
                 .GET().build(),java.net.http.HttpResponse.BodyHandlers.ofString())
             assertEquals(403,refused.statusCode(),"Readiness discovery must not bypass private admission")
             assertEquals(200,request(client,"GET","/api/agent").statusCode())
-            val created=request(client,"POST","/api/session",obj("location" to obj("directory" to str(projectRoot.toString()))))
+            // Session permission invariant: the governed deny rules are part of the creation
+            // request (pre-start); the adapter's enrollment refuses sessions without them.
+            val governedPermissions=JArray(listOf("shell","edit","subagent","execute","external_directory").map{action->
+                obj("action" to str(action),"resource" to str("*"),"effect" to str("deny"))})
+            val created=request(client,"POST","/api/session",obj("location" to obj("directory" to str(projectRoot.toString())),
+                "permissions" to governedPermissions,
+                "model" to obj("providerID" to str("no-provider"),"id" to str("no-preparation-call"))))
             assertEquals(200,created.statusCode())
             session=(StrictJson.decode(created.body().toByteArray()).fields("data").getValue("data") as JObject).entries.getValue("id").string()
             val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(40)
@@ -472,9 +513,14 @@ class NativeWorkerPreparationJourneyTest {
                         .filter {it[3]=="0A" && it[9] in sockets && it[1].substringAfter(':')==portHex}.map {it[1]}
                 }
                 assertEquals(listOf("0100007F:$portHex"),listeners,"Native listener must bind only IPv4 loopback, not wildcard/external interfaces")
+                // Session permission invariant: automatic client sessions are created WITH the
+                // governed deny set; the adapter's activation gate refuses sessions without it.
+                val governedPermissions=JArray(listOf("shell","edit","subagent","execute","external_directory").map{action->
+                    obj("action" to str(action),"resource" to str("*"),"effect" to str("deny"))})
                 val sessions=listOf(firstProject,secondProject).map { folder ->
                     assertEquals(200,request("GET","/api/agent",location=folder).statusCode(),"Native location/plugin activation failed")
-                    val response=request("POST","/api/session",obj("location" to obj("directory" to str(folder.toString()))),folder)
+                    val response=request("POST","/api/session",obj("location" to obj("directory" to str(folder.toString())),
+                        "permissions" to governedPermissions),folder)
                     assertEquals(200,response.statusCode(),"Native session creation failed; inspect private test log")
                     (StrictJson.decode(response.body().toByteArray()).fields("data").getValue("data") as JObject).entries.getValue("id").string()
                 }
@@ -485,7 +531,8 @@ class NativeWorkerPreparationJourneyTest {
                     app.coordinationCapture(enrolled.token,enrolled.projectId)
                 }
                 assertEquals(2,facts.connectedControllers().size,"Automatic native session activation did not complete; inspect private test logs at $root")
-                val thirdResponse=request("POST","/api/session",obj("location" to obj("directory" to str(firstProject.toString()))),firstProject)
+                val thirdResponse=request("POST","/api/session",obj("location" to obj("directory" to str(firstProject.toString())),
+                    "permissions" to governedPermissions),firstProject)
                 assertEquals(200,thirdResponse.statusCode())
                 val third=(StrictJson.decode(thirdResponse.body().toByteArray()).fields("data").getValue("data") as JObject).entries.getValue("id").string()
                 val thirdDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(40)
@@ -638,12 +685,14 @@ class NativeWorkerPreparationJourneyTest {
     @Test @Timeout(180) fun plannedPreparationAndStartUseRetainedControllerAttempts()=cycle(true,true)
     @Test @Timeout(180) fun frontierUsesRealPreparationAndFullContextStart()=cycle(true,true,frontierStart=true)
     @Test @Timeout(180) fun producerResultAutomaticallyStartsDependentSuccessor()=cycle(true,true,diff=true,dependent=true)
+    @Test @Timeout(180) fun currentResultPublicationControlSucceeds()=cycle(true,true,diff=true,holdRetention=true,resultControl=true)
+    @Test @Timeout(180) fun currentResultPublicationRevokeAfterPreflightRefuses()=cycle(true,true,diff=true,holdRetention=true,resultRevoke=true)
     @Test @Timeout(180) fun frontierRestoresSuccessorAfterLostPublicationReply()=cycle(false,true,true)
     @Test @Timeout(180) fun frontierRunsTwoIndependentPreparedWorktreesConcurrently()=cycle(false,true,false,true)
     @Test @Timeout(180) fun frontierHoldsConflictingClaimWithoutRetryStorm()=cycle(false,true,false,true,true)
     @Test @Timeout(180) fun actualNativeDiffTransportSuppliesResultFactAndPlannerReadsReport()=cycle(true,true,false,false,false,true)
     @Test @Timeout(180) fun actualNativeResultPreflightHoldsWithoutEffectQualification()=cycle(true,true,false,false,false,true,true)
-    private fun cycle(start:Boolean,planned:Boolean=false,frontier:Boolean=false,parallel:Boolean=false,conflict:Boolean=false,diff:Boolean=false,holdRetention:Boolean=false,frontierStart:Boolean=false,dependent:Boolean=false) {
+    private fun cycle(start:Boolean,planned:Boolean=false,frontier:Boolean=false,parallel:Boolean=false,conflict:Boolean=false,diff:Boolean=false,holdRetention:Boolean=false,frontierStart:Boolean=false,dependent:Boolean=false,canonicalRecoveryRace:Boolean=false,canonicalInterruption:Boolean=false,canonicalProcessDeath:Boolean=false,canonicalNativeDeath:Boolean=false,canonicalBindingRace:Boolean=false,canonicalStartupFault:String?=null,resultRevoke:Boolean=false,resultControl:Boolean=false) {
         val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT"))),"passive-journey-")
         val source=Files.createDirectory(root.resolve("source"));val parent=Files.createDirectory(root.resolve("areas"),
             java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")))
@@ -712,13 +761,128 @@ class NativeWorkerPreparationJourneyTest {
             val options=H1Options(if(dependent)ReservationProofFacts(observer,DeclaredPrebindingInputVerifier(observer)) else observer,nativeSafety=NativeRuntimeSafety { state,s ->s.generation==0L &&
                      state.work.getValue(project).assignment(s.assignmentId).let { it.task.taskId in setOf(f.task.taskId,secondTask.taskId,slowTask.taskId) && it.intendedExecution.controllerId==f.controller } },
                     workModelVersion=if(planned)4 else 2,
-                     retentionEffectQualification=RetentionEffectQualification { _,_,_,_,_->diff&&!holdRetention },
+                     retentionEffectQualification=RetentionEffectQualification { _,_,_,_,_->diff&&(!holdRetention||resultRevoke||resultControl) },
                      candidateAssemblyProof=control::candidateAssemblyProof) // synthetic fixture qualification only
             H1Application.initialize(storeRoot,storeId,H1Genesis(f.base.core,f.base.authority.records(),mapOf(project to work)),options).use { app ->
                 val endpoint=WrithelmService(app).nativeEndpoint(project,f.controller,f.intended.nativeHostId,proof)
                 val adapter=HttpAdapter(WrithelmService(app),HttpProfile(origin),nativeEndpoint=endpoint)
-                val server=embeddedServer(CIO,host="127.0.0.1",port=java.net.URI(origin).port) { adapter.install(this) }.start(wait=false)
-                try{
+                 val server=embeddedServer(CIO,host="127.0.0.1",port=java.net.URI(origin).port) { adapter.install(this) }.start(wait=false)
+                 val ownerActions=mutableListOf<String>()
+                 val recoveryControl=if(canonicalRecoveryRace||canonicalInterruption||canonicalProcessDeath||canonicalBindingRace||resultRevoke||
+                     (canonicalStartupFault!=null&&System.getenv("WRITHELM_TEST_REAL_HOOKS")=="1"))com.sun.net.httpserver.HttpServer.create(
+                     java.net.InetSocketAddress("127.0.0.1",0),4).apply{
+                     createContext("/"){exchange->exchange.use { e->
+                         if(e.requestMethod!="POST"||e.requestHeaders.getFirst("X-Test-Recovery-Proof")!=
+                             Base64.getUrlEncoder().withoutPadding().encodeToString(nativeProof)){
+                             e.sendResponseHeaders(403,-1);return@use
+                         }
+                         try{
+                              val action=e.requestURI.path.removePrefix("/")
+                              if(action=="canonical-head"){
+                                  val process=ProcessBuilder("/usr/bin/git","--git-dir=${storeRoot.resolve("data.git")}","rev-parse","HEAD").start()
+                                  val head=process.inputStream.readAllBytes().decodeToString().trim()
+                                  assertTrue(process.waitFor(10,TimeUnit.SECONDS));assertEquals(0,process.exitValue())
+                                  val reply=StrictJson.encode(obj("basis" to str(head)))
+                                  e.sendResponseHeaders(200,reply.size.toLong());e.responseBody.write(reply);return@use
+                              }
+                              if(action=="unknown-native-intent"){
+                                  val captured=app.coordinationCapture(plannerToken,project).work
+                                  val current=captured.records.values.mapNotNull{(it.payload as? WAssignmentsPayload)?.value}.single()
+                                  val assignmentId=captured.records.values.single{(it.payload as? WAssignmentsPayload)?.value==current}.identity.key as WorkKey.Id
+                                  val intentId=id(59620)
+                                  val request=WorkCommand(id(59621),project,CRequestNativeTransitionOperation(
+                                      CRequestNativeTransition(assignmentId.id,current.generation,intentId,id(59622),"stop",null,emptyList())))
+                                  val requested=assertIs<CommandResult.Settled>(app.execute(plannerToken,WorkCodec().encodeCommand(request)))
+                                  assertIs<LogicalOutcome.Success>(requested.receipt.outcome)
+                                  val after=app.coordinationCapture(plannerToken,project).work.assignment(assignmentId.id)
+                                  val observe=WorkCommand(id(59623),project,CObserveNativeTransitionOperation(
+                                      CObserveNativeTransition(assignmentId.id,after.generation,intentId,0,"unknown",
+                                          listOf(WSourceVariant2Value(WSourceVariant2("work",requireNotNull(after.binding)))),emptyList())))
+                                  val observed=assertIs<CommandResult.Settled>(app.execute(plannerToken,WorkCodec().encodeCommand(observe)))
+                                  assertFalse(intentId in observer.capture(requireNotNull(diagnosticState),observe).facts.native,
+                                      "No matching external native observation is supplied by this production adapter chain")
+                                  val rejected=assertIs<LogicalOutcome.Rejected>(observed.receipt.outcome)
+                                  assertEquals("INVALID_BINDING",rejected.code)
+                                  val receipt=obj("originalIntentId" to str(intentId.toString()),"requestCommitted" to JBoolean(true),
+                                      "unknownObservationRejected" to str(rejected.code),"canonicalState" to str("stopping"),
+                                      "nativeOutcome" to str("pending"),"physicalEffectObserverInstalled" to JBoolean(false))
+                                  Files.write(root.resolve("canonical-unknown-probe.json"),StrictJson.encode(receipt))
+                                  val reply=StrictJson.encode(receipt);e.sendResponseHeaders(200,reply.size.toLong());e.responseBody.write(reply);return@use
+                              }
+                              if(action=="snapshot"){
+                                  val capture=app.coordinationCapture(plannerToken,project)
+                                 val reply=StrictJson.encode(obj("basis" to str(capture.basis.hex),
+                                     "assignments" to JArray(capture.work.records.values.filter {it.payload is WAssignmentsPayload}
+                                         .map {StrictJson.decode(WorkCodec().encodeRecord(it,true))})))
+                                 e.sendResponseHeaders(200,reply.size.toLong());e.responseBody.write(reply);return@use
+                             }
+                             if(action=="rebind-unfenced"){
+                                 val request=StrictJson.decode(e.requestBody.readNBytes(2049)).fields("assignmentId","expectedGeneration","delegationId")
+                                 val assignmentId=uuid(request.getValue("assignmentId"))
+                                 val current=app.coordinationCapture(plannerToken,project).work.assignment(assignmentId)
+                                 assertEquals(current.delegationId,uuid(request.getValue("delegationId")))
+                                 // These syntactically typed references are deliberately unmaterialized:
+                                 // the real completion/fencing guard must refuse before any rebind/ref use.
+                                 val checkpoint=WorkReference(WorkRecordIdentity(WorkFamily.CHECKPOINTS,WorkKey.Id(project,id(59611))),Digest.of("checkpoint-not-authorized".toByteArray()))
+                                 val recovery=WorkReference(WorkRecordIdentity(WorkFamily.RECOVERIES,WorkKey.Id(project,id(59612))),Digest.of("recovery-not-authorized".toByteArray()))
+                                 val command=WorkCodec().encodeCommand(WorkCommand(id(59604),project,CRebindAssignmentOperation(
+                                     CRebindAssignment(assignmentId,request.getValue("expectedGeneration").long(),current.task,
+                                         current.manifest,current.profile,checkpoint,recovery,id(59613),id(59614),emptyList(),
+                                         current.intendedExecution.copy(executionId=id(59615),nativeSessionId="ses_unfenced_rebind")))))
+                                 val settled=assertIs<CommandResult.Settled>(app.execute(plannerToken,command))
+                                 val rejected=assertIs<LogicalOutcome.Rejected>(settled.receipt.outcome)
+                                 assertEquals("NATIVE_UNKNOWN",rejected.code)
+                                 ownerActions+="rebind-refused"
+                                 Files.write(root.resolve("canonical-owner-actions.json"),StrictJson.encode(obj("actions" to JArray(ownerActions.map(::str)))))
+                                 val reply=StrictJson.encode(obj("code" to str(rejected.code)))
+                                 e.sendResponseHeaders(200,reply.size.toLong());e.responseBody.write(reply);return@use
+                             }
+                              val command=when(action){
+                                  "narrow-work-dispatch"->Auth3CommandCodec().encode(Auth3Command(id(59640),project,
+                                      Auth3Payload.ReplaceWorkGrants(planner,0,workGrantDigest(project,planner,WorkPermission.entries.toSet()),
+                                          WorkPermission.entries.filter{it!=WorkPermission.TASK_DISPATCH})))
+                                  "restore-work-dispatch"->Auth3CommandCodec().encode(Auth3Command(id(59641),project,
+                                      Auth3Payload.ReplaceWorkGrants(planner,1,workGrantDigest(project,planner,WorkPermission.entries.filter{it!=WorkPermission.TASK_DISPATCH}.toSet()),
+                                          WorkPermission.entries)))
+                                 "withdraw"->CommandCodec().encode(CoreCommand(id(59601),project,CommandPayload.Revoke(planner)))
+                                  "restore"->AuthCommandCodec().encode(AuthCommand(id(59602),project,
+                                     AuthPayload.ReplaceGrants(planner,1,grantDigest(project,planner,null),
+                                          setOf(Capability.READ,Capability.PLAN,Capability.PROPOSE))))
+                                  "narrow-read-only"->AuthCommandCodec().encode(AuthCommand(id(59630),project,
+                                      AuthPayload.ReplaceGrants(planner,0,grantDigest(project,planner,setOf(Capability.READ,Capability.PLAN,Capability.PROPOSE)),
+                                          setOf(Capability.READ))))
+                                  "restore-narrowed"->AuthCommandCodec().encode(AuthCommand(id(59631),project,
+                                      AuthPayload.ReplaceGrants(planner,1,grantDigest(project,planner,setOf(Capability.READ)),
+                                          setOf(Capability.READ,Capability.PLAN,Capability.PROPOSE))))
+                                 "revoke-credential"->AuthCommandCodec().encode(AuthCommand(id(59603),project,
+                                     AuthPayload.RevokeCredential(uuid(StrictJson.decode(e.requestBody.readNBytes(1025))
+                                         .fields("credentialId").getValue("credentialId")),0)))
+                                 "revoke-binding"->{
+                                     val request=StrictJson.decode(e.requestBody.readNBytes(2049)).fields("assignmentId","expectedGeneration","delegationId")
+                                     val current=app.coordinationCapture(plannerToken,project).work.assignment(uuid(request.getValue("assignmentId")))
+                                     assertEquals(current.generation,request.getValue("expectedGeneration").long())
+                                     assertEquals(current.delegationId,uuid(request.getValue("delegationId")))
+                                     Auth3CommandCodec().encode(Auth3Command(id(59605),project,
+                                         Auth3Payload.RevokeDelegation(uuid(request.getValue("delegationId")),0)))
+                                 }
+                                 else->error("Unknown test-only owner action")
+                             }
+                             val settled=assertIs<CommandResult.Settled>(app.execute(ownerToken,command))
+                             assertIs<LogicalOutcome.Success>(settled.receipt.outcome)
+                             ownerActions+=action
+                             Files.write(root.resolve("canonical-owner-actions.json"),StrictJson.encode(
+                                 obj("actions" to JArray(ownerActions.map(::str)))))
+                             val reply=StrictJson.encode(obj("committed" to JBoolean(true),"action" to str(action),
+                                 "bindingRevoked" to JBoolean(action=="revoke-binding")))
+                             e.sendResponseHeaders(200,reply.size.toLong());e.responseBody.write(reply)
+                         }catch(error:Throwable){
+                             Files.writeString(root.resolve("owner-control-error.txt"),error.stackTraceToString())
+                             e.sendResponseHeaders(500,-1)
+                         }
+                     }}
+                     start()
+                 }else null
+                 try{
                     val reserve=f.reserveCommand().copy(operation=CReserveAssignmentOperation((f.reserveCommand().operation as CReserveAssignmentOperation).value.copy(manifest=manifest)))
                     val preparationId=id(59504);val planId=id(59505)
                     val planRef=if(planned) {
@@ -743,8 +907,142 @@ class NativeWorkerPreparationJourneyTest {
                         "assignmentId" to uuid(f.assignment),"reserveJSON" to str(codec.encodeCommand(reserve).decodeToString()),
                         "workerPrincipalId" to uuid(f.worker),"workerCredentialId" to uuid(f.workerKey),"delegationId" to uuid(f.delegation),"enrollKey" to uuid(id(59502)),"bindKey" to uuid(id(59503)))
                     val script=Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_JS"))).resolve("tests/worker-preparation-client.js")
+                    if(canonicalStartupFault!=null){
+                        val owned=mutableListOf<Process>()
+                        fun spawn(recovery:Int?=null):Process{
+                            val p=ProcessBuilder(requireNotNull(System.getenv("WRITHELM_NODE")),"--max-old-space-size=128",script.toString())
+                                .redirectError(root.resolve("startup-process-${recovery?:0}.stderr").toFile()).start()
+                            owned+=p
+                            p.outputStream.use {it.write(StrictJson.encode(obj(*cfg.entries.map{it.key to it.value}.toTypedArray(),
+                                "canonicalStartupFault" to str(canonicalStartupFault),
+                                "recoveryControlOrigin" to str("http://127.0.0.1:${recoveryControl?.address?.port?:1}"),
+                                "canonicalStartupRecovery" to (recovery?.let{num(it)}?:JNull)),65536))}
+                            return p
+                        }
+                        try{
+                            val original=spawn()
+                            val barrier=root.resolve("startup-fault-ready.json")
+                            val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(60)
+                            while(!Files.exists(barrier)&&original.isAlive&&System.nanoTime()<deadline)Thread.sleep(50)
+                            assertTrue(Files.exists(barrier),"Startup fault not reached; inspect $root")
+                            val saved=(StrictJson.decode(Files.readAllBytes(root.resolve("startup-fault-original.json"))) as JObject).entries
+                            assertEquals(canonicalStartupFault,saved.getValue("point").string())
+                            assertTrue(original.isAlive);original.destroyForcibly()
+                            assertTrue(original.waitFor(10,TimeUnit.SECONDS));assertNotEquals(0,original.exitValue())
+                            var permissions=saved.getValue("permissionUpdates").long()
+                            var prompts=saved.getValue("wakes").long()
+                            var receivers=saved.getValue("receivers").long()
+                            var trees=saved.getValue("trees").long()
+                            var afterFirst:dev.writhelm.core.store.GitOid?=null
+                            for(recovery in 1..2){
+                                val child=spawn(recovery)
+                                val output=child.inputStream.readNBytes(4097)
+                                assertTrue(child.waitFor(60,TimeUnit.SECONDS))
+                                assertEquals(0,child.exitValue(),Files.readString(root.resolve("startup-process-$recovery.stderr")))
+                                val receipt=(StrictJson.decode(output) as JObject).entries
+                                assertEquals(JBoolean(true),receipt.getValue("recovered"))
+                                for(key in listOf("assignmentId","sessionID","credentialId"))assertEquals(saved.getValue(key),receipt.getValue(key))
+                                assertEquals(str("0"),receipt.getValue("executionGeneration"))
+                                permissions+=receipt.getValue("permissionUpdates").long()
+                                prompts+=receipt.getValue("wakes").long()
+                                receivers+=receipt.getValue("receivers").long()
+                                trees+=receipt.getValue("trees").long()
+                                val capture=app.coordinationCapture(plannerToken,project)
+                                val assignment=capture.work.assignment(uuid(saved.getValue("assignmentId")))
+                                assertEquals(if(System.getenv("WRITHELM_TEST_CANONICAL_UNKNOWN_PROBE")=="1")"stopping" else "active",assignment.state)
+                                assertEquals(0L,assignment.executionGeneration)
+                                if(recovery==1)afterFirst=capture.basis else assertEquals(afterFirst,capture.basis)
+                            }
+                            assertEquals(1L,permissions);assertEquals(1L,prompts)
+                            assertEquals(1L,receivers);assertEquals(1L,trees)
+                            assertEquals("counter=0\n",Files.readString(source.resolve("counter.txt")))
+                            Files.write(root.resolve("startup-fault-parent-witness.json"),StrictJson.encode(obj(
+                                "point" to str(canonicalStartupFault),"originalChildExit" to num(original.exitValue()),
+                                "originalChildJoined" to JBoolean(true),"freshRecoveryExits" to JArray(listOf(num(0),num(0))),
+                                "totalReceiverCreates" to JNumber(receivers),"totalWorktreeCreates" to JNumber(trees),
+                                "totalPermissionUpdates" to JNumber(permissions),"totalFixturePrompts" to JNumber(prompts),
+                                "secondRecoveryCanonicalHeadUnchanged" to JBoolean(true),"finalCanonicalHead" to str(requireNotNull(afterFirst).hex),
+                                "promptContext" to str("fixture-only"))))
+                            println("CANONICAL_STARTUP_FAULT_EVIDENCE $root")
+                        }finally{
+                            owned.filter{it.isAlive}.forEach{it.destroyForcibly()}
+                            owned.forEach{assertTrue(it.waitFor(10,TimeUnit.SECONDS))}
+                        }
+                        return
+                    }
+                    if(canonicalProcessDeath){
+                        fun spawn(recovery:Int?=null):Process{
+                            val p=ProcessBuilder(requireNotNull(System.getenv("WRITHELM_NODE")),"--max-old-space-size=128",script.toString())
+                                .redirectError(root.resolve("process-${recovery?:0}.stderr").toFile()).start()
+                            p.outputStream.use {it.write(StrictJson.encode(obj(*cfg.entries.map {it.key to it.value}.toTypedArray(),
+                                "canonicalProcessDeath" to JBoolean(true),
+                                "canonicalNativeDeath" to JBoolean(canonicalNativeDeath),
+                                "canonicalProcessRecovery" to (recovery?.let{num(it)}?:JNull),
+                                "recoveryControlOrigin" to str("http://127.0.0.1:${recoveryControl!!.address.port}")),65536))}
+                            return p
+                        }
+                        val owned=mutableListOf<Process>()
+                        try{
+                            val original=spawn();owned+=original
+                            val barrier=root.resolve("process-death-ready.json")
+                            val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(60)
+                            while(!Files.exists(barrier)&&original.isAlive&&System.nanoTime()<deadline)Thread.sleep(50)
+                            assertTrue(Files.exists(barrier),"Restoration death boundary not reached; inspect $root")
+                            if(!canonicalNativeDeath)assertTrue(original.isAlive,"The parent must terminate its still-running original child")
+                            val ready=(StrictJson.decode(Files.readAllBytes(barrier)) as JObject).entries
+                            val saved=(StrictJson.decode(Files.readAllBytes(root.resolve("process-death-original.json"))) as JObject).entries
+                            val before=app.coordinationCapture(plannerToken,project)
+                            if(canonicalNativeDeath){
+                                assertTrue(original.waitFor(60,TimeUnit.SECONDS))
+                                assertEquals(0,original.exitValue(),Files.readString(root.resolve("process-0.stderr")))
+                                val reply=StrictJson.decode(original.inputStream.readNBytes(4097)) as JObject
+                                assertEquals(JBoolean(true),reply.entries.getValue("nativeServerRestarted"))
+                                assertTrue(Files.exists(root.resolve("native-reconnect-receipt.json")))
+                            }else{
+                                original.destroyForcibly()
+                                assertTrue(original.waitFor(10,TimeUnit.SECONDS));assertNotEquals(0,original.exitValue())
+                            }
+                            for(recovery in 1..2){
+                                val child=spawn(recovery);owned+=child
+                                val output=child.inputStream.readNBytes(4097)
+                                assertTrue(child.waitFor(45,TimeUnit.SECONDS))
+                                assertEquals(0,child.exitValue(),Files.readString(root.resolve("process-$recovery.stderr")))
+                                val receipt=(StrictJson.decode(output) as JObject).entries
+                                assertEquals(JBoolean(true),receipt.getValue("recovered"))
+                                for(key in listOf("assignmentId","sessionID","intentId","credentialId"))
+                                    assertEquals(saved.getValue(key),receipt.getValue(key))
+                                assertEquals(str("0"),receipt.getValue("executionGeneration"))
+                                assertEquals(0L,receipt.getValue("permissionEffects").long())
+                                assertEquals(0L,receipt.getValue("fixtureWakes").long())
+                                assertEquals(before.basis,app.coordinationCapture(plannerToken,project).basis)
+                            }
+                            val work=app.coordinationCapture(plannerToken,project).work
+                            val assignment=work.assignment(uuid(ready.getValue("assignmentId")))
+                            assertEquals(0L,assignment.executionGeneration);assertEquals("active",assignment.state)
+                            assertEquals("counter=0\n",Files.readString(source.resolve("counter.txt")))
+                            Files.write(root.resolve("process-death-parent-witness.json"),StrictJson.encode(obj(
+                                "boundary" to ready.getValue("boundary"),"originalChildExit" to num(original.exitValue()),
+                                "originalChildJoined" to JBoolean(true),"freshRecoveryProcesses" to num(2),
+                                "recoveryExitCodes" to JArray(listOf(num(0),num(0))),"canonicalHead" to str(before.basis.hex),
+                                "executionGeneration" to str("0"),"newPermissionEffects" to num(0),
+                                "nativeServiceSurvived" to JBoolean(!canonicalNativeDeath),"canonicalServiceSurvived" to JBoolean(true),
+                                "nativeServerDeathAndRestart" to JBoolean(canonicalNativeDeath),
+                                "promptContext" to str("fixture-only"))))
+                            println("CANONICAL_PROCESS_DEATH_EVIDENCE $root")
+                        }finally{
+                            owned.filter{it.isAlive}.forEach{it.destroyForcibly()}
+                            owned.forEach{assertTrue(it.waitFor(10,TimeUnit.SECONDS))}
+                        }
+                        return
+                    }
                     val process=ProcessBuilder(requireNotNull(System.getenv("WRITHELM_NODE")),"--max-old-space-size=128",script.toString()).redirectError(root.resolve("client.stderr").toFile()).start()
-                    process.outputStream.use { it.write(StrictJson.encode(obj(*cfg.entries.map { it.key to it.value }.toTypedArray(),"frontierStart" to JBoolean(frontierStart),"dependent" to JBoolean(dependent)),65536)) }
+                    process.outputStream.use { it.write(StrictJson.encode(obj(*cfg.entries.map { it.key to it.value }.toTypedArray(),"frontierStart" to JBoolean(frontierStart),"dependent" to JBoolean(dependent),
+                        "canonicalRecoveryRace" to JBoolean(canonicalRecoveryRace),
+                        "canonicalInterruption" to JBoolean(canonicalInterruption),
+                        "canonicalBindingRace" to JBoolean(canonicalBindingRace),
+                        "resultRevoke" to JBoolean(resultRevoke),
+                        "resultControl" to JBoolean(resultControl),
+                        "recoveryControlOrigin" to str("http://127.0.0.1:${recoveryControl?.address?.port?:1}")),65536)) }
                     val output=process.inputStream.readNBytes(4097);assertTrue(process.waitFor(120,TimeUnit.SECONDS))
                     if(dependent && process.exitValue()!=0) {
                         val state=requireNotNull(diagnosticState)
@@ -759,7 +1057,31 @@ class NativeWorkerPreparationJourneyTest {
                     assertEquals(JBoolean(true),result.getValue("passiveAndBound"));assertEquals(if(dependent)3L else if(start)1L else 0L,result.getValue("wakes").long())
                     actualAssignment=uuid(result.getValue("assignmentId"))
                     val a=app.coordinationCapture(plannerToken,project).work.assignment(actualAssignment!!)
-                    assertEquals(if(start)"active" else "bound",a.state);assertNotNull(a.binding);assertNotNull(a.delegationId)
+                    if(canonicalBindingRace){
+                        assertEquals(listOf("rebind-refused","revoke-binding"),ownerActions)
+                        assertEquals(0L,a.executionGeneration)
+                        println("CANONICAL_BINDING_RACE_EVIDENCE $root")
+                    }
+                    if(canonicalInterruption){
+                        val matrix=(StrictJson.decode(Files.readAllBytes(root.resolve("canonical-interruption-matrix.json"))) as JObject).entries
+                        assertEquals(0L,a.executionGeneration)
+                        assertEquals(7,(matrix.getValue("cases") as JArray).values.size)
+                        assertEquals(emptyList(),ownerActions)
+                        println("CANONICAL_INTERRUPTION_EVIDENCE $root")
+                    }
+                    if(canonicalRecoveryRace){
+                        assertEquals(if(System.getenv("WRITHELM_TEST_WORK_NARROWING")=="1")
+                            listOf("narrow-work-dispatch","restore-work-dispatch")
+                            else if(System.getenv("WRITHELM_TEST_NARROWING_RELEASE")=="1")
+                            listOf("narrow-read-only","restore-narrowed","revoke-credential")
+                            else listOf("withdraw","restore","revoke-credential"),ownerActions)
+                        assertEquals(0L,a.executionGeneration)
+                        val race=(StrictJson.decode(Files.readAllBytes(root.resolve(
+                            if(System.getenv("WRITHELM_TEST_WORK_NARROWING")=="1")"canonical-work-narrowing.json" else "canonical-recovery-race.json"))) as JObject).entries
+                        assertNotEquals(uuid(race.getValue("credentialId")),plannerKey)
+                        println("CANONICAL_RECOVERY_RACE_EVIDENCE $root")
+                    }
+                    assertEquals(if(System.getenv("WRITHELM_TEST_WORK_NARROWING")=="1")"stopping" else if(start)"active" else "bound",a.state);assertNotNull(a.binding);assertNotNull(a.delegationId)
                     if(dependent) {
                         val current=app.coordinationCapture(plannerToken,project).work
                         val child=current.records.values.mapNotNull { (it.payload as? WAssignmentsPayload)?.value }.single { it.task.taskId==secondTask.taskId }
@@ -784,7 +1106,7 @@ class NativeWorkerPreparationJourneyTest {
                         }
                     }
                     assertEquals("counter=0\n",Files.readString(source.resolve("counter.txt")))
-                    if(diff && holdRetention) {
+                    if(diff && holdRetention && !resultControl) {
                         assertTrue(app.coordinationCapture(plannerToken,project).work.records.values.none { it.payload is WResultsPayload })
                     } else if(diff) {
                         val resultId=uuid(result.getValue("resultId"));val work=app.coordinationCapture(plannerToken,project).work
@@ -808,7 +1130,7 @@ class NativeWorkerPreparationJourneyTest {
                             assertFailsWith<WorkFault> { app.candidateAssemblyInputs(plannerToken,project,f.controller,listOf(ref,ref)) }
                         }
                     }
-                }finally{runBlocking { adapter.mcp.close() };server.stop(0,5000);endpoint.close()}
+                 }finally{recoveryControl?.stop(0);runBlocking { adapter.mcp.close() };server.stop(0,5000);endpoint.close()}
             }
             if(planned) {
                 H1Application.open(storeRoot,storeId,options).use { app ->
@@ -816,7 +1138,7 @@ class NativeWorkerPreparationJourneyTest {
                     val attempt=(current.record(WorkFamily.DISPATCH_ATTEMPTS,WorkKey.Id(project,id(59504))).payload as WDispatchAttemptPayload).value
                     if(!frontier&&!conflict)assertEquals(actualAssignment,(attempt.reservation.operation as CReserveAssignmentOperation).value.assignmentId)
                     assertEquals(if(start)"active" else "bound",current.assignment(actualAssignment!!).state)
-                    if(diff && holdRetention) {
+                    if(diff && holdRetention && !resultControl) {
                         assertTrue(current.records.values.none { it.payload is WResultsPayload })
                     } else if(diff) {
                         val ref=requireNotNull(savedResult)
