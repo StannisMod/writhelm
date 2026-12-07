@@ -14,6 +14,7 @@ import { NativeCredentialRegistry } from "../src/native-credentials.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { LinuxGitWitness, type GitSnapshot } from "../src/linux-git-witness.js"
 import { NativePassiveWorkers } from "../src/native-passive-worker.js"
+import { receiverCreatePermissions } from "../src/native-initial.js"
 import { NativeResultRetention, NativeCandidateAssembly, NativeCandidateTests, runCandidateChecks, advanceCandidateDelivery } from "../src/native-result-retention.js"
 import { listenNativeTransport } from "../src/native-transport.js"
 
@@ -153,7 +154,7 @@ test("candidate objects preserve unrelated work and publication uses exact candi
   assert.equal(await checks.readyForReview(assembled,id(412)),true)
   assert.equal(await checks.readyForReview(candidate,id(412)),false)
 })
-async function fixture(){
+async function fixture(splitHost=false){
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
   const root=await fs.mkdtemp(path.join(base,"passive-")),source=path.join(root,"source"),parent=path.join(root,"areas")
   await fs.mkdir(source);await fs.mkdir(parent,{mode:0o700})
@@ -169,7 +170,7 @@ async function fixture(){
   const frame={assignmentJSON:JSON.stringify(assignment),intentJSON:JSON.stringify({family:"native-intents",key:assignment.payload.currentIntent,
     payload:{assignment:{assignmentId:id(8),generation:0},operation:"prepare",outcome:"pending",expectedSession:intended.nativeSessionId,expectedWorkspace:id(10)}}),
     taskJSON:JSON.stringify({family:"task-revisions",key,payload:{state:"executable",base:{code:[snapshot]}}}),
-    profileJSON:JSON.stringify({family:"profiles",key:profileKey,payload:{qualification:"unqualified",qualificationEvidence:[],model:{providerId:"MOCK",modelId:"no-call",variant:null}}}),
+    profileJSON:JSON.stringify({family:"profiles",key:profileKey,payload:{qualification:"unqualified",qualificationEvidence:[],model:{providerId:"MOCK",modelId:"no-call",variant:null},platform:"linux",permissions:[{tool:"read",action:"allow",scope:"workspace"}]}}),
     manifestJSON:JSON.stringify({family:"input-manifests",key:manifestKey})}
   let readable=true,lost=false,creates=0,sessions=0,startup:string|undefined
   const inventory:Array<{directory:string;strategy:string}>=[]
@@ -186,14 +187,47 @@ async function fixture(){
       return value
     },get:async({sessionID}:{sessionID:string})=>{const value=nativeSessions.get(sessionID);if(!value)throw {_tag:"SessionNotFoundError",sessionID,message:"MOCK missing receiver"};return value},
     context:async()=>[],inbox:{list:async()=>[]},active:async()=>({}),prompt:async()=>{throw Error("MODEL WAKE FORBIDDEN IN PASSIVE PREPARATION")}}} as unknown as OpenCodeClient
-  const registry={inspect:async()=>({scope:"controller",hostId:id(7),epoch:"a".repeat(64)}),
+  const connection={hostId:id(7),epoch:"b".repeat(64),originHostId:id(17),originSessionID:"ses_controller",
+    originEpoch:"a".repeat(64),assignmentReady:false}
+  const registry={inspect:async()=>({scope:"controller",sessionID:"ses_controller",hostId:splitHost?id(17):id(7),epoch:"a".repeat(64)}),
     preparationContext:async()=>{if(!readable)throw Error("MOCK current dispatch/read revoked");return frame}} as unknown as NativeCredentialRegistry
   const witness=new LinuxGitWitness({path:"/usr/bin/git",sha256:createHash("sha256").update(await fs.readFile("/usr/bin/git")).digest("hex")})
-  const preparer=new NativePassiveWorkers(native,registry,new LinuxNativeCustody(path.join(root,"custody"),[source,parent]),"ses_controller",
-    {sourceRoot:source,worktreeParent:parent,nativeProjectId:"native-project",repositoryId:id(20),controllerId:id(5),hostId:id(7),agents:{"executor-v1":"build","reviewer-v1":"plan"}},witness)
+  const custody=new LinuxNativeCustody(path.join(root,"custody"),[source,parent])
+  const config={sourceRoot:source,worktreeParent:parent,nativeProjectId:"native-project",repositoryId:id(20),controllerId:id(5),
+    hostId:id(7),agents:{"executor-v1":"build","reviewer-v1":"plan"}}
+  const preparer=new NativePassiveWorkers(native,registry,custody,"ses_controller",
+    {...config,...(splitHost?{splitHost:{originHostId:id(17),workerEpoch:connection.epoch,observe:async()=>({...connection})}}:{})},witness)
   return {root,source,parent,frame,snapshot,witness,preparer,nativeSessions,revoke:()=>{readable=false},
-    lose:()=>{lost=true},startup:(value:string)=>{startup=value},counts:()=>({creates,sessions})}
+    lose:()=>{lost=true},startup:(value:string)=>{startup=value},counts:()=>({creates,sessions}),
+    connection,legacy:()=>new NativePassiveWorkers(native,registry,custody,"ses_controller",config,witness)}
 }
+
+test("split-host passive preparation preserves the real primary origin separately from the executing host and legacy job bytes",async()=>{
+  const f=await fixture(true),signal=new AbortController().signal
+  f.lose();await assert.rejects(f.preparer.prepare(id(8),"0",signal))
+  assert.deepEqual(f.counts(),{creates:1,sessions:1})
+  await f.preparer.prepare(id(8),"0",signal)
+  const proof=await f.preparer.proof(id(8),"0");assert.equal(proof?.formatVersion,2)
+  const job=JSON.parse(proof!.preparationJSON),protocol=JSON.parse(proof!.protocolJSON!)
+  assert.equal(job.formatVersion,1,"The historical task/native job encoding is not reinterpreted")
+  assert.equal(job.epoch,"b".repeat(64));assert.equal(job.intendedExecution.nativeHostId,id(7))
+  assert.equal(protocol.originHostId,id(17));assert.equal(protocol.originSessionID,"ses_controller")
+  assert.equal(protocol.originEpoch,"a".repeat(64));assert.equal(protocol.workerHostId,id(7))
+  assert.equal(protocol.workerEpoch,job.epoch)
+  assert.equal(protocol.preparationDigest,createHash("sha256").update(proof!.preparationJSON).digest("hex"))
+  await assert.rejects(f.legacy().proof(id(8),"0"),"Legacy mode cannot adopt the split-host companion")
+  await f.preparer.prepare(id(8),"0",signal)
+  assert.deepEqual(f.counts(),{creates:1,sessions:1},"Original unknown create is reconciled, not repeated")
+})
+
+test("split-host wrong origin/current host refuses before native effects",async()=>{
+  for(const change of [{originSessionID:"ses_foreign"},{originHostId:id(7)},{epoch:"c".repeat(64)},
+    {originEpoch:"c".repeat(64)},{hostId:id(19)}]){
+    const f=await fixture(true);Object.assign(f.connection,change)
+    await assert.rejects(f.preparer.prepare(id(8),"0",new AbortController().signal))
+    assert.deepEqual(f.counts(),{creates:0,sessions:0})
+  }
+})
 
 test("original lost passive-session acknowledgement reconciles exact receiver without another create or wake",async()=>{
   const f=await fixture(),signal=new AbortController().signal
@@ -207,7 +241,7 @@ test("original lost passive-session acknowledgement reconciles exact receiver wi
   assert.equal(prepared.sessionID,"ses_passive_original")
   assert.deepEqual(f.counts(),{creates:1,sessions:1})
   const info=f.nativeSessions.get(prepared.sessionID)
-  assert.equal(info.parentID,undefined);assert.deepEqual(info.permissions,[{action:"*",resource:"*",effect:"deny"}])
+  assert.equal(info.parentID,undefined);assert.deepEqual(info.permissions,receiverCreatePermissions(JSON.parse(f.frame.profileJSON).payload,"executor-v1"))
   info.title="A human title change does not select another execution"
   assert.equal((await f.preparer.prepare(id(8),"0",signal)).observation,prepared.observation)
   info.model={providerID:"MOCK",id:"different"}

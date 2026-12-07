@@ -22,6 +22,7 @@ import { assertNativeContextPolicy } from "../src/native-context-policy.js"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { NativeSessionToolRouter } from "../src/native-runtime.js"
+import { NativeRuntimeReadHold } from "../src/native-runtime-client.js"
 import { registerAutomaticClientUI } from "../src/primary-tui.js"
 import {prepareKnowledgeDocument} from "../src/knowledge-preparation.js"
 import {contractBundleDigest,selectedContractSchemas} from "../src/contract-release.js"
@@ -497,17 +498,33 @@ test("shared runtime tools dispatch by session binding not the last registered p
     return {dispose:async()=>{transforms.delete(callback);rebuild()}}
   }}} as unknown as Plugin.Context
   const router=new NativeSessionToolRouter(ctx)
-  let ambiguous=false
+  let ambiguous=false,readHold=false,executed=0
   const a=router.context("ses_a",async sid=>sid==="ses_a"||sid==="ses_worker_a")
-  const b=router.context("ses_b",async sid=>sid==="ses_b"||ambiguous&&sid==="ses_a")
+  const b=router.context("ses_b",async sid=>{if(readHold)throw new NativeRuntimeReadHold(429);return sid==="ses_b"||ambiguous&&sid==="ses_a"})
   const definition=(owner:string)=>({name:"writhelm_work_command",description:"scoped command",options:{codemode:false},
-    input:{type:"object",properties:{}},execute:async(_:unknown,actual:any)=>({content:owner+":"+actual.sessionID})})
+    input:{type:"object",properties:{}},execute:async(_:unknown,actual:any)=>{executed++;return {content:owner+":"+actual.sessionID}}})
   const first=await a.tool.transform(editor=>editor.add(definition("project-a")))
   const captured=tools.get("writhelm_work_command")
   const second=await b.tool.transform(editor=>editor.add(definition("project-b")))
   assert.equal((await captured.execute({}, {sessionID:"ses_a"})).content,"project-a:ses_a")
   assert.equal((await captured.execute({}, {sessionID:"ses_b"})).content,"project-b:ses_b")
   assert.equal((await captured.execute({}, {sessionID:"ses_worker_a"})).content,"project-a:ses_worker_a")
+  const beforeHold=executed;readHold=true
+  const held=JSON.parse((await captured.execute({}, {sessionID:"ses_a"})).content)
+  assert.equal(held.phase,"native-tool-admission-held");assert.equal(held.httpStatus,429)
+  assert.equal(held.handlerDispatched,false);assert.equal(executed,beforeHold)
+  readHold=false
+  const attachedTools=new Map<string,any>()
+  const attachment=await router.attach({tool:{
+    transform:async(callback:any)=>{callback({add:(tool:any)=>attachedTools.set(tool.name,tool)})
+      return {dispose:async()=>{attachedTools.clear()}}},
+    reload:async()=>{},
+  }} as any)
+  assert.equal((await attachedTools.get("writhelm_work_command").execute({}, {sessionID:"ses_worker_a"})).content,
+    "project-a:ses_worker_a","A worker location must receive the original executable router")
+  await assert.rejects(attachedTools.get("writhelm_work_command").execute({}, {sessionID:"ses_unregistered"}))
+  await attachment.dispose()
+  assert.equal(attachedTools.size,0)
   await assert.rejects(captured.execute({}, {sessionID:"ses_unregistered"}))
   ambiguous=true;await assert.rejects(captured.execute({}, {sessionID:"ses_a"}));ambiguous=false
   await first.dispose()
@@ -521,7 +538,9 @@ test("automatic lifecycle enrolls distinct sessions before context and coalesces
   const hooks=new Map<string,(event:any)=>Promise<void>>(),queue:any[]=[]
   let wake:(()=>void)|undefined
   const emit=(sessionID:string)=>{queue.push({data:{sessionID}});wake?.()}
-  const sessions=new Map(["ses_first","ses_second","ses_failed"].map(sessionID=>[sessionID,{id:sessionID,location:{directory:work},permissions:[]}]))
+  const sessions=new Map<string,any>(["ses_first","ses_second","ses_failed"].map(sessionID=>[sessionID,{id:sessionID,location:{directory:work},permissions:primaryPermissionRules.map(rule=>({...rule}))}]))
+  sessions.set("ses_reserved",{id:"ses_reserved",location:{directory:work},permissions:primaryPermissionRules.map(rule=>({...rule})),
+    metadata:{writhelm:{kind:"passive-preparation-v1"}}})
   const hook=(domain:string)=>(name:string,callback:(event:any)=>Promise<void>)=>{
     hooks.set(domain+":"+name,callback);return Promise.resolve({dispose:async()=>{hooks.delete(domain+":"+name)}})
   }
@@ -537,6 +556,7 @@ test("automatic lifecycle enrolls distinct sessions before context and coalesces
   const entered=new Promise<void>(resolve=>{enter=resolve}),released=new Promise<void>(resolve=>{release=resolve})
   const enrollments:string[]=[],activations:string[]=[],closed:string[]=[]
   const toolAdmissions:Array<{sessionID:string;toolName:string|undefined}>=[]
+  let assignmentAttached=false
   const enrollment={openSession:async(sessionID:string)=>{
     enrollments.push(sessionID)
     return {sessionID,workRoot:work,projectId:id,controllerId:id,principalId:id,credentialId:id,token:"MOCK_SCOPED_SECRET_NOT_IN_CONTEXT"}
@@ -548,8 +568,17 @@ test("automatic lifecycle enrolls distinct sessions before context and coalesces
     return {sessionID:binding.sessionID,projectId:id,workRoot:work,role:"controller" as const,current:async()=>{},
       admitPrompt:async()=>{},admitContext:async()=>{},admitModel:async()=>{},admitTool:async(sessionID:string,toolName?:string)=>{toolAdmissions.push({sessionID,toolName})},admitGenerate:async()=>{},admitCompaction:async()=>{},
       close:async()=>{closed.push(binding.sessionID)}}
-  },async()=>undefined)
+  },async sessionID=>sessionID==="ses_reserved"&&assignmentAttached?{
+    sessionID,projectId:id,workRoot:work,role:"assignment" as const,current:async()=>{},
+    admitPrompt:async()=>{},admitContext:async()=>{},admitModel:async()=>{},admitTool:async()=>{},
+    admitGenerate:async()=>{},admitCompaction:async()=>{},close:async()=>{},
+  }:undefined)
   try {
+    await assert.rejects(governor.ensure("ses_reserved"))
+    assert.equal(enrollments.includes("ses_reserved"),false,"A not-yet-attached passive receiver cannot become a planner")
+    assignmentAttached=true
+    assert.equal((await governor.ensure("ses_reserved")).role,"assignment")
+    assert.equal(enrollments.includes("ses_reserved"),false,"Later exact role attachment must not enroll a worker as a planner")
     emit("ses_foreign_unavailable")
     emit("ses_first");await entered
     const first=hooks.get("session:prompt")!({sessionID:"ses_first",prompt:{text:"ordinary owner task"}})
@@ -620,7 +649,10 @@ async function fixture(withApproval=false,strictDisplay=false) {
   let readable=true,scope:"controller"|"assignment"="controller",binds=0,knowledgeReads=0
   const bound=new Set<string>()
   for(const sessionID of ["ses_primary","ses_competitor","ses_child"])
-    sessions.set(sessionID,{id:sessionID,location:{directory:work},parentID:sessionID==="ses_child"?"ses_primary":undefined,permissions:[]})
+    // Session permission invariant: governed sessions are created WITH the pre-start deny set
+    // (the W3 creation path passes it); the adapter never appends it after start.
+    sessions.set(sessionID,{id:sessionID,location:{directory:work},parentID:sessionID==="ses_child"?"ses_primary":undefined,
+      permissions:primaryPermissionRules.map(rule=>({...rule}))})
   const hook=(domain:string)=>(name:string,callback:(event:any)=>Promise<void>)=>{
     hooks.set(domain+":"+name,callback);return Promise.resolve({dispose:async()=>{hooks.delete(domain+":"+name)}})
   }
@@ -865,10 +897,15 @@ test("concurrent root selection has one durable winner; unknown direct model/too
     assert.equal(f.binds(),1)
     const winner=replies[0]!.status==="fulfilled"?"ses_primary":"ses_competitor"
     await assert.rejects(f.invoke("session:compaction",{sessionID:winner}))
-    // A stale permissive rule after a stored deny is normalized back to exactly one deny rule.
+    // Session permission invariant: the adapter never rewrites permissions post-start, so a stale
+    // permissive rule pushed after enrollment is NOT normalized away — it persists in session
+    // state while actual enforcement stays with the unchanged permission:evaluate policy layer.
     f.sessions.get(winner).permissions.push({action:"shell",resource:"*",effect:"allow"})
     await f.invoke("session:model.request",{sessionID:winner,kind:"primary"})
-    assert.deepEqual(f.sessions.get(winner).permissions.slice(-primaryPermissionRules.length),primaryPermissionRules)
+    assert.ok(f.sessions.get(winner).permissions.some((r:unknown)=>JSON.stringify(r)===JSON.stringify({action:"shell",resource:"*",effect:"allow"})),
+      "No post-start normalization write may occur")
+    const stale={sessionID:winner,action:"shell",effect:"allow",resources:["*"]}
+    await f.invoke("permission:evaluate",stale);assert.equal(stale.effect,"deny","The policy layer still denies the stale allow")
     const unrelated="ses_unrelated"
     f.sessions.set(unrelated,{id:unrelated,location:{directory:path.join(f.root,"unrelated")},permissions:[]})
     const other={sessionID:unrelated,system:[],tools:{shell:{}}}

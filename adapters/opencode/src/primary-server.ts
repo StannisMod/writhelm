@@ -9,6 +9,7 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { LinuxWorkRequestCustody } from "./connected-tools.js"
 import { NativeRuntimeClient, closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
 import { createNativeCredentialRegistry } from "./native-host-identity.js"
+import {startUnassignedWorkerHost} from "./native-worker-host.js"
 import { registerPrimaryGovernor, registerAutomaticPrimaryGovernor, type AutomaticSessionRuntime } from "./native-primary.js"
 import { startProtectedNativeRuntime, nativeRuntimeReference, nativeRuntimeForSession, NativeSessionToolRouter, loadCandidateDeliveryBootstrap } from "./native-runtime.js"
 import { AutomaticEnrollmentClient, provisionExecutionDeployment } from "./primary-bootstrap.js"
@@ -16,6 +17,7 @@ import { exactJSON } from "./strict-json.js"
 import { nativeContextAdmission } from "./native-context-reference.js"
 import { ClientAdmission } from "./primary-rpc.js"
 import { NativeSessionCreation, userSessionID } from "./native-session-creation.js"
+import { primaryPermissionRules } from "./primary-policy.js"
 import { ApprovalDelivery } from "./approval-delivery.js"
 import { NativePlannerActivity } from "./native-planner-progress.js"
 import {selectedContractSchemas} from "./contract-release.js"
@@ -36,6 +38,10 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
   if(!endpoint||endpoint.url!==cfg.nativeOrigin)nativeUnavailable()
   const native=OpenCode.make({baseUrl:endpoint.url,headers:Service.headers(endpoint)})
   const tools=new NativeSessionToolRouter(ctx)
+  const workerToolAttachments=new Map<string,Promise<{dispose():Promise<void>}>>()
+  const closeWorkerTools=async()=>{for(const attached of workerToolAttachments.values()){
+    try{await (await attached).dispose()}catch{/* failed attachment remains unavailable */}
+  }workerToolAttachments.clear()}
   const deliveryCustody=new LinuxNativeCustody(path.join(root,"approval-delivery"),[ctx.location.directory])
   await deliveryCustody.initialize()
   const approvalDelivery=new ApprovalDelivery(deliveryCustody)
@@ -100,10 +106,14 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
         await stage("native-runtime-requested")
         runtime=await startProtectedNativeRuntime(scoped,native,{root:selected.root,nativeOrigin:cfg.nativeOrigin,serviceOrigin:cfg.serviceOrigin,transportOrigin:selected.transportOrigin,
           storeId:cfg.storeId,projectId:binding.projectId,controllerId:binding.controllerId,hostId:selected.hostId,controllerSessionID:sessionID,ownerOrderRoot:root,
-          assignmentSessionIDs:[],serviceProof,transportProof,candidateDelivery:await loadCandidateDeliveryBootstrap(deployment,binding.workRoot),activationStage:stage})
+          assignmentSessionIDs:[],serviceProof,transportProof,candidateDelivery:await loadCandidateDeliveryBootstrap(deployment,binding.workRoot),
+          attachTools:target=>tools.attach(target),activationStage:stage})
         await stage("native-runtime-started")
-        const connected=await registry.connectRuntime(sessionID)
-        await stage(connected?"service-connected":"service-held")
+         const connected=await registry.connectRuntime(sessionID)
+         await stage(connected?"service-connected":"service-held")
+         // Worker reconstruction needs the actual primary transport AND the service's current
+         // connected-primary observation. Calling it during runtime construction is circular.
+         if(connected)await runtime.recoverWorkers()
       })
       await stage("governor-registered")
       await primary.selected(binding.sessionID,true)
@@ -126,6 +136,10 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
     if(!found)return undefined
     const ref=found.runtime,binding=await ref.registry.inspect(sessionID)
     if(binding?.scope!=="assignment")return undefined
+    if(!ref.attachTools)nativeUnavailable()
+    let attached=workerToolAttachments.get(found.root)
+    if(!attached){attached=ref.attachTools(ctx);workerToolAttachments.set(found.root,attached)}
+    await attached
     const identity=await ref.registry.sourceIdentity(sessionID)
     const current=async()=>{await ref.registry.sourceIdentity(sessionID)}
     const context=()=>nativeContextAdmission(found.root,ref.hostId,binding.workRoot)
@@ -145,8 +159,8 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
         // Session.NotFoundError; treating arbitrary exceptions as absence would be unsafe.
         try{return await native.session.get({sessionID})}
         catch(error){if(isSessionNotFoundError(error)&&error.sessionID===sessionID)return undefined;throw error}
-      },create:sessionID=>ctx.session.create({id:sessionID,location:{directory:ctx.location.directory}}),
-    })
+      },create:(sessionID,permissions)=>ctx.session.create({id:sessionID,location:{directory:ctx.location.directory},permissions}),
+    },primaryPermissionRules)
     await creation.initialize()
     const sessionInput=(input:unknown)=>{
       if(!input||typeof input!=="object"||Object.keys(input).join(",")!=="sessionID")nativeUnavailable()
@@ -178,14 +192,19 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
     // only exact retained chat requests, never arbitrary native history or a last-used directory.
     const recovering=creation.recover().then(sessions=>Promise.allSettled(sessions.map(session=>governor.ensure(session.id))))
     void recovering.catch(()=>{/* actual admission remains guarded by exact native/current checks */})
-    return async()=>{await admission.dispose();await creation.close();await recovering.catch(()=>{});await governor.close();tools.close()}
-  }catch(error){await governor.close();tools.close();throw error}
+    return async()=>{await admission.dispose();await creation.close();await recovering.catch(()=>{});await governor.close();await closeWorkerTools();tools.close()}
+  }catch(error){await governor.close();await closeWorkerTools();tools.close();throw error}
 }
 
 /** Real server entrypoint. Enabling the package without a trusted protected bootstrap refuses;
  * there is no GUI-only success followed by ordinary unrestricted coding. No ctx.options token,
  * discovery of the user's existing service, owner-profile import or synthetic ready task. */
 export default Plugin.define({id:"writhelm-opencode",async setup(ctx){
+  const workerRoot=process.env.WRITHELM_WORKER_ROOT
+  if(workerRoot!==undefined){
+    if(process.env.WRITHELM_PRIMARY_ROOT!==undefined)nativeUnavailable()
+    return startUnassignedWorkerHost(ctx,workerRoot)
+  }
   const root=process.env.WRITHELM_PRIMARY_ROOT
   if(process.platform!=="linux"||ctx.app.version!=="2.2.5"||!root||!path.isAbsolute(root)||await fs.realpath(root)!==root)nativeUnavailable()
   const workRoot=await fs.realpath(ctx.location.directory)

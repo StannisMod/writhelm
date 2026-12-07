@@ -418,6 +418,36 @@ internal class NativeResultRetentionFacts(private val delegate:H1RuntimeFacts,pr
 
 internal fun interface NativePreparationProofControl { fun preparationProof(assignment:UUID,generation:Long):JsonValue? }
 
+/** Session permission invariant: the exact permission set a passive receiver session is CREATED
+ * with is fully determined by the canonical profile record and the binding template before the
+ * native session exists; nothing widens or repairs it after start. The service recomputes that
+ * set from its own retained profile record and requires the retained native receiver info to
+ * match it exactly. An untranslatable profile rule refuses the whole computation (fail-close).
+ * Receivers created under the previous deny-all-only contract no longer bind (held at cutover). */
+internal fun receiverCreatePermissions(profileRecord:JsonValue,template:String?):JArray?{
+    val payload=(profileRecord as? JObject)?.entries?.get("payload") as? JObject ?:return null
+    if(payload.entries["platform"]?.string()!="linux")return null
+    val rules=payload.entries["permissions"] as? JArray ?:return null
+    val actions=mapOf("read" to "read","glob" to "glob","grep" to "grep","shell" to "shell","edit" to "edit","write" to "edit",
+        "patch" to "edit","execute" to "execute","question" to "question","subagent" to "subagent","external_directory" to "external_directory")
+    val out=ArrayList<JsonValue>(rules.list().size+8)
+    out.add(obj("action" to str("*"),"resource" to str("*"),"effect" to str("deny")))
+    for(rule in rules.list()){
+        val r=rule as? JObject ?:return null
+        val mapped=r.entries["tool"]?.string()?.let {actions[it]} ?:return null
+        val scope=r.entries["scope"]?.string();val effect=r.entries["action"]?.string()
+        if((scope!="workspace"&&scope!="*")||(effect!="allow"&&effect!="ask"&&effect!="deny"))return null
+        out.add(obj("action" to str(mapped),"resource" to str("*"),"effect" to str(effect)))
+    }
+    for(name in listOf("writhelm_work_contract","writhelm_work_read","writhelm_work_command","writhelm_schema"))
+        out.add(obj("action" to str(name),"resource" to str("*"),"effect" to str("allow")))
+    out.add(obj("action" to str("external_directory"),"resource" to str("*"),"effect" to str("deny")))
+    out.add(obj("action" to str("subagent"),"resource" to str("*"),"effect" to str("deny")))
+    if(template=="reviewer-v1")for(name in listOf("edit","shell","execute"))
+        out.add(obj("action" to str(name),"resource" to str("*"),"effect" to str("deny")))
+    return JArray(out)
+}
+
 /** Private retained passive preparation producer. No caller/model `prepared=true`, source path,
  * scope label or native status is accepted as authority. Current profile/enrollment/command policy
  * stays in ordinary H1 reduction. This produces no start, completion or writer-fencing fact. */
@@ -457,8 +487,10 @@ internal class NativePreparationFacts(private val delegate:H1RuntimeFacts,privat
         val n=StrictJson.decode(frame.getValue("nativeJSON").string().toByteArray(),JsonLimits(bytes=65536)).fields(
             "sessionID","directory","parentID","fork","revert","agent","model","permissions","metadata")
         workRequire(n.getValue("sessionID").string()==a.intendedExecution.nativeSessionId && n.getValue("directory")==job.getValue("directory") &&
-            n.getValue("parentID")===JNull && n.getValue("fork")===JNull && n.getValue("revert")===JNull && n.getValue("agent")==job.getValue("agent") &&
-            same(n.getValue("permissions"),JArray(listOf(obj("action" to str("*"),"resource" to str("*"),"effect" to str("deny"))))),WorkProblem.INVALID_BINDING)
+            n.getValue("parentID")===JNull && n.getValue("fork")===JNull && n.getValue("revert")===JNull && n.getValue("agent")==job.getValue("agent"),WorkProblem.INVALID_BINDING)
+        val createPermissions=receiverCreatePermissions(StrictJson.decode(job.getValue("profileJSON").string().toByteArray(),
+            JsonLimits(bytes=2*1024*1024,stringBytes=1024*1024)),a.intendedExecution.template)
+        workRequire(createPermissions!=null && same(n.getValue("permissions"),createPermissions),WorkProblem.INVALID_BINDING)
         val profile=(work.record(WorkFamily.PROFILES,a.profile).payload as WProfilesPayload).value
         val model=n.getValue("model") as? JObject ?: return null
         val m=model.fields(*(if("variant" in model.entries)arrayOf("providerID","id","variant")else arrayOf("providerID","id")))

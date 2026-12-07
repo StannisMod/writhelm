@@ -5,24 +5,43 @@ import { exactJSON } from "./strict-json.js"
 import path from "node:path"
 
 type Session=Readonly<{id:string;location:Readonly<{directory:string}>;parentID?:string|null;fork?:unknown;revert?:unknown}>
-type NativeCreation=Readonly<{observe:(sessionID:string)=>Promise<Session|undefined>;create:(sessionID:string)=>Promise<Session>}>
+type PermissionRule=Readonly<{action:string;resource:string;effect:"allow"|"ask"|"deny"}>
+type NativeCreation=Readonly<{observe:(sessionID:string)=>Promise<Session|undefined>;create:(sessionID:string,permissions:ReadonlyArray<PermissionRule>)=>Promise<Session>}>
 export const userSessionID=(value:unknown):value is string=>typeof value==="string"&&/^ses_[A-Za-z0-9_-]{1,128}$/.test(value)
 
 /** One immutable original creation per future chat, never a shared project/UI pending pointer.
  * A retained request with an absent native session is UNKNOWN, not permission to create again.
- * This journal records native effects only; current controller authority is checked separately. */
+ * This journal records native effects only; current controller authority is checked separately.
+ * Session permission invariant: the governed permission set is defined BEFORE start and passed
+ * at create; it is never appended or repaired after the session exists. Legacy formatVersion 1
+ * records (created without an explicit set) reconcile read-only and fail governed verification. */
 export class NativeSessionCreation {
   private readonly pending=new Map<string,Promise<Session>>()
   private closed=false
-  constructor(private readonly custody:LinuxNativeCustody,private readonly directory:string,private readonly native:NativeCreation){}
+  constructor(private readonly custody:LinuxNativeCustody,private readonly directory:string,private readonly native:NativeCreation,
+    private readonly permissions:ReadonlyArray<PermissionRule>){}
   async initialize(){
     await this.custody.initialize()
     for(const entry of await this.custody.scan("session-creation"))await this.record(entry.raw)
   }
   private async record(raw:string){
-    const record=closedObject(exactJSON(raw,nativeUnavailable),["formatVersion","sessionID","directory"])
-    if(record.formatVersion?.value!=="1"||!userSessionID(record.sessionID)||typeof record.directory!=="string"||
-      !path.isAbsolute(record.directory)||await this.custody.read("session-creation",record.sessionID)!==raw)nativeUnavailable()
+    const value=exactJSON(raw,nativeUnavailable)
+    if(!value||typeof value!=="object"||Array.isArray(value))nativeUnavailable()
+    const version=(value as {formatVersion?:unknown}).formatVersion
+    if(typeof version!=="object"||version===null||typeof (version as {value?:unknown}).value!=="string")nativeUnavailable()
+    if((version as {value:string}).value==="1"){
+      // Legacy pre-invariant creations carry no explicit set; they reconcile read-only and their
+      // sessions fail governed verification (held), never silently gaining a post-start policy.
+      const record=closedObject(value,["formatVersion","sessionID","directory"])
+      if(!userSessionID(record.sessionID)||typeof record.directory!=="string"||
+        !path.isAbsolute(record.directory)||await this.custody.read("session-creation",record.sessionID)!==raw)nativeUnavailable()
+      return {sessionID:record.sessionID,directory:record.directory}
+    }
+    const record=closedObject(value,["formatVersion","sessionID","directory","permissions"])
+    if((version as {value:string}).value!=="2"||!userSessionID(record.sessionID)||typeof record.directory!=="string"||
+      !path.isAbsolute(record.directory)||!Array.isArray(record.permissions)||
+      JSON.stringify(record.permissions)!==JSON.stringify(this.permissions)||
+      await this.custody.read("session-creation",record.sessionID)!==raw)nativeUnavailable()
     return {sessionID:record.sessionID,directory:record.directory}
   }
   create(sessionID:string):Promise<Session>{
@@ -55,7 +74,7 @@ export class NativeSessionCreation {
     return session
   }
   private async reconcile(sessionID:string):Promise<Session>{
-    const original=JSON.stringify({formatVersion:1,sessionID,directory:this.directory})
+    const original=JSON.stringify({formatVersion:2,sessionID,directory:this.directory,permissions:this.permissions})
     const retained=await this.custody.read("session-creation",sessionID)
     if(retained!==undefined){
       const record=await this.record(retained)
@@ -66,7 +85,9 @@ export class NativeSessionCreation {
     if(await this.native.observe(sessionID)!==undefined)nativeUnavailable()
     const won=await this.custody.retain("session-creation",sessionID,original)
     if(!won)return this.checked(sessionID,await this.native.observe(sessionID))
-    // Durable intent precedes the ONLY create. Lost replies keep it for read-only reconciliation.
-    return this.checked(sessionID,await this.native.create(sessionID))
+    // Durable intent precedes the ONLY create; the permission set is part of that intent and is
+    // applied at create, never appended afterwards. Lost replies keep it for read-only
+    // reconciliation.
+    return this.checked(sessionID,await this.native.create(sessionID,this.permissions))
   }
 }

@@ -131,7 +131,7 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
     }
     /** Read-only actual worker SDK/service observation. No instruction/permission writes, model
      * calls, synthetic tool context or test-owned readiness facts. */
-    fun awaitWorkerFixedContext(binding:LinuxTestClientEnrollment.Controller,session:String):JsonValue {
+    fun awaitWorkerFixedContext(binding:LinuxTestClientEnrollment.Controller,session:String,template:String):JsonValue {
         val code="""
             import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';
             const {OpenCode}=await import('@opencode/client');const {Service}=await import('@opencode/client/service');
@@ -139,7 +139,8 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
             const {LinuxWorkRequestCustody}=await import(process.argv[2]);
             const {NativeRuntimeClient}=await import(process.argv[3]);
             const {createNativeCredentialRegistry}=await import(process.argv[4]);
-            const p=JSON.parse(fs.readFileSync(0,'utf8')),sid=process.argv[5],origin=process.argv[6];
+            const {receiverCreatePermissions}=await import(new URL('native-initial.js',process.argv[1]).href);
+            const p=JSON.parse(fs.readFileSync(0,'utf8')),sid=process.argv[5],origin=process.argv[6],template=process.argv[7];
             const endpoint=await Service.discover({file:path.join(p.root,'native-profile/state/opencode/service.json'),version:'2.2.5'});
             assert.ok(endpoint);const native=OpenCode.make({baseUrl:endpoint.url,headers:Service.headers(endpoint)});
             const custody=new LinuxNativeCustody(path.join(p.root,'native'),[p.workRoot]);
@@ -161,10 +162,18 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                   const receipt=JSON.parse(receiptRaw);
                   assert.equal(receipt.sessionID,sid);assert.equal(receipt.bindingJSON,frame.bindingJSON);
                   assert.equal(receipt.packetDigest,crypto.createHash('sha256').update(frame.packet).digest('hex'));
-                  assert.deepEqual(JSON.parse(receipt.permissionsJSON),[{action:'*',resource:'*',effect:'deny'}]);
+                  // Session permission invariant: the delivery receipt carries the exact create-time
+                  // receiver set (computed from the same service profile record and assignment
+                  // template), and the live session still holds it unchanged — never a post-start
+                  // deny-all append or any later permission rewrite.
+                  const expectedPermissions=receiverCreatePermissions(JSON.parse(frame.profileRecordJSON).payload,template);
+                  assert.deepEqual(JSON.parse(receipt.permissionsJSON),expectedPermissions);
+                  const live=await native.session.get({sessionID:sid});
+                  assert.deepEqual(live.permissions,expectedPermissions);
                   assert.equal(receipt.cost,0);assert.equal(receipt.contextCount,0);assert.equal(receipt.executionGranted,false);
                   found={passed:true,entries:actual.length,scope:mapped.scope,hostId:mapped.hostId,
                     assignmentId:mapped.assignmentId,executionGranted:false,receiverCost:receipt.cost,
+                    createPermissionsRetained:true,
                     evidence:'actual passive packet-delivery observation; not a claim that the receiver is still unstarted'};
                   break;
                 }
@@ -180,7 +189,7 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         val actor=ProcessBuilder(node.toString(),"--input-type=module","-e",code,
             src.resolve("native-runtime-custody.js").toUri().toString(),src.resolve("connected-tools.js").toUri().toString(),
             src.resolve("native-runtime-client.js").toUri().toString(),src.resolve("native-host-identity.js").toUri().toString(),
-            session,serviceOrigin).directory(build.parent.toFile())
+            session,serviceOrigin,template).directory(build.parent.toFile())
             .redirectOutput(output.toFile()).redirectError(root.resolve("worker-fixed-context-observation.log").toFile())
             .apply {environment().clear();environment().putAll(env)}.start()
         try{
@@ -367,7 +376,7 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         for((file,type,methods) in listOf(
             Triple("native-worker-preparation.js","NativeWorkerPreparation",listOf("execute","assignment")),
             Triple("native-passive-worker.js","NativePassiveWorkers",listOf("prepare")),
-            Triple("native-initial.js","NativeInitialAdapter",listOf("admission","admitContext")),
+            Triple("native-initial.js","NativeInitialAdapter",listOf("admission","admitContext","restore","release","prepare")),
             Triple("native-context-source.js","NativeContextSources",listOf("captureContext","read","currentScope")),
             Triple("native-project-checks.js","NativeProjectChecks",listOf("runObserved")),
             Triple("native-planner-progress.js","NativePlannerProgress",listOf("observe")),
@@ -381,7 +390,9 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                   $type.prototype[name]=async function(...args){
                     const fs=await import('node:fs/promises'),began=Date.now();
                     const record=phase=>fs.appendFile(${StrictJson.encode(str(root.resolve("native-boundary-diagnostics.jsonl").toString())).decodeToString()},
-                      JSON.stringify({boundary:'$type.'+name,phase,time:Date.now(),elapsedMillis:Date.now()-began})+'\n',{mode:0o600});
+                      JSON.stringify({boundary:'$type.'+name,phase,time:Date.now(),elapsedMillis:Date.now()-began,
+                        target:name==='admission'?undefined:(typeof args[0]==='string'?args[0].slice(0,64):
+                          (args[0]&&typeof args[0]==='object'&&args[0].assignmentId?String(args[0].assignmentId).slice(0,64):undefined))})+'\n',{mode:0o600});
                     await record('entered');
                     try{const value=await original.apply(this,args);await record('returned:'+String(value?.phase??''));return value}
                     catch(error){
@@ -392,6 +403,7 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                       }
                       await fs.appendFile(${StrictJson.encode(str(root.resolve("native-boundary-diagnostics.jsonl").toString())).decodeToString()},
                         JSON.stringify({boundary:'$type.'+name,time:Date.now(),elapsedMillis:Date.now()-began,
+                          errorMessage:String(error&&error.message||error).slice(0,400),
                           messageShapes:name==='captureContext'?args[1]?.messages?.map(m=>({role:m.role,hasId:typeof m.id==='string',parts:m.content?.map(p=>({type:p.type,hasId:typeof p.id==='string',systemIndex:args[1]?.system?.findIndex(s=>s===p.text)}))})):undefined,
                           frames:error instanceof Error?error.stack?.split('\n').filter(s=>/^\s+at /.test(s)&&!s.includes('http')).slice(0,12):[]})+'\n',{mode:0o600});
                       throw error;
@@ -541,9 +553,15 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         """.trimIndent())
         provisionClient()
         bindServiceStack()
-        val creation=if(scriptedProvider==null)obj("location" to obj("directory" to str(workspace.toString())))else
+        // Session permission invariant: the governed planner session carries its deny rules in the
+        // creation request itself (the same pre-start set the adapter's own creation path passes);
+        // the adapter never appends or repairs permissions after start.
+        val governedPermissions=JArray(listOf("shell","edit","subagent","execute","external_directory").map{action->
+            obj("action" to str(action),"resource" to str("*"),"effect" to str("deny"))})
+        val creation=if(scriptedProvider==null)obj("location" to obj("directory" to str(workspace.toString())),"permissions" to governedPermissions)else
             obj("location" to obj("directory" to str(workspace.toString())),"title" to str("Finite Writhelm scripted protocol"),
-                "agent" to str("build"),"model" to obj("providerID" to str("writhelm-scripted"),"id" to str("offline")))
+                "agent" to str("build"),"model" to obj("providerID" to str("writhelm-scripted"),"id" to str("offline")),
+                "permissions" to governedPermissions)
         val created=request("POST","/api/session",creation) as JObject
         return (created.entries.getValue("data") as JObject).entries.getValue("id").string()
     }

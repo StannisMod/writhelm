@@ -14,14 +14,18 @@ import type { AutomaticEnrollmentClient, AutomaticSessionEnrollment } from "./pr
 import type { ApprovalDelivery } from "./approval-delivery.js"
 import { ModelReads, ModelReadFault, modelReadInput } from "./model-read.js"
 import type { NativePlannerActivity } from "./native-planner-progress.js"
-import {ModelKnowledge} from "./model-knowledge.js"
+import {ModelKnowledge,ReviewPreparationHold} from "./model-knowledge.js"
 import {selectReviewDisplay} from "./review-display.js"
 import type {ReviewDisplayCustody} from "./review-display-custody.js"
 import {knowledgeProtocol,operationSchema,validateModelContract,typedKnowledgeReadInput,typedReadInput,modelContractHelp} from "./model-contracts.js"
 
-export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_command", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_checks", "writhelm_prepare_dispatch", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
+export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_command", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_checks", "writhelm_prepare_dispatch", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_prepare_review_inputs", "writhelm_resume_review_inputs", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
 primaryTools.add("writhelm_work_contract")
+primaryTools.add("writhelm_resume_task")
+primaryTools.add("writhelm_recovery_status")
 export const primaryInstructions = `You are the Writhelm primary PLANNER, not a coding executor.
+Use writhelm_recovery_status for this chat's operational holds and original continuation selector.
+Its observations grant no rights; never resolve UNKNOWN by resetting markers or blindly resending.
 The owner's ordinary message is the objective, not an executable implementation contract. First read applicable canonical knowledge and existing tasks. Clarify consequential missing requirements, intended users, scope, constraints and acceptance; do not invent a stack or prototype merely to start coding. Ask only questions that materially affect the work.
 Preserve the originating owner's project objective. Bounded diagnostic, authoring and harness-repair instructions are subordinate operations, not replacement product goals. Do not ask the owner to choose between their product and its review/tooling interface unless they explicitly changed the objective. Operation-specific limits do not erase the parent objective or grant execution authority.
 New product/design meaning requires an exact canonical proposal and structured owner approval through the Writhelm native review panel. Explain the decision and surface its exact review reference. Chat assent, model output, a ready flag or a passing test is NOT that approval. Do not ask the owner to approve every ordinary technical step or delegation.
@@ -35,6 +39,7 @@ After settled feedback use writhelm_request_review.followup with the predecessor
 Create separately versioned task contracts through the service: objective, exact inputs/approved design, read/write/decision scope, constraints, dependencies, acceptance, escalation, expected output and execution/verification profiles. Keep unresolved work draft. Select work operation contracts with writhelm_work_contract to load the exact typed fields into this chat's next tool call; no Kotlin source reads required. Supply Int64 counters as decimal strings, not rounded JSON numbers. Service refusals are blockers, never permission to use shell or edit canonical Git.
 Prepare the ordinary project with writhelm_prepare_project: it observes the clean source and actual available native model, creates an unqualified canonical settings profile and reports separate deployment readiness. Never ask the owner to extract hashes, profile.json or manual bootstrap. Dirty/untracked source is an explicit input-selection hold, never permission to stage/commit or ignore their files. Retry identical intentId; changed bases/settings require a new explicit preparation selection, not mutation of assigned inputs.
 Use writhelm_prepare_task to bind complete selected approved request packets, applicability, exact code/knowledge base, verification plan and mandatory inputs, and publish its discoverable task head. Supply every applicable requirement/norm approval request, not merely a convenient subset; assessmentRationale states your actual semantic applicability/closure assessment, not a machine proof. Finalize an existing draft using its taskId and a new revision rather than minting a duplicate task. list_work_records also lists task-revisions (including retained drafts without heads) and profiles by exact selectors. Keep genuinely unresolved design work draft.
+Fresh tasks use verificationProfile=contract-coverage-v1. Each criterion names its own exact approvalRequestId/clauseId selectors and finite cases: stable case ID, scenario, independently contract-derived expected outcome, test/check ID, method, actual evidence boundary and required stage. Give an explicit laterStageReason outside acceptance. Classify every other selected clause as contextualClauses with its reason; required reading is not criterion coverage. Shared cases are allowed only with identical definitions, not conflicting or blanket mappings. Define reviewScope including baseline/unchanged and changed test adequacy, and acceptanceRationale for the planner's exact-result decision. These are planned obligations, not executed evidence. Missing/unapproved/ambiguous mappings hold preparation. Use writhelm_resume_task only to recover an already retained original; historical tasks are not retroactively certified by the new profile.
 Use writhelm_prepare_checks to select fixed trusted recipes within the agreed technical design; missing tests in a new empty project are expected until implementation creates them. Recipes run no checks and install no dependencies during preparation. Never invent command argv or treat an empty passing runner as test coverage. Material stack/design choices still require exact owner approval. An unsupported check recipe holds affected verification, not all safe planning/preparation. Historical campaigns or qualified=true are not per-task readiness. Only after the exact graph is prepared ask for native launch-order selection.
 Before implementation launch, complete required exact contract approval, show a concise dependency graph, and propose the exact dispatch plan with writhelm_request_launch_order. Ask the owner to choose in the native launch-order panel. A proposal or contract approval is NOT launch authorization. Empty edges permit all independently ready work; explicit owner ordering edges wait for prior launch, not completion/acceptance. A changed exact plan/task needs a new choice. Never submit an owner choice yourself.
 Use writhelm_prepare_dispatch with the prepared task intent IDs and bounded check IDs to record that exact graph first. It generates service-bound resource/preparation/start identities without reserving or launching work. Declare safeRepeat honestly for each check; unknown effects never become permission to rerun. Missing verificationConfigured is a visible later verification hold, not permission to invent a command or waive tests.
@@ -43,6 +48,8 @@ Project mutation belongs to exact service-bound execution, never unrestricted ed
 Use writhelm_prepare_worker for the ready-task reservation/passive-receiver/enrollment/bind sequence, not hand-written native IDs or a generic subagent. Its binding-confirmed phase is NOT active execution or evidence that a model started. Retain preparationId and exact selection for recovery. If preparation is held, resolve its actual blocker without inventing a profile qualification or bypassing the service.
 After recording a canonical dispatch plan through the service, activate that exact plan with writhelm_activate_dispatch. This is an internal planning step, not a user button or mode switch. The client reconciles the retained plan automatically after restart; activation does not override task, authority or qualification checks. Never invent another plan identity to bypass an uncertain original effect.
 Once the service has selected every required implementation result, use writhelm_activate_candidate with the exact dispatch-plan reference to run assembly and its complete mandatory check plan. A waiting result is not completion; unsupported checks hold. Ready-for-review is not semantic review, acceptance or integration. Do not substitute your own review for the separate qualified non-author reviewer.
+When independent producer inputs require a composed review basis, use writhelm_prepare_review_inputs for the exact plan/assembly/check plan and supply your actual attributed compatibility rationale for ALL selected producers. The new basis preserves every producer's exact inputs and provenance. Different IDs are not a conflict, equal hashes are not semantic proof. Missing or uncertain compatibility is a hold/escalation, not permission to invent a rationale. Recording the assessment is not review, acceptance, launch approval or integration.
+After an uncertain composed-input publication or restart, use writhelm_resume_review_inputs with the original plan/assembly/check IDs. It recovers your retained original judgment and bytes under current authority; never reauthor a rationale, change the selection or create new keys to escape an unknown outcome.
 Use writhelm_project_checks to discover trusted project test/build/lint check IDs. A planned project-check-v1 command has exactly the selected approved ID as its second element, never arbitrary argv. Missing profile/check support holds project verification; a hash check alone is not test/build/lint coverage.
 After required candidate checks, the client automatically derives and creates the canonical whole-candidate reviewer task/verification plan/input manifest from the complete selected requirements, prepares a fresh reviewer-v1 delegation, and requests its service ticket/held start. No manual reviewer task or bootstrap is required. Conflicting bases/profiles, oversized obligations or missing qualification hold instead of guessing. The service, not a supplied principal ID, establishes independence. Use writhelm_start_candidate_review only for explicit recovery of an exact existing service-bound reviewer; retry its original identity after uncertainty. The reviewer publishes its canonical verification report through Writhelm and the delivery loop discovers it automatically. A retained ticket or successful start is not a completed review or integration authority.
 Only then use writhelm_start_worker with the returned exact assignment selector and binding. It uses a retained normal prompt, not a synthetic continuation. Active admission is not produced/verified/accepted work or writer completion. Keep startId for original-effect reconciliation; a lost reply is never permission to start a second worker.
@@ -51,6 +58,7 @@ Default delivery loop: planner -> bounded executor -> planner bearing-point cont
 Before execution, plan a bounded coherent umbrella task/MR, exact related result/contract coverage, consumer readiness and its independent gate before acceptance/integration. Keep child work produced/checked/committed while that gate is pending; do not mark it accepted or DONE to unlock consumers. A fresh-context non-author reviewer assesses the whole exact selected MR diff against requirements. A groupId or an umbrella report is not automatic evidence for every child gate. Do not postpone, remove or weaken any existing prescribed earlier independent gate without its authorized decision.
 After review findings and fixes, retain justified unaffected evidence and assess changed significant inputs/deltas instead of automatically restarting full review or appointing another reviewer. A reviewer need not be replaced merely for reporting findings, but it must remain non-author and any reassessment must bind the new exact subject under the actual assignment/freshness rules. Never silently retarget an immutable review or relabel an old pass for changed bytes. No recursive review-of-reviews ritual.
 Track canonical progress/checkpoints/blockers, check consequential review findings and evidence applicability, accept only the exact conforming result after its prescribed gates and integrate only to the authorized target. Do not self-verify, invent evidence or waive gates. Proposed, approved, implemented, verified, accepted and integrated are distinct.
+Worker delivery must identify exact produced bytes, actual checks/run outcomes and covered/uncovered planned cases. Independent review must assess implementation AND test adequacy: contract-derived oracle provenance, ordinary/boundary/negative scenarios, omitted obligations, relevant baseline/unchanged tests, actual boundary and applicability of evidence. Before explicit accept-result reconcile every applicable criterion/case with evidence and review findings/limits; hold missing mandatory coverage. A green runner, report existence or references alone do not establish conformance. Do not add a recursive reviewer merely to satisfy this procedure.
 Retain original requests after uncertain replies. Never retry a native/model effect with a new identity. Preserve pending decisions and uncertainty across context replacement. Use native task-shaped compaction/restoration only; generic summary is not authority.
 The available Writhelm tools contain no owner credential. Never seek profile.json, provider secrets or privileged filesystem access. Tool restrictions are enforced independently of these instructions.`
 
@@ -97,6 +105,18 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     if(kind==="assignment")return "assignment" as const // existing exact assignment bridge owns admission
     if(info.location.directory!==workRoot||info.revert)nativeUnavailable()
     let raw=await custody.read("primary-controller",config.controllerId)
+    if(enroll){
+      // Session permission invariant (enrollment gate, BEFORE any durable selection): the
+      // governed deny rules must already be part of the session's pre-start set (W3 creation
+      // passes them; the governed config defines the same rules). The adapter never appends or
+      // repairs permissions after start — a session without them is an ungoverned start and its
+      // enrollment is refused, exactly like existing unmanaged history. Later selections never
+      // touch permissions: an owner restriction persists and ordinary enforcement stays with the
+      // unchanged permission:evaluate/config policy layers.
+      const governed=await ctx.session.get({sessionID})
+      if(JSON.stringify(governed.permissions?.slice(-primaryPermissionRules.length))!==JSON.stringify(primaryPermissionRules))
+        throw new Error("Session lacks the governed pre-start permission policy; start a fresh governed session")
+    }
     if(raw===undefined){
       if(!enroll||info.parentID)nativeUnavailable()
       if((await ctx.session.context({sessionID})).length)throw new Error("Existing unmanaged history cannot silently become an authorized primary; start a fresh governed session")
@@ -116,13 +136,6 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     const current=await registry.sourceIdentity(sessionID)
     if(current.scope!=="controller"||current.projectId!==config.projectId||current.controllerId!==config.controllerId)nativeUnavailable()
     if(enroll)await config.activationStage?.("controller-authority-verified")
-    // Persist native deny rules too: changing the visible agent or capturing an old tool snapshot
-    // cannot turn the primary into a build executor. Custom Writhelm calls use their own current
-    // service policy; no project/OS permission is needed for their fixed protected routes.
-    if(JSON.stringify(info.permissions?.slice(-primaryPermissionRules.length))!==JSON.stringify(primaryPermissionRules)){
-      const previous=(info.permissions??[]).filter(rule=>!primaryPermissionRules.some(required=>JSON.stringify(required)===JSON.stringify(rule)))
-      await ctx.session.update({sessionID,permissions:[...previous,...primaryPermissionRules]})
-    }
     if(onBound){connected??=onBound(sessionID);await connected}
     return "controller" as const
   }
@@ -171,10 +184,16 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
         reference:`writhelm-review/v1/${ref.project}/${ref.requestId}/${ref.requestDigest}/${ref.packetDigest}`,readiness}
     return {...await config.approvalDelivery.request(actual.sessionID,ref),readiness}
   }
-  const sendKnowledge=async(raw:string,actual:Parameters<NativeCredentialRegistry["planningKnowledgeChannel"]>[0])=>{
+  const sendKnowledge=async(raw:string,actual:Parameters<NativeCredentialRegistry["planningKnowledgeChannel"]>[0],typedAuthoring=false)=>{
     const command=exactJSON(raw,nativeUnavailable)
     if(!planningKnowledgeCommands.has(command.operation)||command.projectId!==config.projectId)nativeUnavailable()
     const channel=await registry.planningKnowledgeChannel(actual)
+    if(["request_approval","submit_review"].includes(command.operation)){
+      const retained=await channel.originalReview?.(command.requestKey)
+      if(retained===undefined&&(!typedAuthoring||command.operation!=="submit_review"||command.payload.requireReady!==true))
+        throw new ReviewPreparationHold("READY_REVIEW_REQUIRED",
+          "New reviews must use writhelm_request_review with complete exact targets, normative context and interface-language presentation. Raw legacy commands are recovery-only.")
+    }
     let original=raw
     const activity=config.plannerActivity?.(actual.sessionID)
     const result=await channel.send("commands",raw,actual.signal,activity?async retained=>{
@@ -290,7 +309,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
                phase="knowledge-channel"
                const channel=await registry.planningKnowledgeChannel(actual)
                phase="authoring-preparation"
-               const send=async(raw:string)=>{phase="command-admission";return sendKnowledge(raw,actual)}
+                const send=async(raw:string)=>{phase="command-admission";return sendKnowledge(raw,actual,true)}
                return await (operation==="propose_document"
                  ?modelKnowledge.propose(input,channel,actual.sessionID,actual.signal,send)
                   :modelKnowledge.review(input,channel,actual.sessionID,actual.signal,send,
@@ -376,6 +395,9 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
       current=(async()=>{
         const info=await ctx.session.get({sessionID})
         if(info.id!==sessionID||info.parentID||info.fork||info.revert)nativeUnavailable()
+        // A passive receiver can precede delegation/binding. Missing operational role attachment
+        // must hold, never turn that reserved worker into another chat-bound planner.
+        if((info.metadata?.writhelm as {kind?:unknown}|undefined)?.kind==="passive-preparation-v1")nativeUnavailable()
         const original=contextJSON({formatVersion:1,sessionID,directory:location,nativeProjectId:ctx.location.project.id})
         const retained=await custody.read("automatic-session",sessionID)
         if(retained!==undefined){
@@ -400,9 +422,10 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
         if(closed||runtime.role!=="controller"||runtime.sessionID!==sessionID||runtime.projectId!==binding.projectId||runtime.workRoot!==binding.workRoot)nativeUnavailable()
         const latest=await ctx.session.get({sessionID})
         if(latest.location.directory!==ctx.location.directory||latest.parentID||latest.fork||latest.revert)nativeUnavailable()
-        const permissions=latest.permissions??[]
-        if(JSON.stringify(permissions.slice(-primaryPermissionRules.length))!==JSON.stringify(primaryPermissionRules))
-          await ctx.session.update({sessionID,permissions:[...permissions,...primaryPermissionRules]})
+        // Session permission invariant: no post-start permission append. The governed creation
+        // path (W3) defines the deny rules before start; any other session is held, not repaired.
+        if(JSON.stringify((latest.permissions??[]).slice(-primaryPermissionRules.length))!==JSON.stringify(primaryPermissionRules))
+          throw new Error("Session lacks the governed pre-start permission policy; start a fresh governed session")
         await runtime.current()
         return runtime
       })()
@@ -437,7 +460,11 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
     registrations.push(await ctx.session.hook("generate",async event=>{if(await belongs(event.sessionID))await (await ensure(event.sessionID)).admitGenerate(event)}))
     registrations.push(await ctx.session.hook("compaction",async event=>{if(await belongs(event.sessionID))await (await ensure(event.sessionID)).admitCompaction(event)}))
     registrations.push(await ctx.session.hook("title",async event=>{
-      if(await belongs(event.sessionID)&& (await ensure(event.sessionID)).role==="controller")event.result="Writhelm — governed planning"
+      if(await belongs(event.sessionID)){
+        const runtime=await ensure(event.sessionID)
+        event.result=runtime.role==="controller"?"Writhelm — governed planning":
+          (await ctx.session.get({sessionID:event.sessionID})).title??"Writhelm — bounded assignment"
+      }
     }))
     registrations.push(await ctx.tool.hook("execute.before",async event=>{
       if(!await belongs(event.sessionID))return

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Actual custody + pinned hook shapes; native/model/service behavior is explicit MOCK.
+// Actual custody + pinned hook shapes; authority/prompt/context are explicit MOCK ports.
+// Opt-in isolated integration case uses real pinned native permissions and instruction storage.
 import test from "node:test"
 import assert from "node:assert/strict"
 import * as fs from "node:fs/promises"
 import path from "node:path"
-import { createHash } from "node:crypto"
+import { createHash,randomUUID } from "node:crypto"
+import { OpenCode } from "@opencode/client"
+import { Service } from "@opencode/client/service"
 import type { Plugin } from "@opencode/plugin"
 import type { OpenCodeClient } from "@opencode/client"
 import { NativeCredentialRegistry } from "../src/native-credentials.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
-import { NativeInitialAdapter } from "../src/native-initial.js"
+import { NativeInitialAdapter, receiverCreatePermissions } from "../src/native-initial.js"
 import { NativeWorkerPreparation, NativeDispatchFrontier } from "../src/native-worker-preparation.js"
 import { NativeInitialStart } from "../src/native-initial-start.js"
 import { contextJSON } from "../src/native-context-codec.js"
@@ -18,13 +21,13 @@ import { createServer } from "node:net"
 import { provisionExecutionDeployment } from "../src/primary-bootstrap.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
-async function fixture(template="executor-v1"){
+async function fixture(template="executor-v1",serviceRechecksAccess=false,armBeforeDispatch=false,assignedReceiver=false,nativePermissionClient?:OpenCodeClient,legacyDenyAll=false){
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
   const root=await fs.mkdtemp(path.join(base,"initial-")),work=path.join(root,"work");await fs.mkdir(work)
   const hooks=new Map<string,(e:any)=>Promise<void>>(),instructions:Array<{key:string;value:string}>=[],messages:any[]=[]
   const binding={family:"assignment-bindings",key:{projectId:id(1),assignmentId:id(2),generation:0},digest:"a".repeat(64)}
   const envelope={formatVersion:1,kind:"initial-start",projectId:id(1),assignmentId:id(2),executionGeneration:"0",binding,
-    intentId:id(3),correlationId:id(4),nativeHostId:id(5),nativeSessionId:"ses_initial_worker",messageId:"msg_initial_original",text:"Begin exact bounded task",
+    intentId:id(3),correlationId:id(4),nativeHostId:id(5),nativeSessionId:nativePermissionClient?"ses_initial_"+randomUUID().replaceAll("-",""):"ses_initial_worker",messageId:"msg_initial_original",text:"Begin exact bounded task",
     metadata:{nativeIntentId:id(3),assignmentId:id(2),executionGeneration:"0"},delivery:"queue",resume:true}
   const raw=contextJSON(envelope),packet=contextJSON([{key:"writhelm-task",value:"EXACT pinned contract, no summary substitution"},
     {key:"writhelm-record-binding",value:contextJSON({family:"assignment-bindings",key:binding.key,payload:{intendedExecution:{template}}})}].sort((a,b)=>a.key.localeCompare(b.key)))
@@ -33,16 +36,28 @@ async function fixture(template="executor-v1"){
     platform:"linux",qualification:"unqualified",contextTokens:8192,outputReserveTokens:512,toolReserveTokens:512,compactionReserveTokens:512,
     compactionPolicyId:"explicit-test-foreground",requestAccountingProfileId:"test-no-call",executionAssurance:"E-COOP-1",
     effort:"bounded",route:"no-call",permissions:[{tool:"read",action:"allow",scope:"workspace"}]}}
-  let active=false,dispatch=true,wakes=0,lost=false,suppressBoundary=false,epoch="b".repeat(64),permissions:any[]=[{action:"*",resource:"*",effect:"deny"}],boundary:Promise<void>|undefined
-  let permissionUpdates=0,losePermissionReply=false,failPermissionBefore=false,policyReady=true,blockedFrame:Promise<void>|undefined,frameEntered:()=>void=()=>{}
+  // Session permission invariant (v3): the receiver's FINAL set is computed here — exactly as the
+  // production passive create does — and applied at session create. legacyDenyAll simulates a
+  // pre-v3 session that must fail closed and never be upgraded post-start.
+  const createdPermissions=receiverCreatePermissions(profile.payload,template)
+  let active=false,dispatch=!assignedReceiver,pending=true,wakes=0,lost=false,suppressBoundary=false,epoch="b".repeat(64),
+    permissions:any[]=legacyDenyAll?[{action:"*",resource:"*",effect:"deny"}]:structuredClone(createdPermissions),boundary:Promise<void>|undefined
+  let permissionUpdates=0,policyReady=true,blockedFrame:Promise<void>|undefined,frameEntered:()=>void=()=>{}
+  let bindingChanged=false,receiverRevoked=false
+  if(nativePermissionClient)await nativePermissionClient.session.create({id:envelope.nativeSessionId,
+    location:{directory:work},model:{providerID:"MOCK",id:"no-call"},permissions,title:"no-model permission boundary fixture"})
   const event=()=>({sessionID:envelope.nativeSessionId,model:{providerID:"MOCK",id:"no-call"},system:[],options:{inherited:"must disappear"},tools:{read:{},shell:{}}})
   const hook=(domain:string)=>(name:string,callback:(e:any)=>Promise<void>)=>{hooks.set(domain+":"+name,callback);return Promise.resolve({dispose:async()=>{hooks.delete(domain+":"+name)}})}
-  const ctx={app:{version:"2.2.5"},session:{hook:hook("session"),instructions:{entry:{list:async()=>instructions,put:async({key,value}:any)=>{instructions.push({key,value})}}},
+  const ctx={app:{version:"2.2.5"},session:{hook:hook("session"),instructions:{entry:{
+    list:async()=>nativePermissionClient?nativePermissionClient.session.instructions.entry.list({sessionID:envelope.nativeSessionId}):instructions,
+    put:async({key,value}:any)=>{
+      if(nativePermissionClient)await nativePermissionClient.session.instructions.entry.put({sessionID:envelope.nativeSessionId,key,value})
+      instructions.push({key,value})
+    }}},
     update:async(i:any)=>{
       permissionUpdates++
-      if(failPermissionBefore)throw Error("MOCK permission outcome unknown before visible update")
+      if(nativePermissionClient)await nativePermissionClient.session.update({sessionID:envelope.nativeSessionId,permissions:i.permissions})
       permissions=i.permissions
-      if(losePermissionReply)throw Error("MOCK lost original permission-update acknowledgement")
     },prompt:async(i:any)=>{
       await hooks.get("session:prompt")!({sessionID:i.sessionID,messageID:i.id,prompt:{text:i.text},metadata:i.metadata,delivery:i.delivery})
       wakes++;messages.push({id:i.id,type:"user",text:i.text,metadata:i.metadata,time:{created:1}})
@@ -51,15 +66,38 @@ async function fixture(template="executor-v1"){
       return {id:i.id,type:"user",sessionID:i.sessionID,payload:{text:i.text,metadata:i.metadata},delivery:i.delivery}
     }},tool:{hook:hook("tool")}} as unknown as Plugin.Context
   let nativeVariant:string|undefined
-  const native={session:{get:async()=>({id:envelope.nativeSessionId,location:{directory:work},model:{providerID:"MOCK",id:"no-call",...(nativeVariant===undefined?{}:{variant:nativeVariant})},permissions,cost:0}),
+  let nativeReadEdge:{remaining:number;run:()=>void}|undefined
+  const native={session:{get:async()=>{
+    const observed=nativePermissionClient?await nativePermissionClient.session.get({sessionID:envelope.nativeSessionId}):
+      {id:envelope.nativeSessionId,location:{directory:work},model:{providerID:"MOCK",id:"no-call",...(nativeVariant===undefined?{}:{variant:nativeVariant})},permissions,cost:0}
+    if(nativeReadEdge&&--nativeReadEdge.remaining===0){const edge=nativeReadEdge;nativeReadEdge=undefined;await edge.run()}
+    return observed
+  },
     context:async()=>messages,inbox:{list:async()=>[]}}} as unknown as OpenCodeClient
-  const registry={inspect:async()=>({scope:"assignment",assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding),workRoot:work,epoch}),
-    initialContext:async()=>{
-      if(blockedFrame){frameEntered();await blockedFrame}
+  const retainedScope=()=>({scope:"assignment",assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding),workRoot:work,epoch})
+  let admissionAdapter!:NativeInitialAdapter
+  const registry={inspect:async()=>{if(receiverRevoked)throw Error("MOCK receiver credential revoked");return retainedScope()},scopeForPrivateProof:retainedScope,
+     initialContext:async(reader:string)=>{
+        if(bindingChanged)throw Error("MOCK current canonical binding changed")
+       if(assignedReceiver)assert.equal(reader,envelope.nativeSessionId,"The receiver reads with its actual assignment scope, not a local controller")
+       if(blockedFrame){frameEntered();await blockedFrame}
+       if(serviceRechecksAccess&&active)await admissionAdapter.admission(contextJSON({subject:{assignmentId:id(2),
+         executionGeneration:"0",bindingJSON:contextJSON(binding)},sessionID:envelope.nativeSessionId,
+         profileJSON:contextJSON(profile),purpose:"access",epoch:"b".repeat(64)}))
       return {envelopeJSON:raw,envelopeDigest:createHash("sha256").update(raw).digest("hex"),packetJSON:packet,profileJSON:contextJSON(profile),
-        assignmentJSON:contextJSON({payload:{intendedExecution:{template}}}),active,dispatch}
+        assignmentJSON:contextJSON({payload:{intendedExecution:{template},state:active?"active":"bound",
+          currentIntent:pending?{projectId:id(1),id:id(3)}:null,binding}}),
+        intentJSON:contextJSON({key:{projectId:id(1),id:id(3)},payload:{operation:"start",
+          outcome:active?"confirmed":pending?"pending":"unknown",assignment:{assignmentId:id(2),generation:0}}}),active,dispatch}
     }} as unknown as NativeCredentialRegistry
   const custody=new LinuxNativeCustody(path.join(root,"private"),[work]);await custody.initialize()
+  let retainEdge:{kind:string;run:()=>void}|undefined
+  const retain=custody.retain.bind(custody)
+  custody.retain=async(kind,key,value)=>{
+    const result=await retain(kind,key,value)
+    if(retainEdge?.kind===kind){const edge=retainEdge;retainEdge=undefined;edge.run()}
+    return result
+  }
   const deployment=new LinuxNativeCustody(path.join(root,"bootstrap"),[work])
   await provisionExecutionDeployment({root,projectId:id(1),forbiddenAreas:[work],profileRecordJSON:contextJSON(profile),
     executionJSON:contextJSON({formatVersion:1,profileKeyJSON:contextJSON(profile.key),model:{providerID:"MOCK",id:"no-call"},
@@ -69,16 +107,21 @@ async function fixture(template="executor-v1"){
   await deployment.initialize()
   const checkPolicy=async()=>{if(!policyReady)throw Error("MOCK effective context policy changed")}
   let cooperative=false,cooperativeReads=0,expireCooperative=false
-  const create=()=>new NativeInitialAdapter(ctx,native,registry,custody,deployment,"ses_controller",()=>false,undefined,checkPolicy,
+  const create=()=>new NativeInitialAdapter(ctx,native,registry,custody,deployment,assignedReceiver?envelope.nativeSessionId:"ses_controller",()=>false,undefined,checkPolicy,
     async(sessionID,bindingJSON)=>sessionID===envelope.nativeSessionId&&bindingJSON===contextJSON(binding)&&
-      cooperative&&(!expireCooperative||++cooperativeReads===1))
-  const adapter=create();await adapter.register()
+      cooperative&&(!expireCooperative||++cooperativeReads===1),undefined,undefined,armBeforeDispatch,assignedReceiver)
+  const adapter=create();admissionAdapter=adapter;await adapter.register()
   return {adapter,hooks,envelope,root,event,admission:(purpose:string)=>contextJSON({subject:{assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding)},
       sessionID:envelope.nativeSessionId,profileJSON:contextJSON(profile),purpose,epoch:"b".repeat(64)}),
     subject:{assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding)},
-    restart:create,changeEpoch:()=>{epoch="c".repeat(64)},revokePolicy:()=>{policyReady=false},nativeVariant:(value:string)=>{nativeVariant=value},
+    restart:create,useAdmission:(current:NativeInitialAdapter)=>{admissionAdapter=current},
+    changeEpoch:()=>{epoch="c".repeat(64)},revokePolicy:()=>{policyReady=false},nativeVariant:(value:string)=>{nativeVariant=value},
     restrict:()=>{permissions=[...permissions,{action:"read",resource:"private.txt",effect:"deny"}]},denyAll:()=>{permissions=[{action:"*",resource:"*",effect:"deny"}]},
-    permissionUpdates:()=>permissionUpdates,losePermissionReply:()=>{losePermissionReply=true},failPermissionBefore:()=>{failPermissionBefore=true},
+    permissionUpdates:()=>permissionUpdates,
+    afterNativeRead:(remaining:number,run:()=>void)=>{nativeReadEdge={remaining,run}},
+    afterRetain:(kind:string,run:()=>void)=>{retainEdge={kind,run}},
+    changeBinding:()=>{bindingChanged=true},originalBinding:()=>{bindingChanged=false},
+    revokeReceiver:()=>{receiverRevoked=true},
     blockFrame:()=>{
       let release!:()=>void
       blockedFrame=new Promise<void>(resolve=>{release=resolve})
@@ -86,8 +129,36 @@ async function fixture(template="executor-v1"){
       return {entered,release}
     },
     cooperative:(expire=false)=>{cooperative=true;expireCooperative=expire;cooperativeReads=0},
-    active:()=>{active=true;dispatch=false},revoke:()=>{active=false;dispatch=false},lose:()=>{lost=true},noBoundary:()=>{suppressBoundary=true},wakes:()=>wakes,boundary:()=>boundary,permissions:()=>permissions}
+    controllerDispatch:()=>dispatch,
+    active:()=>{active=true;dispatch=false;pending=false},revoke:()=>{active=false;dispatch=false;pending=false},lose:()=>{lost=true},noBoundary:()=>{suppressBoundary=true},wakes:()=>wakes,boundary:()=>boundary,permissions:()=>permissions,
+    createdPermissions:()=>structuredClone(createdPermissions)}
 }
+
+test("private split receiver observes its own canonical initial intent without a manager bit and holds inference until ACTIVE",async()=>{
+  const f=await fixture("executor-v1",true,true,true)
+  try{
+    assert.equal(f.controllerDispatch(),false)
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    assert.equal(f.wakes(),1);assert.equal(f.permissionUpdates(),0)
+    assert.ok((await f.adapter.witness(id(3)))?.heldJSON)
+    await assert.rejects(f.adapter.admitTool(f.envelope.nativeSessionId))
+    await assert.rejects(f.adapter.admitModel({sessionID:f.envelope.nativeSessionId,kind:"primary",
+      model:{providerID:"MOCK",id:"no-call"}} as never))
+    f.active();await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+    await f.adapter.admitTool(f.envelope.nativeSessionId)
+    assert.equal(f.controllerDispatch(),false,"No worker manager/dispatch privilege was introduced")
+    assert.equal(f.wakes(),1)
+  }finally{await f.adapter.close()}
+})
+test("split receiver with no current exact pending start cannot arm permissions or issue an original prompt",async()=>{
+  const f=await fixture("executor-v1",false,true,true)
+  try{
+    f.revoke();await assert.rejects(f.adapter.deliver(f.subject,id(3)))
+    assert.equal(f.wakes(),0);assert.equal(f.permissionUpdates(),0)
+    assert.equal(await f.adapter.witness(id(3)),null)
+  }finally{await f.adapter.close()}
+})
 
 test("phase admission observes deployment identity and applied restrictions without a model call or campaign",async()=>{
   const f=await fixture("reviewer-v1")
@@ -109,6 +180,77 @@ test("phase admission observes deployment identity and applied restrictions with
       "An owner deny-all after the original release is a restriction, not a first activation")
     f.changeEpoch();await assert.rejects(f.adapter.admission(raw))
     assert.equal(f.wakes(),1)
+  }finally{await f.adapter.close()}
+})
+
+test("retained original release intent cannot block its own current-access guard; confirmed owner denial still holds",async()=>{
+  const f=await fixture("executor-v1",true)
+  try{
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active()
+    await f.adapter.release(f.envelope.nativeSessionId)
+    await f.boundary()
+    assert.equal(f.permissionUpdates(),0)
+    await f.adapter.release(f.envelope.nativeSessionId)
+    assert.equal(f.permissionUpdates(),0,"Exact confirmed recovery repeats no native effect")
+    f.denyAll()
+    await assert.rejects(f.adapter.admission(f.admission("access")))
+    await assert.rejects(f.adapter.release(f.envelope.nativeSessionId))
+    assert.equal(f.permissionUpdates(),0,"An owner restriction cannot be overwritten after confirmed release")
+  }finally{await f.adapter.close()}
+})
+
+test("v2 computes/arms the exact native target before the one prompt but opens execution only after ACTIVE",async()=>{
+  const f=await fixture("executor-v1",true,true)
+  try{
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    assert.equal(f.permissionUpdates(),0,"The create-time set is verified before normal prompt dispatch; no write occurs")
+    assert.equal(f.wakes(),1)
+    await assert.rejects(f.adapter.admitTool(f.envelope.nativeSessionId))
+    await assert.rejects(f.adapter.admitModel({sessionID:f.envelope.nativeSessionId,kind:"generate"} as never))
+    const proof=await f.adapter.witness(id(3))
+    assert.equal(proof?.formatVersion,2)
+    assert.equal(proof?.armingJSON,proof?.armingConfirmedJSON)
+    assert.ok(proof?.heldJSON)
+    f.active();await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+    await f.adapter.admitTool(f.envelope.nativeSessionId)
+    await f.adapter.release(f.envelope.nativeSessionId)
+    assert.equal(f.permissionUpdates(),0,"ACTIVE only opens the gate; it never reapplies permissions")
+    assert.equal(f.wakes(),1)
+    f.denyAll();await assert.rejects(f.adapter.release(f.envelope.nativeSessionId))
+    assert.equal(f.permissionUpdates(),0,"Owner restrictions remain untouched")
+  }finally{await f.adapter.close()}
+})
+
+test("v3 arming-custody interruption recovers verification without another prompt or any permission write",async()=>{
+  const f=await fixture("executor-v1",false,true)
+  let restarted:NativeInitialAdapter|undefined
+  try{
+    f.afterRetain("initial-arming",()=>{throw Error("MOCK controller interruption after durable arming record")})
+    await assert.rejects(f.adapter.deliver(f.subject,id(3)))
+    assert.equal(f.permissionUpdates(),0);assert.equal(f.wakes(),0)
+    await f.adapter.close()
+    restarted=f.restart();await restarted.register()
+    await restarted.deliver(f.subject,id(3))
+    assert.equal(f.permissionUpdates(),0,"Recovery verifies the create-time set; it never writes permissions")
+    assert.equal(f.wakes(),1,"The original prompt is dispatched exactly once across the interruption")
+    await restarted.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active();await restarted.release(f.envelope.nativeSessionId)
+    assert.equal(f.permissionUpdates(),0)
+  }finally{void f.boundary()?.catch(()=>{});await f.adapter.close();await restarted?.close()}
+})
+test("a legacy deny-all receiver is never upgraded post-start and stays held fail-closed",async()=>{
+  const f=await fixture("executor-v1",false,true,true,undefined,true)
+  try{
+    await assert.rejects(f.adapter.deliver(f.subject,id(3)))
+    assert.equal(f.permissionUpdates(),0,"A pre-v3 receiver is never permission-upgraded post-start")
+    assert.equal(f.wakes(),0)
+    assert.deepEqual(f.permissions(),[{action:"*",resource:"*",effect:"deny"}])
+    // Read-only pristine admission still accepts the legacy shape without granting execution.
+    assert.ok(await f.adapter.admission(f.admission("start")))
+    await assert.rejects(f.adapter.admitTool(f.envelope.nativeSessionId))
   }finally{await f.adapter.close()}
 })
 
@@ -252,32 +394,279 @@ test("ACTIVE reconciliation never overwrites an observed owner restriction or re
     try{
       await f.adapter.deliver(f.subject,id(3));await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
       f.active();await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
-      assert.equal(f.permissionUpdates(),1)
-      await f.adapter.release(f.envelope.nativeSessionId);assert.equal(f.permissionUpdates(),1)
+      assert.equal(f.permissionUpdates(),0)
+      await f.adapter.release(f.envelope.nativeSessionId);assert.equal(f.permissionUpdates(),0)
       if(mode==="extra-deny")f.restrict();else f.denyAll()
       const ownerPermissions=structuredClone(f.permissions())
       await assert.rejects(f.adapter.release(f.envelope.nativeSessionId));await assert.rejects(f.adapter.admitTool(f.envelope.nativeSessionId))
       await f.adapter.close();await restarted.register()
       assert.equal((await restarted.restore())[0]!.phase,"initial-held")
       await assert.rejects(restarted.admitTool(f.envelope.nativeSessionId))
-      assert.deepEqual(f.permissions(),ownerPermissions);assert.equal(f.permissionUpdates(),1)
+      assert.deepEqual(f.permissions(),ownerPermissions);assert.equal(f.permissionUpdates(),0)
+    }finally{await f.adapter.close();await restarted.close()}
+  }
+})
+test("split receiver recovery restores only current original ACTIVE admission and preserves revocation/owner denial",async()=>{
+  for(const mode of ["active","revoked","owner-deny"]){
+    const f=await fixture("executor-v1",true,true,true),restarted=f.restart()
+    try{
+      await f.adapter.deliver(f.subject,id(3))
+      await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+      f.active();await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+      const writes=f.permissionUpdates(),wakes=f.wakes()
+      if(mode==="revoked")f.revoke()
+      if(mode==="owner-deny")f.denyAll()
+      const permissions=structuredClone(f.permissions())
+      await f.adapter.close();await restarted.register()
+      f.useAdmission(restarted)
+      const phases=await restarted.restore()
+      assert.equal(phases.length,1)
+      assert.equal(phases[0]!.sessionID,f.envelope.nativeSessionId)
+      assert.equal(phases[0]!.phase,mode==="active"?"active-admission-restored":"initial-held")
+      if(mode==="active")await restarted.admitTool(f.envelope.nativeSessionId)
+      else await assert.rejects(restarted.admitTool(f.envelope.nativeSessionId))
+      assert.deepEqual(f.permissions(),permissions)
+      assert.equal(f.permissionUpdates(),writes,"Recovery must not overwrite restrictions or repeat permission effects")
+      assert.equal(f.wakes(),wakes,"Recovery must not dispatch the original prompt again")
     }finally{await f.adapter.close();await restarted.close()}
   }
 })
 
-test("lost original permission reply reconciles only the exact target; an unknown unchanged deny never retries",async()=>{
-  for(const performed of [true,false]){
-    const f=await fixture()
+test("a changed receiver permission set fails closed with no write and never retries",async()=>{
+  const f=await fixture()
+  try{
+    await f.adapter.deliver(f.subject,id(3));await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active()
+    f.denyAll() // an owner restriction after the original dispatch
+    const restricted=structuredClone(f.permissions())
+    await assert.rejects(f.adapter.release(f.envelope.nativeSessionId))
+    await assert.rejects(f.adapter.admitTool(f.envelope.nativeSessionId))
+    await assert.rejects(f.adapter.release(f.envelope.nativeSessionId))
+    assert.equal(f.permissionUpdates(),0,"A mismatched set is never repaired or overwritten")
+    assert.deepEqual(f.permissions(),restricted)
+    assert.equal(f.wakes(),1)
+  }finally{void f.boundary()?.catch(()=>{});await f.adapter.close()}
+})
+test("native owner policy narrowing after final read must not be overwritten by arming",
+  {skip:process.env.WRITHELM_TEST_POLICY_NARROWING!=="1"},async()=>{
+    const file=process.env.WRITHELM_NATIVE_PERMISSION_REGISTRATION;assert.ok(file)
+    const endpoint=await Service.discover({file,version:"2.2.5"});assert.ok(endpoint)
+    const client=OpenCode.make({baseUrl:endpoint.url,headers:Service.headers(endpoint)})
+    const f=await fixture("executor-v1",false,true,true,client)
+    const narrowed=[{action:"*",resource:"*",effect:"deny" as const},
+      {action:"read",resource:"private.txt",effect:"deny" as const}]
+    let hit=false,error:unknown
     try{
-      await f.adapter.deliver(f.subject,id(3));await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
-      f.active();if(performed)f.losePermissionReply();else f.failPermissionBefore()
-      await assert.rejects(f.adapter.release(f.envelope.nativeSessionId));assert.equal(f.permissionUpdates(),1)
-      await assert.rejects(f.adapter.admitTool(f.envelope.nativeSessionId))
-      if(performed){await f.adapter.release(f.envelope.nativeSessionId);await f.boundary();await f.adapter.admitTool(f.envelope.nativeSessionId)}
-      else await assert.rejects(f.adapter.release(f.envelope.nativeSessionId))
-      assert.equal(f.permissionUpdates(),1);assert.equal(f.wakes(),1)
+      // Session permission invariant (v3): the receiver is CREATED with its intended set and the
+      // adapter performs NO post-start permission write at all. An owner narrowing injected after
+      // the final pre-effect native read must persist through every adapter action. The final
+      // read itself is legitimately blind to a narrowing landing inside it (the approved
+      // boundary), so the already-verified dispatch may proceed — contained by the narrowed set
+      // itself, the registered admission hooks and the isolated workRoot. Every LATER adapter
+      // action that re-verifies must fail closed on the narrowed set, never re-widen or admit.
+      f.afterRetain("initial-arming",()=>f.afterNativeRead(1,async()=>{
+        await client.session.update({sessionID:f.envelope.nativeSessionId,permissions:narrowed})
+        assert.deepEqual((await client.session.get({sessionID:f.envelope.nativeSessionId})).permissions,narrowed)
+        hit=true
+      }))
+      try{await f.adapter.deliver(f.subject,id(3))}catch(caught){error=caught}
+      const actual=(await client.session.get({sessionID:f.envelope.nativeSessionId})).permissions
+      const report={sessionID:f.envelope.nativeSessionId,boundary:"v3-after-final-arming-read-no-adaptor-write",
+        ownerNarrowingPositivelyObserved:hit,narrowed,actual,adapterPermissionUpdates:f.permissionUpdates(),
+        fixtureWakes:f.wakes(),adapterThrew:error!==undefined,modelCalls:0}
+      const output=process.env.WRITHELM_NATIVE_PERMISSION_EVIDENCE;assert.ok(output)
+      await fs.writeFile(output,JSON.stringify(report,null,2))
+      assert.equal(hit,true)
+      assert.deepEqual(actual,narrowed,"Arming must never overwrite a native owner deny")
+      assert.equal(f.permissionUpdates(),0,"No post-start permission write may occur at all")
+      await assert.rejects(f.adapter.admission(f.admission("access")),
+        "A later admission must fail closed on the owner-narrowed set")
     }finally{void f.boundary()?.catch(()=>{});await f.adapter.close()}
+  })
+test("revocation during the final native permission read cannot write a stale original release",async()=>{
+  const f=await fixture()
+  try{
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active()
+    // release(): first native read captures original deny-all, second is the final pre-write read.
+    f.afterNativeRead(2,()=>f.revoke())
+    await assert.rejects(f.adapter.release(f.envelope.nativeSessionId))
+    assert.equal(f.permissionUpdates(),0,"No permission effect may follow the observed revocation")
+    assert.deepEqual(f.permissions(),f.createdPermissions())
+    await assert.rejects(f.adapter.admitTool(f.envelope.nativeSessionId))
+  }finally{void f.boundary()?.catch(()=>{});await f.adapter.close()}
+})
+test("native owner policy narrowing after final read must not be overwritten by legacy release",
+  {skip:process.env.WRITHELM_TEST_POLICY_NARROWING!=="1"},async()=>{
+    const file=process.env.WRITHELM_NATIVE_PERMISSION_REGISTRATION;assert.ok(file)
+    const endpoint=await Service.discover({file,version:"2.2.5"});assert.ok(endpoint)
+    const client=OpenCode.make({baseUrl:endpoint.url,headers:Service.headers(endpoint)})
+    const f=await fixture("executor-v1",false,false,false,client)
+    const narrowed=[{action:"*",resource:"*",effect:"deny" as const},
+      {action:"read",resource:"private.txt",effect:"deny" as const}]
+    let hit=false,error:unknown
+    try{
+      await f.adapter.deliver(f.subject,id(3))
+      await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+      f.active()
+      f.afterNativeRead(2,async()=>{
+        await client.session.update({sessionID:f.envelope.nativeSessionId,permissions:narrowed})
+        assert.deepEqual((await client.session.get({sessionID:f.envelope.nativeSessionId})).permissions,narrowed)
+        hit=true
+      })
+      try{await f.adapter.release(f.envelope.nativeSessionId)}catch(caught){error=caught}
+      const actual=(await client.session.get({sessionID:f.envelope.nativeSessionId})).permissions
+      const output=process.env.WRITHELM_NATIVE_PERMISSION_EVIDENCE;assert.ok(output)
+      await fs.writeFile(output+".legacy-release.json",JSON.stringify({
+        sessionID:f.envelope.nativeSessionId,boundary:"v3-after-final-legacy-release-read-no-adaptor-write",
+        ownerNarrowingPositivelyObserved:hit,narrowed,actual,adapterPermissionUpdates:f.permissionUpdates(),
+        fixtureWakes:f.wakes(),adapterThrew:error!==undefined,modelCalls:0},null,2))
+      assert.equal(hit,true)
+      assert.deepEqual(actual,narrowed,"Legacy release must never overwrite a native owner deny")
+      assert.equal(f.permissionUpdates(),0,"No post-start permission write may occur at all")
+      // The final release read is legitimately blind to a narrowing landing inside it (the
+      // approved boundary): the verified release opens the gate without any permission write.
+      // A later admission that re-verifies must fail closed on the narrowed set, never re-widen.
+      await assert.rejects(f.adapter.admission(f.admission("access")),
+        "A later admission must fail closed on the owner-narrowed set")
+    }finally{void f.boundary()?.catch(()=>{});await f.adapter.close()}
+  })
+test("revocation during the final arming read cannot configure permissions or dispatch a prompt",async()=>{
+  const f=await fixture("executor-v1",false,true,true)
+  try{
+    f.afterRetain("initial-arming",()=>f.afterNativeRead(1,()=>f.revoke()))
+    await assert.rejects(f.adapter.deliver(f.subject,id(3)))
+    assert.equal(f.permissionUpdates(),0)
+    assert.equal(f.wakes(),0)
+    assert.deepEqual(f.permissions(),f.createdPermissions())
+  }finally{await f.adapter.close()}
+})
+test("split ACTIVE restore rechecks revocation at gate-record custody and safely resumes the original session",async()=>{
+  const f=await fixture("executor-v1",false,true,true)
+  let restored:NativeInitialAdapter|undefined
+  try{
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active();await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+    const permissions=structuredClone(f.permissions()),writes=f.permissionUpdates(),wakes=f.wakes()
+    await f.adapter.close()
+    restored=f.restart();await restored.register()
+    f.afterRetain("initial-armed-gate-open",()=>f.revoke())
+    const held=await restored.restore()
+    assert.equal(held[0]!.phase,"initial-held")
+    await assert.rejects(restored.admitTool(f.envelope.nativeSessionId))
+    assert.equal(f.permissionUpdates(),writes);assert.equal(f.wakes(),wakes)
+    // No claim release, new ID, permission rewrite or owner nudge supplies the resumption.
+    f.active()
+    const resumed=await restored.restore()
+    assert.equal(resumed[0]!.sessionID,f.envelope.nativeSessionId)
+    assert.equal(resumed[0]!.intentId,id(3))
+    assert.equal(resumed[0]!.phase,"active-admission-restored")
+    await restored.admitTool(f.envelope.nativeSessionId)
+    assert.deepEqual(f.permissions(),permissions)
+    assert.equal(f.permissionUpdates(),writes);assert.equal(f.wakes(),wakes)
+  }finally{await f.adapter.close();await restored?.close()}
+})
+test("interrupted split gate publication reopens twice with original intent and no repeated native effects",async()=>{
+  const f=await fixture("executor-v1",false,true,true)
+  const opened:NativeInitialAdapter[]=[]
+  try{
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active();await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+    const writes=f.permissionUpdates(),wakes=f.wakes()
+    const original=await f.adapter.witness(id(3))
+    await f.adapter.close()
+    const interrupted=f.restart();opened.push(interrupted);await interrupted.register()
+    f.afterRetain("initial-armed-gate-open",()=>{throw Error("MOCK controller interruption after durable gate record")})
+    assert.equal((await interrupted.restore())[0]!.phase,"initial-held")
+    await assert.rejects(interrupted.admitTool(f.envelope.nativeSessionId))
+    await interrupted.close()
+    for(let i=0;i<2;i++){
+      const recovered=f.restart();opened.push(recovered);await recovered.register()
+      const phases=await recovered.restore()
+      assert.deepEqual(phases,[{sessionID:f.envelope.nativeSessionId,intentId:id(3),phase:"active-admission-restored"}])
+      assert.deepEqual(await recovered.witness(id(3)),original)
+      await recovered.admitTool(f.envelope.nativeSessionId)
+      assert.equal(f.permissionUpdates(),writes);assert.equal(f.wakes(),wakes)
+      await recovered.close()
+    }
+  }finally{await f.adapter.close();for(const adapter of opened)await adapter.close()}
+})
+test("a receiver-credential refusal cannot leave a previously open ACTIVE gate usable",async()=>{
+  const f=await fixture()
+  try{
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active();await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+    await f.adapter.admitTool(f.envelope.nativeSessionId)
+    const writes=f.permissionUpdates(),wakes=f.wakes()
+    f.revokeReceiver()
+    assert.equal((await f.adapter.restore())[0]!.phase,"initial-held")
+    await assert.rejects(f.adapter.admitTool(f.envelope.nativeSessionId))
+    assert.equal(f.permissionUpdates(),writes);assert.equal(f.wakes(),wakes)
+  }finally{await f.adapter.close()}
+})
+test("REAL pinned-native permission/restoration boundary rejects revoke and binding races, then resumes original ACTIVE subjects",
+  {skip:!process.env.WRITHELM_NATIVE_PERMISSION_REGISTRATION},async()=>{
+  const file=process.env.WRITHELM_NATIVE_PERMISSION_REGISTRATION!
+  const endpoint=await Service.discover({file,version:"2.2.5"})
+  assert.ok(endpoint,"Use only the explicitly started isolated native service; never ensure/start a user service")
+  const client=OpenCode.make({baseUrl:endpoint.url,headers:Service.headers(endpoint)})
+  assert.equal((await client.server.info()).version,"2.2.5")
+  const reports:any[]=[]
+  for(const mode of ["release-revoke","arming-binding","restore-revoke","restore-binding"]){
+    const arming=mode!=="release-revoke",receiver=arming
+    const f=await fixture("executor-v1",false,arming,receiver,client)
+    let restored:NativeInitialAdapter|undefined
+    const permissions=async()=>(await client.session.get({sessionID:f.envelope.nativeSessionId})).permissions
+    try{
+      if(mode==="arming-binding"){
+        f.afterRetain("initial-arming",()=>f.afterNativeRead(1,()=>f.changeBinding()))
+        await assert.rejects(f.adapter.deliver(f.subject,id(3)))
+        assert.equal(f.permissionUpdates(),0);assert.equal(f.wakes(),0)
+        assert.deepEqual(await permissions(),f.createdPermissions())
+      }else{
+        await f.adapter.deliver(f.subject,id(3))
+        await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+        f.active()
+        if(mode==="release-revoke"){
+          f.afterNativeRead(2,()=>f.revoke())
+          await assert.rejects(f.adapter.release(f.envelope.nativeSessionId))
+          assert.equal(f.permissionUpdates(),0)
+          assert.deepEqual(await permissions(),f.createdPermissions())
+        }else{
+          await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+          const before=await permissions(),updates=f.permissionUpdates(),wakes=f.wakes()
+          const witness=await f.adapter.witness(id(3))
+          await f.adapter.close();restored=f.restart();await restored.register()
+          f.afterRetain("initial-armed-gate-open",()=>mode==="restore-revoke"?f.revoke():f.changeBinding())
+          assert.equal((await restored.restore())[0]!.phase,"initial-held")
+          await assert.rejects(restored.admitTool(f.envelope.nativeSessionId))
+          assert.deepEqual(await permissions(),before)
+          f.originalBinding();f.active()
+          for(let reopen=0;reopen<2;reopen++){
+            const phases:ReadonlyArray<{sessionID:string;intentId:string;phase:string}>=await restored.restore()
+            assert.deepEqual(phases,[{sessionID:f.envelope.nativeSessionId,intentId:id(3),phase:"active-admission-restored"}])
+            await restored.admitTool(f.envelope.nativeSessionId)
+            assert.deepEqual(await restored.witness(id(3)),witness)
+          }
+          assert.deepEqual(await permissions(),before)
+          assert.equal(f.permissionUpdates(),updates);assert.equal(f.wakes(),wakes)
+        }
+      }
+      assert.equal((await client.session.context({sessionID:f.envelope.nativeSessionId})).length,0,
+        "No model/prompt was dispatched to native; prompt/context and canonical authority are explicit fixture ports")
+      reports.push({mode,sessionID:f.envelope.nativeSessionId,assignmentId:f.subject.assignmentId,
+        executionGeneration:f.subject.executionGeneration,intentId:id(3),permissions:await permissions(),
+        permissionUpdates:f.permissionUpdates(),nativeModelMessages:0,
+        originalActiveResumed:mode.startsWith("restore-"),authority:"controlled-fixture-not-canonical-service",
+        promptAndContext:"fixture-only",nativePermissionsAndInstructions:"real-pinned-2.2.5"})
+    }finally{void f.boundary()?.catch(()=>{});await f.adapter.close();await restored?.close()}
   }
+  const out=process.env.WRITHELM_NATIVE_PERMISSION_EVIDENCE
+  assert.ok(out);await fs.writeFile(out,JSON.stringify(reports,null,2)+"\n")
 })
 
 test("closing initial admission invalidates an in-flight tool check even if its old service reply is ACTIVE",async()=>{
@@ -298,7 +687,7 @@ test("concurrent initial releases can reconcile but cannot post two native permi
     f.active()
     const results=await Promise.allSettled([f.adapter.release(f.envelope.nativeSessionId),f.adapter.release(f.envelope.nativeSessionId)])
     assert.ok(results.some(result=>result.status==="fulfilled"));await f.boundary()
-    assert.equal(f.permissionUpdates(),1);assert.equal(f.wakes(),1)
+    assert.equal(f.permissionUpdates(),0);assert.equal(f.wakes(),1)
   }finally{await f.adapter.close()}
 })
 
@@ -331,6 +720,29 @@ const projectId="11111111-1111-4111-8111-111111111111"
 const driverId="22222222-2222-4222-8222-222222222222"
 const signal=new AbortController().signal
 
+test("split preparation cannot mislabel its primary origin or reach effects before exact origin validation",async()=>{
+  const projectId=id(801),primaryHost=id(802),workerHost=id(803)
+  let inspected:any={scope:"controller",sessionID:"ses_foreign",hostId:primaryHost}
+  let writes=0,remoteReads=0,bindings=0
+  const registry={resolve:async()=>({scope:"controller",projectID:projectId}),sourceIdentity:async()=>{},
+    inspect:async()=>inspected}
+  const custody={read:async()=>undefined,retain:async()=>{writes++;return true}}
+  const host={originHostId:primaryHost,preparationContext:async()=>{remoteReads++;throw Error("MOCK forbidden remote read")},
+    bind:async()=>{bindings++}}
+  const config={projectId,controllerId:id(804),hostId:workerHost,worktreeParent:"/MOCK-unused"}
+  const make=(selected=host)=>new NativeWorkerPreparation(registry as never,{} as never,custody as never,
+    "ses_origin",config,{preparation:async()=>{}} as never,selected as never)
+  assert.throws(()=>make({...host,originHostId:workerHost}))
+  assert.throws(()=>new NativeWorkerPreparation(registry as never,{} as never,custody as never,
+    "ses_origin",config,undefined,host as never),"Split preparation cannot omit the current owner/admission gate")
+  for(inspected of [{scope:"controller",sessionID:"ses_foreign",hostId:primaryHost},
+    {scope:"controller",sessionID:"ses_origin",hostId:workerHost},
+    {scope:"assignment",sessionID:"ses_origin",hostId:primaryHost}]){
+    await assert.rejects(make().run("{}",{sessionID:"ses_origin",messageID:"msg_original",id:"call_original",
+      signal:new AbortController().signal} as never))
+  }
+  assert.equal(writes,0);assert.equal(remoteReads,0);assert.equal(bindings,0)
+})
 test("controller preparation retains original reservation and rejects assignment channel",async()=>{
   const records=new Map<string,string>(),sent:string[]=[]
   const custody={initialize:async()=>{},read:async(n:string,k:string)=>records.get(n+k),retain:async(n:string,k:string,v:string)=>{records.set(n+k,v)}}

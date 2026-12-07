@@ -14,17 +14,20 @@ async function fixture(){
   const root=path.join(area,"creations"),custody=new LinuxNativeCustody(root,[directory])
   const sessions=new Map<string,{id:string;location:{directory:string}}>()
   let creates=0,lost=false
-  const native={observe:async(id:string)=>sessions.get(id),create:async(id:string)=>{
-    // Native invocation MUST be preceded by the durable exact-chat request.
+  const rules=Object.freeze([Object.freeze({action:"shell",resource:"*",effect:"deny" as const})])
+  const native={observe:async(id:string)=>sessions.get(id),create:async(id:string,permissions:ReadonlyArray<unknown>)=>{
+    // Native invocation MUST be preceded by the durable exact-chat request, and the governed
+    // permission set must be part of that retained original (create-time definition).
     const record=JSON.parse((await custody.read("session-creation",id))!)
-    assert.deepEqual(record,{formatVersion:1,sessionID:id,directory})
+    assert.deepEqual(record,{formatVersion:2,sessionID:id,directory,permissions:rules})
+    assert.deepEqual(permissions,rules)
     creates++;assert.equal(sessions.has(id),false)
     const session={id,location:{directory}};sessions.set(id,session)
     if(lost)throw Error("MOCK lost response after native effect")
     return session
   }}
-  const creation=new NativeSessionCreation(custody,directory,native);await creation.initialize()
-  return {creation,custody,directory,root,sessions,native,creates:()=>creates,loseReply:()=>{lost=true}}
+  const creation=new NativeSessionCreation(custody,directory,native,rules);await creation.initialize()
+  return {creation,custody,directory,root,sessions,native,rules,creates:()=>creates,loseReply:()=>{lost=true}}
 }
 test("separate chats in one project retain distinct records; same request coalesces",async()=>{
   const f=await fixture()
@@ -37,7 +40,7 @@ test("lost native reply is reconciled after reopen by exact chat ID without anot
   const f=await fixture();f.loseReply()
   await assert.rejects(f.creation.create("ses_original"));assert.equal(f.creates(),1)
   const original=await f.custody.read("session-creation","ses_original")
-  const reopened=new NativeSessionCreation(new LinuxNativeCustody(f.root,[f.directory]),f.directory,f.native)
+  const reopened=new NativeSessionCreation(new LinuxNativeCustody(f.root,[f.directory]),f.directory,f.native,f.rules)
   await reopened.initialize();assert.deepEqual((await reopened.recover()).map(s=>s.id),["ses_original"])
   assert.equal((await reopened.create("ses_original")).id,"ses_original")
   assert.equal(f.creates(),1);assert.equal(await f.custody.read("session-creation","ses_original"),original)
@@ -58,15 +61,15 @@ test("pre-existing, moved, child and conflicting-location sessions cannot be ado
   await f.creation.create("ses_moved")
   f.sessions.set("ses_moved",{id:"ses_moved",location:{directory:f.directory+"-other"}})
   await assert.rejects(f.creation.create("ses_moved"))
-  const other=new NativeSessionCreation(f.custody,f.directory+"-other",f.native)
+  const other=new NativeSessionCreation(f.custody,f.directory+"-other",f.native,f.rules)
   await assert.rejects(other.create("ses_moved"));assert.equal(f.creates(),1)
   await f.custody.retain("session-creation","ses_child",JSON.stringify({formatVersion:1,sessionID:"ses_child",directory:f.directory}))
-  const child=new NativeSessionCreation(f.custody,f.directory,{...f.native,observe:async id=>({id,location:{directory:f.directory},parentID:"ses_parent"})})
+  const child=new NativeSessionCreation(f.custody,f.directory,{...f.native,observe:async id=>({id,location:{directory:f.directory},parentID:"ses_parent"})},f.rules)
   await assert.rejects(child.create("ses_child"));assert.equal(f.creates(),1)
 })
 test("native observation failures and invalid IDs hold before retaining or creating",async()=>{
   const f=await fixture()
-  const unavailable=new NativeSessionCreation(f.custody,f.directory,{...f.native,observe:async()=>{throw Error("MOCK transport failure, not not-found")}})
+  const unavailable=new NativeSessionCreation(f.custody,f.directory,{...f.native,observe:async()=>{throw Error("MOCK transport failure, not not-found")}},f.rules)
   await assert.rejects(unavailable.create("ses_transport"));await assert.rejects(unavailable.create("invalid"))
   assert.equal((await f.custody.scan("session-creation")).length,0);assert.equal(f.creates(),0)
 })
@@ -78,16 +81,16 @@ test("closing a creator drains its original request and refuses new work without
 test("startup refuses a retained record whose filename key does not match its chat",async()=>{
   const f=await fixture()
   await f.custody.retain("session-creation","ses_file",JSON.stringify({formatVersion:1,sessionID:"ses_other",directory:f.directory}))
-  const reopened=new NativeSessionCreation(new LinuxNativeCustody(f.root,[f.directory]),f.directory,f.native)
+  const reopened=new NativeSessionCreation(new LinuxNativeCustody(f.root,[f.directory]),f.directory,f.native,f.rules)
   await assert.rejects(reopened.initialize());assert.equal(f.creates(),0)
 })
 test("independent creators cannot invoke native create twice for the same retained chat",async()=>{
   const f=await fixture();let entered!:()=>void,release!:()=>void
   const started=new Promise<void>(resolve=>{entered=resolve}),barrier=new Promise<void>(resolve=>{release=resolve})
-  const a=new NativeSessionCreation(f.custody,f.directory,{...f.native,create:async id=>{
-    entered();await barrier;return f.native.create(id)
-  }})
-  const b=new NativeSessionCreation(new LinuxNativeCustody(f.root,[f.directory]),f.directory,f.native)
+  const a=new NativeSessionCreation(f.custody,f.directory,{...f.native,create:async(id,permissions)=>{
+    entered();await barrier;return f.native.create(id,permissions)
+  }},f.rules)
+  const b=new NativeSessionCreation(new LinuxNativeCustody(f.root,[f.directory]),f.directory,f.native,f.rules)
   await b.initialize()
   const original=a.create("ses_race");await started
   await assert.rejects(b.create("ses_race"));assert.equal(f.creates(),0)
