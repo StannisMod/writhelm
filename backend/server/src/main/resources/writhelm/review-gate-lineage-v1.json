@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["formatVersion", "candidate", "selected", "gates", "wholeCandidateGateId"],
+  "properties": {
+    "formatVersion": {"const": 1},
+    "wholeCandidateGateId": {"$ref": "#/$defs/core-codec-v1--uuid"},
+    "candidate": {"$ref": "#/$defs/work-model2--snapshot"},
+    "selected": {"type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true, "items": {"$ref": "#/$defs/work-model2--workRef"}},
+    "gates": {
+      "type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["task", "plan", "sourceGateId", "derivedGateId", "criteria"],
+        "properties": {
+          "task": {"$ref": "#/$defs/work-model2--workRef"},
+          "plan": {"$ref": "#/$defs/work-model2--workRef"},
+          "sourceGateId": {"$ref": "#/$defs/core-codec-v1--uuid"},
+          "derivedGateId": {"$ref": "#/$defs/core-codec-v1--uuid"},
+          "criteria": {
+            "type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true,
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["sourceId", "derivedId"],
+              "properties": {"sourceId": {"$ref": "#/$defs/core-codec-v1--uuid"}, "derivedId": {"$ref": "#/$defs/core-codec-v1--uuid"}}
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,5 +1,19 @@
 # Publication policy
 
+## P44 — Owner decision: backend/server becomes a normal tracked source tree
+
+The owner's 2026-12-07 instruction ("commit backend/server normally, cleaning .gitignore of these
+exceptions and of the directory ignore itself; this dates from the TaskOrchestrator-fork era")
+retires the per-file publication whitelist for backend/server. The `/backend/server/**` ignore and
+all `!`-exception lines for backend/server paths are removed from .gitignore; the directory is now
+un-ignored as a whole, and only build artifacts (`backend/server/build/`, `backend/server/.gradle/`,
+`backend/server/.kotlin/`) remain untracked. This checkpoint publishes the 25 previously unlisted
+source/test files under backend/server/src that the whitelist never covered (journey and lifecycle
+test infrastructure, contract-verification and service-supervisor sources, review-gate lineage).
+The repo-root default-deny and the docs/tasks restrictions are unchanged; no push, private
+task/evidence export or session history is authorized. Stage explicit files, inspect the complete
+staged diff, and preserve upstream license notices.
+
 ## P43 — Owner-requested fresh-chat polling fix checkpoint
 
 The owner's follow-up commit instruction authorizes a local checkpoint of the fresh-chat idle
