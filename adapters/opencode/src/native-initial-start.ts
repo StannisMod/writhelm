@@ -14,14 +14,25 @@ import type { LaunchAdmission } from "./native-launch-admission.js"
 const parse=(raw:string)=>exactJSON(raw,nativeUnavailable)
 const same=(a:unknown,b:unknown)=>contextJSON(a)===contextJSON(b)
 type Actual=Pick<ToolContext,"sessionID"|"messageID"|"id"|"signal">
+export type NativeInitialControl=Readonly<{
+  prepare:(subject:NativeSubject,intentId:string)=>Promise<unknown>
+  deliver:(subject:NativeSubject,intentId:string)=>Promise<unknown>
+  witness:(intentId:string)=>Promise<Readonly<{heldJSON:string|null}>|null>
+  awaitBoundary:(sessionID:string,signal:AbortSignal)=>Promise<void>
+  release:(sessionID:string)=>Promise<void>
+}>
+type NativeSubject=Parameters<NativeCredentialRegistry["initialContext"]>[1]
+export type NativeInitialExecution=Readonly<{initial:NativeInitialControl;deployment:Pick<LinuxNativeCustody,"read">;
+  initialContext:(subject:NativeSubject,intentId:string,signal:AbortSignal)=>ReturnType<NativeCredentialRegistry["initialContext"]>}>
 
 /** Canonical request-start -> one retained NORMAL prompt -> held-boundary witness -> canonical
  * observed ACTIVE -> release. Parent/tool cancellation never implies rollback, safe retry with new
  * IDs, completed work or fenced writers. This helper contains no provider/model implementation. */
 export class NativeInitialStart {
-  constructor(private readonly registry:NativeCredentialRegistry,private readonly initial:NativeInitialAdapter,
+  constructor(private readonly registry:NativeCredentialRegistry,private readonly initial:NativeInitialControl,
     private readonly custody:LinuxNativeCustody,private readonly deployment:LinuxNativeCustody,
-    private readonly controllerSessionID:string,private readonly projectId:string,private readonly admission?:LaunchAdmission){}
+    private readonly controllerSessionID:string,private readonly projectId:string,private readonly admission?:LaunchAdmission,
+    private readonly executionFor?:(bindingJSON:string,signal:AbortSignal)=>Promise<NativeInitialExecution|undefined>){}
   async run(selectionJSON:string,actual:Actual,startId?:string){
     if(actual.sessionID!==this.controllerSessionID||actual.signal.aborted)nativeUnavailable()
     const channel=await this.registry.resolve(actual)
@@ -54,6 +65,10 @@ export class NativeInitialStart {
     if(selection.assignment?.family!=="assignments"||key?.projectId!==this.projectId||binding?.family!=="assignment-bindings"||
       binding.key?.projectId!==this.projectId||binding.key?.assignmentId!==key.id||binding.key?.generation?.value!=="0")nativeUnavailable()
     await this.admission?.assignment(key,selection.assignment.generation,signal)
+    const execution=await this.executionFor?.(contextJSON(binding),signal)
+    const initial=execution?.initial??this.initial,deployment=execution?.deployment??this.deployment
+    const initialContext=(subject:NativeSubject,intent:string)=>execution?
+      execution.initialContext(subject,intent,signal):this.registry.initialContext(actual.sessionID,subject,intent,signal)
     await this.custody.initialize()
     let id=startId
     if(id===undefined){
@@ -71,7 +86,7 @@ export class NativeInitialStart {
       if(exact.kind!=="read"||!same(exact.data?.key,key)||!same(exact.data?.payload?.binding,binding))nativeUnavailable()
       const a=exact.data.payload
       if(a.state!=="bound"||a.currentIntent!==null)return {startId:id,phase:"start-held",state:a.state,currentIntent:a.currentIntent}
-      if(await this.deployment.read("execution-profile",contextJSON(a.profile))===undefined)
+      if(await deployment.read("execution-profile",contextJSON(a.profile))===undefined)
         return {startId:id,phase:"start-held",reason:"No qualified execution deployment is configured; no start intent or model wake"}
       const intentId=randomUUID()
       raw=contextJSON({formatVersion:1,id,controllerSessionID:actual.sessionID,selectionJSON:contextJSON(selection),intentId,observeKey:randomUUID(),
@@ -88,17 +103,17 @@ export class NativeInitialStart {
     const requested=await sendContext(channel,"commands",job.requestJSON,actual.signal)
     if(requested.kind!=="settled"||requested.outcome?.kind!=="success")return {startId:id,phase:"start-intent-held",outcome:requested}
     const subject={assignmentId:key.id,executionGeneration:"0",bindingJSON:contextJSON(binding)}
-    let frame=await this.registry.initialContext(actual.sessionID,subject,job.intentId,actual.signal)
+    let frame=await initialContext(subject,job.intentId)
     const envelope=parse(frame.envelopeJSON)
     if(frame.active){
-      await this.initial.prepare(subject,job.intentId);await this.initial.release(envelope.nativeSessionId)
+      await initial.prepare(subject,job.intentId);await initial.release(envelope.nativeSessionId)
       return {startId:id,phase:"active-admission-restored",assignmentId:key.id,intentId:job.intentId,completionAsserted:false}
     }
     await this.admission?.assignment(key,selection.assignment.generation,signal)
-    await this.initial.deliver(subject,job.intentId)
-    const witness=await this.initial.witness(job.intentId)
-    if(!witness?.heldJSON)await this.initial.awaitBoundary(envelope.nativeSessionId,actual.signal)
-    frame=await this.registry.initialContext(actual.sessionID,subject,job.intentId,actual.signal)
+    await initial.deliver(subject,job.intentId)
+    const witness=await initial.witness(job.intentId)
+    if(!witness?.heldJSON)await initial.awaitBoundary(envelope.nativeSessionId,actual.signal)
+    frame=await initialContext(subject,job.intentId)
     let observed=await this.custody.read("initial-observe-command",id)
     if(observed===undefined){
       const a=parse(frame.assignmentJSON).payload,i=parse(frame.intentJSON)
@@ -110,7 +125,7 @@ export class NativeInitialStart {
     await this.admission?.assignment(key,selection.assignment.generation,signal)
     const result=await sendContext(channel,"commands",observed,actual.signal)
     if(result.kind!=="settled"||result.outcome?.kind!=="success")return {startId:id,phase:"active-observation-held",outcome:result}
-    await this.initial.release(envelope.nativeSessionId)
+    await initial.release(envelope.nativeSessionId)
     return {startId:id,phase:"active-admission-confirmed",assignmentId:key.id,intentId:job.intentId,completionAsserted:false}
   }
 }

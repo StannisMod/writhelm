@@ -7,7 +7,7 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { NativePassiveWorkers } from "./native-passive-worker.js"
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
-import { closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
+import { closedObject, nativeUnavailable, uuidPattern,type NativeSubject } from "./native-runtime-client.js"
 import { sendContext } from "./native-context-protocol.js"
 import type { BoundWorkChannel } from "./connected-tools.js"
 import type { NativeInitialStart } from "./native-initial-start.js"
@@ -18,15 +18,36 @@ const parse=(raw:string)=>exactJSON(raw,nativeUnavailable)
 const same=(a:unknown,b:unknown)=>contextJSON(a)===contextJSON(b)
 type Actual=Pick<ToolContext,"sessionID"|"messageID"|"id"|"signal">
 type PlannedAttempt=Readonly<{planRefJSON:string;previousRefJSON?:string;rootPreparationId?:string;startId?:string}>
+export type NativeWorkerExecutionHost=Readonly<{originHostId:string;
+  preparationContext:NativeCredentialRegistry["preparationContext"];
+  bind:(sessionID:string,credentialId:string,workRoot:string,subject:NativeSubject,admit:()=>Promise<void>)=>Promise<void>;
+  deliverContext:(sessionID:string,signal:AbortSignal)=>Promise<unknown>}>
+export type NativeWorkerPreparer=Pick<NativeWorkerPreparation,"run"|"runController"|"runPlannedController"|
+  "restoreController"|"restorePlannedController"|"retryEligibilityController">
 
 /** Concrete reserve -> passive native creation -> scoped enrollment -> bind. No initial prompt,
  * start intent, active acknowledgement, result acceptance, resource release or model call here.
  * An uncertain reply reuses the same retained IDs/command bytes; current service policy still wins. */
 export class NativeWorkerPreparation {
+  private readonly executionHost?:NativeWorkerExecutionHost
   constructor(private readonly registry:NativeCredentialRegistry,private readonly passive:NativePassiveWorkers,
     private readonly custody:LinuxNativeCustody,private readonly controllerSessionID:string,
     private readonly config:Readonly<{projectId:string;controllerId:string;hostId:string;worktreeParent:string}>,
-    private readonly admission?:LaunchAdmission){}
+     private readonly admission?:LaunchAdmission,executionHost?:NativeWorkerExecutionHost){
+    if(executionHost&&(!admission||!uuidPattern.test(executionHost.originHostId)||executionHost.originHostId===config.hostId))nativeUnavailable()
+    this.executionHost=executionHost?Object.freeze({...executionHost}):undefined
+  }
+  private async executionOrigin(sessionID:string){
+    if(!this.executionHost)return
+    const origin=await this.registry.inspect(sessionID)
+    if(sessionID!==this.controllerSessionID||origin?.scope!=="controller"||origin.sessionID!==sessionID||
+      origin.hostId!==this.executionHost.originHostId)nativeUnavailable()
+  }
+  private async preparationContext(sessionID:string,assignmentId:string,generation:string,signal:AbortSignal){
+    if(!this.executionHost)return this.registry.preparationContext(sessionID,assignmentId,generation,signal)
+    await this.executionOrigin(sessionID)
+    return this.executionHost.preparationContext(sessionID,assignmentId,generation,signal)
+  }
   private async assignment(channel:BoundWorkChannel,id:string,taskId:string,signal:AbortSignal){
     let cursor:string|null=null,count=0;const seen=new Set<string>()
     do{
@@ -110,11 +131,24 @@ export class NativeWorkerPreparation {
   private async execute(selectionJSON:string,sessionID:string,signal:AbortSignal,channel:BoundWorkChannel,preparationId?:string,callKey?:string,planned?:PlannedAttempt){
     const actual={sessionID,signal}
     await this.registry.sourceIdentity(actual.sessionID,actual.signal)
+    await this.executionOrigin(actual.sessionID)
     const selection=closedObject(parse(selectionJSON),["task","manifest","profile","resources","reviewSubjects"])
     if(selection.task?.projectId!==this.config.projectId||selection.manifest?.key?.projectId!==this.config.projectId||
       selection.manifest.family!=="input-manifests"||selection.profile?.projectId!==this.config.projectId||
       !Array.isArray(selection.resources)||!selection.resources.length||!Array.isArray(selection.reviewSubjects))nativeUnavailable()
-    await this.admission?.preparation(selection,signal)
+    let retainedAssignmentId:string|undefined
+    if(preparationId!==undefined){
+      const original=await this.custody.read("preparation-driver",preparationId)
+      if(original!==undefined){
+        const retained=parse(original)
+        if(retained.id!==preparationId||retained.controllerSessionID!==sessionID||
+          retained.selectionJSON!==contextJSON(selection)||typeof retained.reserveJSON!=="string")nativeUnavailable()
+        const reservation=parse(retained.reserveJSON)
+        if(reservation.operation==="reserve_assignment"&&reservation.projectId===this.config.projectId&&
+          uuidPattern.test(reservation.payload?.assignmentId))retainedAssignmentId=reservation.payload.assignmentId
+      }
+    }
+    await this.admission?.preparation(selection,signal,retainedAssignmentId)
     await this.custody.initialize()
     let id=preparationId
     if(id===undefined){
@@ -165,13 +199,13 @@ export class NativeWorkerPreparation {
       if(retained.projectId!==this.config.projectId||retained.operation!=="bind_dispatch_attempt"||!same(retained.payload,payload)||!uuidPattern.test(retained.requestKey))nativeUnavailable()
        const bindChannel=await this.registry.dispatchAttemptChannel(actual.sessionID)
        if(bindChannel.scope!=="controller"||bindChannel.projectID!==this.config.projectId)nativeUnavailable()
-       await this.admission?.preparation(selection,signal)
+        await this.admission?.preparation(selection,signal,expected.assignmentId)
       const bound=await sendContext(bindChannel,"commands",binding,actual.signal)
       if(bound.kind!=="settled"||bound.outcome?.kind!=="success")return {preparationId:id,phase:"attempt-binding-held",outcome:bound}
       if(bound.identity?.projectId!==this.config.projectId||bound.identity?.operation!=="bind_dispatch_attempt"||bound.identity?.requestKey!==retained.requestKey||
         bound.outcome?.result?.key?.projectId!==this.config.projectId||bound.outcome?.result?.key?.id!==id)nativeUnavailable()
     }
-    await this.admission?.preparation(selection,signal)
+    await this.admission?.preparation(selection,signal,expected.assignmentId)
     const result=await sendContext(channel,"commands",job.reserveJSON,actual.signal)
     if(result.kind!=="settled"||result.outcome?.kind!=="success")return {preparationId:id,phase:"reservation-held",outcome:result}
     let current=await this.assignment(channel,expected.assignmentId,selection.task.taskId,actual.signal),a=current.payload
@@ -179,13 +213,13 @@ export class NativeWorkerPreparation {
       a.executionGeneration?.value!=="0"||!same(a.intendedExecution,expected.intendedExecution))nativeUnavailable()
     const credential=await this.registry.prepare(job.principalId,job.credentialId)
     if(!a.binding){
-      await this.admission?.preparation(selection,signal)
+      await this.admission?.preparation(selection,signal,expected.assignmentId)
       const prepared=await this.passive.prepare(expected.assignmentId,"0",actual.signal)
       const observation=await this.passive.proof(expected.assignmentId,"0");if(!observation)nativeUnavailable()
       const enrollmentName="preparation-enroll"
       let enrollment=await this.custody.read(enrollmentName,id)
       if(enrollment===undefined){
-        const frame=await this.registry.preparationContext(actual.sessionID,expected.assignmentId,"0",actual.signal)
+        const frame=await this.preparationContext(actual.sessionID,expected.assignmentId,"0",actual.signal)
         enrollment=contextJSON({formatVersion:3,projectId:this.config.projectId,requestKey:job.enrollmentKey,operation:"register_delegation",payload:{
           delegationId:job.delegationId,binding:{controllerId:this.config.controllerId,projectId:this.config.projectId,principalId:credential.principalId,
             initialCredentialId:credential.credentialId,taskId:expected.task.taskId,assignmentId:expected.assignmentId,executionId:expected.intendedExecution.executionId,
@@ -194,18 +228,18 @@ export class NativeWorkerPreparation {
         await this.custody.retain(enrollmentName,id,enrollment)
       }
       const enroller=await this.registry.preparationEnrollmentChannel(actual.sessionID)
-      await this.admission?.preparation(selection,signal)
+       await this.admission?.preparation(selection,signal,expected.assignmentId)
       const enrolled=await sendContext(enroller,"commands",enrollment,actual.signal)
       if(enrolled.kind!=="settled"||enrolled.outcome?.kind!=="success")return {preparationId:id,phase:"enrollment-held",outcome:enrolled}
       let bind=await this.custody.read("preparation-bind",id)
       if(bind===undefined){
-        const frame=await this.registry.preparationContext(actual.sessionID,expected.assignmentId,"0",actual.signal),i=parse(frame.intentJSON)
+         const frame=await this.preparationContext(actual.sessionID,expected.assignmentId,"0",actual.signal),i=parse(frame.intentJSON)
         bind=contextJSON({formatVersion:3,projectId:this.config.projectId,requestKey:job.bindKey,operation:"bind_assignment",payload:{assignmentId:expected.assignmentId,
           expectedGeneration:parse(frame.assignmentJSON).payload.generation,intentId:i.key.id,expectedIntentGeneration:i.payload.generation,nativeHostId:this.config.hostId,
           nativeSessionId:prepared.sessionID,workspaceId:expected.workspaceId,observations:[{kind:"artifact",artifact:parse(observation.snapshotJSON)}],bodies:[]}})
         await this.custody.retain("preparation-bind",id,bind)
       }
-      await this.admission?.preparation(selection,signal)
+      await this.admission?.preparation(selection,signal,expected.assignmentId)
       const bound=await sendContext(channel,"commands",bind,actual.signal)
       if(bound.kind!=="settled"||bound.outcome?.kind!=="success")return {preparationId:id,phase:"binding-held",outcome:bound}
       current=await this.assignment(channel,expected.assignmentId,selection.task.taskId,actual.signal);a=current.payload
@@ -213,11 +247,26 @@ export class NativeWorkerPreparation {
     if(!a.binding||a.execution?.executionId!==expected.intendedExecution.executionId||a.execution.principalId!==credential.principalId||
       a.execution.credentialId!==credential.credentialId||a.delegationId!==job.delegationId||!same(a.intendedExecution,expected.intendedExecution))nativeUnavailable()
     const directory=path.join(this.config.worktreeParent,expected.workspaceId)
-    await this.admission?.preparation(selection,signal)
-    await this.registry.bind(expected.intendedExecution.nativeSessionId,credential.credentialId,directory,
-      {assignmentId:expected.assignmentId,executionGeneration:"0",bindingJSON:contextJSON(a.binding)})
+    await this.admission?.preparation(selection,signal,expected.assignmentId)
+    const subject={assignmentId:expected.assignmentId,executionGeneration:"0",bindingJSON:contextJSON(a.binding)}
+    if(this.executionHost){
+      await this.executionOrigin(actual.sessionID)
+      await this.executionHost.bind(expected.intendedExecution.nativeSessionId,credential.credentialId,directory,subject,
+        async()=>{if(!this.admission)nativeUnavailable();await this.admission.preparation(selection,signal,expected.assignmentId)})
+    }else {
+      await this.registry.bind(expected.intendedExecution.nativeSessionId,credential.credentialId,directory,subject)
+    }
+    // A review ticket itself binds the final service packet to this canonical binding, so its
+    // issuance must follow binding. Never manufacture/omit that ticket to make preparation pass.
+    // The review lifecycle issues it before initial-start packet materialization and any prompt.
+    const contextDelivery=expected.intendedExecution.template==="reviewer-v1"?"awaiting-service-review-ticket":"installed"
+    if(contextDelivery==="installed"){
+      if(this.executionHost)await this.executionHost.deliverContext(expected.intendedExecution.nativeSessionId,signal)
+      else await this.passive.deliverContext(this.registry,expected.intendedExecution.nativeSessionId,signal)
+    }
     return {preparationId:id,phase:"binding-confirmed",state:a.state,currentIntent:a.currentIntent,assignmentId:expected.assignmentId,executionGeneration:"0",binding:a.binding,
-      assignmentSelector:{family:"assignments",key:current.key,generation:a.generation},execution:a.execution,nativeSessionId:expected.intendedExecution.nativeSessionId,workspaceId:expected.workspaceId}
+      assignmentSelector:{family:"assignments",key:current.key,generation:a.generation},execution:a.execution,nativeSessionId:expected.intendedExecution.nativeSessionId,workspaceId:expected.workspaceId,
+      contextDelivery}
   }
 }
 
@@ -229,11 +278,12 @@ export class NativeDispatchFrontier {
   private readonly lastScan=new Map<string,{basis:string;at:number}>()
   private timer:ReturnType<typeof setInterval>|undefined
   private scanning=false
+  private scanCompletion:Promise<void>=Promise.resolve()
   private dirty=false
   private closed=false
   private failure:unknown
   private readonly reconciledStarts=new Set<string>()
-  constructor(private readonly registry:NativeCredentialRegistry,private readonly preparation:NativeWorkerPreparation,
+  constructor(private readonly registry:NativeCredentialRegistry,private readonly preparation:NativeWorkerPreparer,
     private readonly initial:NativeInitialStart,private readonly custody:LinuxNativeCustody,private readonly sessionID:string,
     private readonly planId:string,private readonly capacity:number,private readonly pollMillis:number,
     private readonly admission?:LaunchAdmission){
@@ -248,7 +298,19 @@ export class NativeDispatchFrontier {
   wake(){
     if(this.closed)return
     this.dirty=true
-    if(!this.scanning)void this.drain()
+    if(!this.scanning)this.scanCompletion=this.drain()
+  }
+  /** Request a normal reconciliation turn and await its actual scan/queued-operation completion.
+   * This is NOT task completion, native-writer quiescence or permission to repeat an unknown effect.
+   * Callers bound their wait externally; ordinary polling uses the same drain and retained IDs. */
+  async reconcileTurn(){
+    if(this.closed)nativeUnavailable()
+    this.wake()
+    await this.scanCompletion
+    // A turn is finite: later polls and completion-triggered scans belong to later turns.
+    // Waiting for global idleness here can chase retries forever and flood admission.
+    await Promise.allSettled([...this.inflight.values()])
+    if(this.closed)nativeUnavailable()
   }
   private async drain(){
     this.scanning=true
@@ -411,6 +473,8 @@ export class NativeDispatchFrontier {
   }
   async close(){
     this.closed=true;this.dirty=false;if(this.timer)clearInterval(this.timer);this.timer=undefined
-    this.controller.abort();await Promise.allSettled([...this.inflight.values()])
+    this.controller.abort()
+    await Promise.allSettled([this.scanCompletion])
+    await Promise.allSettled([...this.inflight.values()])
   }
 }

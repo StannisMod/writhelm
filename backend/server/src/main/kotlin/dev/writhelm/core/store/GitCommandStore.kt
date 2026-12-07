@@ -23,12 +23,29 @@ internal class StoreSnapshot internal constructor(val oid: GitOid,entries: Map<S
 internal class GitCommandStore private constructor(private val owner: RuntimeOwner,private val git: NativeGit,
     val storeId: UUID,private val ports: StorePorts,private val bounds: StoreBounds,private val publication: PublicationDriver): AutoCloseable {
     /** Dispensable proof bound to this exact validated immutable H, never a canonical side counter.
-     * Created only by genesis, successful full audit, or confirmed single-parent publication. */
+     * Created by genesis, current-state/journal validation, full audit, or confirmed publication. */
     private class ValidatedHead(val snapshot: StoreSnapshot,val publishedCommitCount: Int) {
         init { integrity(publishedCommitCount>0) }
     }
     private var validated: ValidatedHead?=null
     private var closed=false
+    private var diagnosticIntegrityFailure=false
+    internal val verificationStatistics get()=git.statistics.copy()
+    /** Explicit diagnostic, not an admission shortcut or a canonical assessment. */
+    @Synchronized fun auditHistory() {
+        usable()
+        val head=git.head()
+        try{
+            audit(head,true)
+            integrity(git.head()==head)
+        }catch(error:StoreFault){
+            if(error.problem in setOf(StoreProblem.INTEGRITY,StoreProblem.UNSUPPORTED))diagnosticIntegrityFailure=true
+            throw error
+        }catch(error:CodecFault){
+            if(error.problem!=CodecProblem.RESOURCE_UNAVAILABLE)diagnosticIntegrityFailure=true
+            throw error
+        }
+    }
     private val journalVersion=if(ports.h1==null)2 else 3
     private val policyVersion=if(ports.h1==null)1 else 2
     private val commandHeader=obj("formatVersion" to num(journalVersion))
@@ -205,7 +222,11 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
             return CommandResult.Refused(StoreProblem.UNAVAILABLE)
         } finally { git.deadlineNanos=Long.MAX_VALUE }
     }
-    private fun usable() { if(closed)fail(StoreProblem.RECOVERY_REQUIRED); owner.requireUsable() }
+    private fun usable() {
+        if(closed)fail(StoreProblem.RECOVERY_REQUIRED)
+        if(diagnosticIntegrityFailure)fail(StoreProblem.INTEGRITY)
+        owner.requireUsable()
+    }
     private fun decodeReceipt(bytes: ByteArray,path: String): Receipt=JournalCodec.decode(bytes,path).also { if(it.journalVersion!=journalVersion)fail(StoreProblem.UNSUPPORTED) }
     private fun capture(): ValidatedHead {
         val head=git.head(); validated?.let {
@@ -215,7 +236,8 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
             val ancestry=git.call(listOf("merge-base","--is-ancestor",it.snapshot.oid.hex,head.hex))
             integrity(ancestry.exit==0 && ancestry.stderr.isEmpty() && ancestry.output.isEmpty())
         }
-        return audit(head).also { validated=it }
+        // Unexpected movement still requires the full historical/domain reconciliation.
+        return audit(head,true).also { validated=it }
     }
     private fun snapshot(oid: GitOid): StoreSnapshot {
         val bytes=git.call(listOf("ls-tree","-rz","--full-tree",oid.hex),outputLimit=bounds.treeBytes).checked()
@@ -289,12 +311,12 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
         integrity(parents.size<=1)
         return parents
     }
-    private fun audit(head: GitOid): ValidatedHead {
+    private fun audit(head: GitOid,temporalAudit:Boolean): ValidatedHead {
         val priorDeadline=git.deadlineNanos
         git.deadlineNanos=minOf(priorDeadline,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(bounds.auditMillis))
-        try { return auditWithinBudget(head) } finally { git.deadlineNanos=priorDeadline }
+        try { return auditWithinBudget(head,temporalAudit) } finally { git.deadlineNanos=priorDeadline }
     }
-    private fun auditWithinBudget(head: GitOid): ValidatedHead {
+    private fun auditWithinBudget(head: GitOid,temporalAudit:Boolean): ValidatedHead {
         // Startup/reconciliation only: native object/tree/commit hashes are checked separately from
         // core domain digests. Never put a whole-object audit on the recognized normal-write path.
         val objects=git.call(listOf("fsck","--strict","--no-progress","--no-reflogs","--no-dangling",head.hex))
@@ -317,8 +339,9 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
                 val added=s.entries.keys.filter { it.startsWith("commands/receipts/") && it !in previous.entries }
                 integrity(added.size==1)
                 val receipt=decodeReceipt(s.file(added.single())!!,added.single())
-                validateBoundary(previous,s,receipt)
-                ports.validateHistoricalReceipt(previous,receipt)
+                validateBoundary(previous,s,receipt,temporalAudit)
+                ports.validateReceiptReferences(previous,receipt)
+                if(temporalAudit)ports.validateHistoricalReceipt(previous,receipt)
             }
             previous=s; current=s
         }
@@ -327,7 +350,7 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
         validateSnapshot(result)
         return ValidatedHead(StoreSnapshot(result.oid,result.entries,git,observe=ports.fileRead),history.size)
     }
-    private fun validateBoundary(h: StoreSnapshot,c: StoreSnapshot,receipt: Receipt) {
+    private fun validateBoundary(h: StoreSnapshot,c: StoreSnapshot,receipt: Receipt,temporalAudit:Boolean=true) {
         integrity(receipt.storeId==storeId && receipt.validatedAt==h.oid && parents(c.oid)==listOf(h.oid))
         integrity(receipt.path !in h.entries && receipt.path in c.entries)
         val actual=(h.entries.keys+c.entries.keys).filter { h.entries[it]!=c.entries[it] }.toSet()
@@ -342,7 +365,7 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
         validateResultReference(c,receipt)
         // Required H1 joint/historical validation sees this exact original edge, not a later head.
         // Both snapshots retain their active command/audit meters; no temporary after-record join.
-        ports.h1?.validateBoundary?.invoke(h,c,receipt)
+        if(temporalAudit)ports.h1?.validateBoundary?.invoke(h,c,receipt)
     }
     /** Cross-namespace enrollment coupling is a publication invariant, not three independent writes.
      * Full delegation authority/reference laws still belong to the required AUTH/CORE validators. */
@@ -620,6 +643,31 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
     }
     @Synchronized override fun close() { if(closed)return; closed=true; owner.close() }
     companion object {
+        /** Trusted operator adapter only. No model/API command and no automatic legacy-marker
+         * adoption. [admitWhileFenced] must prove original effect exclusion under a continuously held
+         * external fence; it is rechecked with actual store ownership before and after validation. */
+        internal fun reconcileReadOnlyStartup(directory:Path,storeId:UUID,ports:StorePorts,expectedHead:GitOid,
+            expectedWitness:ByteArray,admitWhileFenced:()->Unit) {
+            require(expectedWitness.size in 1..4096)
+            admitWhileFenced()
+            RuntimeOwner.acquireReadOnlyReconciliation(directory).use {owner->
+                fun witness(){
+                    val path=directory.resolve("runtime-active")
+                    integrity(Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS) && Files.size(path)==expectedWitness.size.toLong() &&
+                        Files.readAllBytes(path).contentEquals(expectedWitness))
+                    admitWhileFenced()
+                }
+                witness()
+                val git=NativeGit(owner);git.qualify();git.verifyRepository()
+                integrity(git.head()==expectedHead)
+                val store=GitCommandStore(owner,git,storeId,ports,StoreBounds(),PublicationDriver.Native)
+                // Full explicit temporal audit for this exceptional recovery, not the normal open.
+                store.audit(expectedHead,true)
+                integrity(git.head()==expectedHead)
+                witness()
+                owner.confirmReadOnlyReconciliation()
+            }
+        }
         fun initialize(directory: Path,storeId: UUID,files: List<StoreFile>,ports: StorePorts,bounds: StoreBounds=StoreBounds(),processBounds: ProcessBounds=ProcessBounds(),publication: PublicationDriver=PublicationDriver.Native,admission: AdmissionPolicy=AdmissionPolicy()): GitCommandStore {
             val owner=RuntimeOwner.acquire(directory)
             try {
@@ -646,7 +694,9 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
             val owner=RuntimeOwner.acquire(directory)
             try {
                 val git=NativeGit(owner,processBounds); git.qualify(); git.verifyRepository()
-                val store=GitCommandStore(owner,git,storeId,ports,bounds,publication); store.validated=store.audit(git.head()); return store
+                val store=GitCommandStore(owner,git,storeId,ports,bounds,publication)
+                store.validated=store.audit(git.head(),false)
+                return store
             } catch(e: Exception) { owner.close(); throw e }
         }
     }

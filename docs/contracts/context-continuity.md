@@ -8,6 +8,24 @@ compaction/extraction implementation or qualification claimed. Replaces proposed
 
 ## CT-01 — Disposable context, recoverable operational knowledge
 
+### Owner clarification — external native context is not a Writhelm admission request
+
+Owner directed on 2026-11-28: Writhelm delivers its required scoped instructions when needed;
+it does not own or whitelist all messages received by a harness session. Native notices,
+instruction updates and other plugins' messages must not abort an otherwise admitted ordinary
+turn solely because Writhelm does not recognize their rendered shape or cannot associate them
+with a native ledger ID. Preserve the actual external context without silently removing it.
+
+Rendered context observation and proven ledger provenance are separate. Retain actual rendered
+bytes separately from verified ledger references; never invent IDs or promote unverified external
+text into canonical authority, approved knowledge or evidence. If a particular Writhelm operation
+requires unavailable provenance, hold that operation with an explicit reason, not the entire
+ordinary session merely because its observation is incomplete.
+
+This does not remove current authority, mandatory Writhelm packet, ACTIVE, tool/effect permission,
+secret-disclosure or other independently required admission checks. This clarification is accepted
+intent; correction of existing implementations and behavioral qualification remain separate work.
+
 Information needed to continue/justify work must not exist only in conversation. Tasks, reports and
 linked structured memory retain it or accessible exact source/artifact references. Real code/files/
 systems/processes still exist and must be reconciled against records. Don't copy whole corpora or
@@ -23,6 +41,16 @@ semantically applicable norm. Manifest records original versions/clauses/inclusi
 Mandatory source text isn't replaced by paraphrase. Missing/denied/withdrawn/ambiguous/conflicting/
 oversized inputs refuse/escalate, not omit/latest-fallback. Older valid snapshots allowed. Structural
 closure isn't semantic completeness; optional examples/retrieval remain explicitly non-normative.
+
+Owner-approved C4 completion (2026-11-23): before requesting native start, the service rechecks the
+exact bound assignment's current declared input/approval/access/applicability/body/claim closure,
+independently observed snapshots and complete materialized mandatory packet at captured H.
+Selected profile reserves and a finite conservative byte envelope must fit; this is not universal
+tokenizer certification, and actual native request accounting remains an independent inference gate.
+Only successful declared-packet verification supplies that phase's packet-readiness fact. It is not
+proof of undiscovered semantic applicability, native delivery, owner choice, qualification or writer
+termination. Actual held native packet/digest confirmation, canonical ACTIVE and permission release
+remain distinct mandatory barriers; no missing input is replaced by a fixture or ready flag.
 
 Fixed input base differs from progressively loaded view. Worker may inspect more files/material and
 read required SOPs from the same pinned base without task/rebind solely for that read. Keep exact

@@ -6,6 +6,7 @@ import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
 import { nativeUnavailable } from "./native-runtime-client.js"
 import { sendContext } from "./native-context-protocol.js"
+import type { LinuxNativeCustody } from "./native-runtime-custody.js"
 
 const parse=(s:string)=>exactJSON(s,nativeUnavailable)
 const same=(a:unknown,b:unknown)=>contextJSON(a)===contextJSON(b)
@@ -16,14 +17,55 @@ const taskRecord=(entry:{taskJSON:string;closedJSON?:string|null})=>
 export interface LaunchAdmission {
   plan(planJSON:string,signal?:AbortSignal):Promise<void>
   task(task:unknown,signal:AbortSignal):Promise<void>
-  preparation(selection:unknown,signal:AbortSignal):Promise<void>
+  preparation(selection:unknown,signal:AbortSignal,assignmentId?:string):Promise<void>
   assignment(key:unknown,generation:unknown,signal:AbortSignal):Promise<void>
 }
 /** One production admission object for direct, automatic and recovered launch drivers.
  * Uses fresh controller-authorized service records, never model readiness/started assertions. */
 export class NativeLaunchAdmission implements LaunchAdmission {
   constructor(readonly order:NativeOwnerOrder,private readonly registry:NativeCredentialRegistry,
-    private readonly sessionID:string,private readonly projectId:string){}
+    private readonly sessionID:string,private readonly projectId:string,
+    private readonly provenance?:Pick<LinuxNativeCustody,"scan"|"read">){}
+  /** A selected umbrella plan authorizes its mandatory derived review, not unrelated work.
+   * Check protected service provenance against the current selected plan; a task name, template
+   * or model claim is never enough. Ordinary service boundaries own current readiness/authority.
+   * No extra owner choice or worker dispatch grant is introduced. */
+  private async derivedSelection(task:unknown,current:any,frame:any,signal:AbortSignal):Promise<any>{
+    if(!this.provenance)return undefined
+    await this.registry.sourceIdentity(this.sessionID,signal)
+    const entries=await this.provenance.scan("candidate-review-automatic")
+    if(entries.length>256)nativeUnavailable()
+    const matches=[]
+    for(const entry of entries){
+      const original=parse(entry.raw),selection=parse(original.selectionJSON)
+      if(!same(selection.task,task))continue
+      const basis=parse(original.ticketBasisJSON)
+      if(original.sessionID!==this.sessionID||original.projectId!==this.projectId||
+        contextJSON(basis.plan)!==current.selection.planRefJSON)nativeUnavailable()
+      const key=contextJSON([basis.assemblyId,basis.checkPlanId])
+      if(createHash("sha256").update(key).digest("hex")!==entry.keyDigest)nativeUnavailable()
+      // Owner scope is ancestry, not a duplicate preparation/readiness/authority workflow.
+      // These are protected original service-produced bytes. Ordinary service reservation/start
+      // independently revalidate current inputs, checks, ticket and authority at their boundaries.
+      const create=parse(original.taskCommandJSON),pin=parse(original.manifestCommandJSON)
+      if(create.operation!=="create_task_revision"||pin.operation!=="pin_input_manifest"||
+        !same(create.payload?.key,task)||!same(pin.payload?.data?.task,task)||
+        !same(pin.payload?.key,selection.manifest?.key)||!selection.reviewSubjects?.length||
+        !same(basis.selected,selection.reviewSubjects))nativeUnavailable()
+      const manifest=contextJSON({formatVersion:1,family:"input-manifests",key:pin.payload.key,payload:pin.payload.data})
+      if(selection.manifest.family!=="input-manifests"||
+        createHash("sha256").update(manifest).digest("hex")!==selection.manifest.digest)nativeUnavailable()
+      const dependencies=create.payload.data.dependencies
+      if(!Array.isArray(dependencies)||dependencies.length!==frame.entries.length||
+        !same(dependencies.map((item:any)=>item.selectedResult),basis.selected)||
+        frame.entries.some((item:any)=>!dependencies.some((dependency:any)=>same(dependency.producer,parse(taskRecord(item)).key))))
+        nativeUnavailable()
+      if(await this.provenance.read("candidate-review-automatic",key)!==entry.raw)nativeUnavailable()
+      matches.push(selection)
+    }
+    if(matches.length>1)nativeUnavailable()
+    return matches[0]
+  }
   async propose(planId:string,edges:ReadonlyArray<{taskId:string;after:readonly string[]}>,proposalId:string=randomUUID()){
     const frame=await this.registry.dispatchContext(this.sessionID,planId)
     const tasks=frame.entries.map((entry:any)=>{
@@ -68,9 +110,19 @@ export class NativeLaunchAdmission implements LaunchAdmission {
     const frame=await this.registry.dispatchContext(this.sessionID,plan.key.id,signal)
     if(reference(frame.planJSON)!==current.selection.planRefJSON)throw new OwnerOrderHold("OWNER_ORDER_PLAN_CHANGED")
     const row=frame.entries.find((entry:any)=>same(parse(taskRecord(entry)).key,task))
-    if(!row)throw new OwnerOrderHold("OWNER_ORDER_TASK_NOT_SELECTED")
-    await this.order.admit(reference(frame.planJSON),reference(taskRecord(row)),async prior=>{
-      const key=parse(prior).key
+    if(!row){
+      if(!await this.derivedSelection(task,current,frame,signal))throw new OwnerOrderHold("OWNER_ORDER_TASK_NOT_SELECTED")
+      await this.order.admit(reference(frame.planJSON),undefined,async()=>"unknown")
+      await this.registry.sourceIdentity(this.sessionID,signal)
+      return
+    }
+    // A canonical dependency closure is a governed descendant of the selected task, not a new
+    // owner permission checkpoint. Preserve the original task reference/order as its ancestor.
+    const ancestor=row.closedJSON&&current.selection.tasks.some((item:any)=>item.taskJSON===reference(row.taskJSON))?
+      reference(row.taskJSON):reference(taskRecord(row))
+    await this.order.admit(reference(frame.planJSON),ancestor,async prior=>{
+      const entry=frame.entries.find((item:any)=>reference(item.taskJSON)===prior||reference(taskRecord(item))===prior)
+      const key=entry?parse(taskRecord(entry)).key:parse(prior).key
       const assignments=await this.records("assignments",key.taskId,signal)
       const matching=assignments.filter(a=>same(a.payload?.task,key))
       // A fresh ACTIVE record is sufficient evidence of launch, not completion or acceptance.
@@ -98,15 +150,34 @@ export class NativeLaunchAdmission implements LaunchAdmission {
     if(!record||BigInt(record.payload.generation.value)<BigInt(expected.value))nativeUnavailable()
     const a=record.payload
     await this.preparation({task:a.task,manifest:a.manifest,profile:a.profile,resources:a.requiredResources,
-      reviewSubjects:a.reviewSubjects},signal)
+      reviewSubjects:a.reviewSubjects},signal,record.key.id)
   }
-  async preparation(selection:unknown,signal:AbortSignal){
+  async preparation(selection:unknown,signal:AbortSignal,assignmentId?:string){
     const supplied=parse(contextJSON(selection)),current=await this.order.current(),plan=parse(current.selection.planRefJSON)
     const frame=await this.registry.dispatchContext(this.sessionID,plan.key.id,signal)
+    if(reference(frame.planJSON)!==current.selection.planRefJSON)throw new OwnerOrderHold("OWNER_ORDER_PLAN_CHANGED")
     const row=frame.entries.find((entry:any)=>same(parse(taskRecord(entry)).key,supplied.task))
-    if(!row)throw new OwnerOrderHold("OWNER_ORDER_TASK_NOT_SELECTED")
-    const expected=row.closedJSON?parse(row.closedJSON).selectionJSON:row.selectionJSON
-    if(!same(parse(expected),supplied))throw new OwnerOrderHold("OWNER_ORDER_INPUTS_CHANGED")
+    const projected=row?parse(row.closedJSON?parse(row.closedJSON).selectionJSON:row.selectionJSON):
+      await this.derivedSelection(supplied.task,current,frame,signal)
+    if(!projected)throw new OwnerOrderHold("OWNER_ORDER_TASK_NOT_SELECTED")
+    if(!same(projected,supplied)){
+      // Resource generations are reservation preconditions, not immutable task inputs. Acquiring
+      // this exact assignment advances them. Only an explicit current canonical owned assignment
+      // may reconcile that change; fresh preparation still requires the exact projected selection.
+      if(typeof assignmentId!=="string"||!same({...projected,resources:[]},{...supplied,resources:[]}))
+        throw new OwnerOrderHold("OWNER_ORDER_INPUTS_CHANGED")
+      const actual=(await this.records("assignments",supplied.task.taskId,signal))
+        .find(record=>record.key?.id===assignmentId)?.payload
+      const resources=(items:any[])=>items.map(item=>item.resource??item)
+      if(!actual||!["reserved","bound","active","paused"].includes(actual.state)||
+        !same(actual.task,supplied.task)||!same(actual.manifest,supplied.manifest)||!same(actual.profile,supplied.profile)||
+        !same(actual.reviewSubjects,supplied.reviewSubjects)||
+        actual.intendedExecution?.controllerId!==parse(frame.planJSON).payload.controllerId||
+        !Array.isArray(supplied.resources)||!Array.isArray(projected.resources)||
+        !same(actual.requiredResources,resources(supplied.resources))||
+        !same(resources(projected.resources),resources(supplied.resources)))
+        throw new OwnerOrderHold("OWNER_ORDER_INPUTS_CHANGED")
+    }
     await this.task(supplied.task,signal)
   }
 }

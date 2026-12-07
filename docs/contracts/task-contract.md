@@ -1,8 +1,8 @@
 # Canonical tasks, exact results and authorized acceptance
 
-Contract K-TASK, revision 6. Status: original decisions, practical-control, connected-work coordination, deterministic correction, grouped delivery and role-completion/launch-order amendments approved, including explicit
+Contract K-TASK, revision 7. Status: original decisions, practical-control, connected-work coordination, deterministic correction, grouped delivery and role-completion/launch-order amendments approved, including explicit
 state-changing planner acceptance of an exact result. No task API implementation/pilot is claimed.
-Governing scope: [K-HARNESS revision 8](agent-workflow.md), accepted D9/D10/D11/D12/D15 and
+Governing scope: [K-HARNESS revision 9](agent-workflow.md), accepted D9/D10/D11/D12/D15 and
 WH-09/10/17/19. Existing snapshot/withdrawal/authority laws remain binding.
 Ordinary project/base/settings acquisition and connected preparation follow
 [K-PREPARE revision 1](project-preparation.md); it grants no implementation launch authority.
@@ -52,6 +52,17 @@ New relevant conflict/gap is explicit and may block affected work under existing
 that every previously unknown source was mechanically certified at dispatch.
 
 ## TASK-04 — Dependencies specify consumer readiness
+
+Owner-approved preparation materialization (2026-11-22, H1-CONTRACT-VERIFICATION-001):
+fresh executable preparation retains the EV-02 finite verification specification per criterion and
+its exact approved clause selections. Complete required input closure is independent of criterion
+coverage. Context-only clauses require reasons; missing/conflicting dispositions hold preparation.
+Case boundaries/stages and independent implementation/test-adequacy review are governing plan
+obligations. Existing canonical criterion statements and gate reasons may carry this readable,
+versioned specification; they are not actual execution receipts or a new hidden record namespace.
+New authoring cannot use legacy blanket-coverage construction. Retained originals remain recoverable
+with unchanged commands/identities, but do not acquire the new profile retroactively; corrections
+require an explicit successor task/plan revision, never historical rewriting.
 
 Dependency states producer and readiness needed by consumer, not a generic DONE. Drafts may reference
 not-yet-produced work; executable inputs pin exact selected results and outstanding coverage. Using
@@ -106,6 +117,11 @@ but cannot fabricate verification or accept through blockers.
 Service verifies typed rights/bindings/required check records and explicit blockers; it does not
 automatically prove natural-language criteria or factual truth. Planner/reviewer remain accountable
 for the corresponding semantic judgment and consequential evidence checks.
+
+Before acceptance the planner reconciles each applicable planned obligation/case with actual
+evidence and the independent assessment of implementation and test adequacy. It records unresolved
+coverage/findings as held rather than replacing them with a generic passed summary. Worker delivery,
+consumer readiness, independent review, exact acceptance and integration remain separate facts.
 
 Independent review of implementation remains required under its verification plan and may cover a
 related result/change set rather than a full cycle per tiny task. Planner checks reviewer reports;

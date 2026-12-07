@@ -124,6 +124,18 @@ export class LinuxGitWitness {
     if(await text(["rev-parse","--show-object-format"])!==snapshot.commit.algorithm||
       await text(["rev-parse","--verify",snapshot.commit.hex+"^{tree}"])!==snapshot.tree.hex)nativeUnavailable()
   }
+  /** Read-only original-input observation. Never creates/repairs a missing retained ref. A newer
+   * clean HEAD does not retarget the selected immutable input; dirty owner bytes remain untouched. */
+  async verifyRetainedInput(source:string,snapshot:GitSnapshot,signal:AbortSignal):Promise<void>{
+    await this.observeSource(source,snapshot.repositoryId,snapshot.retainedLocatorId,signal)
+    await this.qualifySource(source,snapshot,signal)
+    const ref=`refs/writhelm/inputs/${snapshot.retainedLocatorId}`
+    for(let i=0;i<2;i++){
+      const actual=(await this.run(source,["show-ref","--verify","--hash",ref],signal)).toString("utf8").trim()
+      if(actual!==snapshot.commit.hex)nativeUnavailable()
+      await this.qualifySource(source,snapshot,signal)
+    }
+  }
   /** Checks one locator-specific ref and exact commit/tree. Observation alone is neither an
    * authorized retention operation nor a durability, assignment-binding or fencing guarantee. */
   async verifyRetainedRef(source:string,snapshot:GitSnapshot,signal:AbortSignal):Promise<void>{

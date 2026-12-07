@@ -10,7 +10,9 @@ import { LinuxWorkRequestCustody, registerConnectedWorkTools } from "./connected
 import { ModelReads } from "./model-read.js"
 import { NativeOwnerOrder, OwnerOrderHold } from "./native-owner-order.js"
 import { NativeLaunchAdmission } from "./native-launch-admission.js"
-import { NativeRoleContinuation } from "./native-role-continuation.js"
+import { NativeRoleContinuation,observeNativeContinuationAdmission,NativeContinuationNotSent } from "./native-role-continuation.js"
+import {PlannerIncidents} from "./planner-incidents.js"
+import {exactLink} from "./link.js"
 import { NativePlannerActivity, NativePlannerProgress } from "./native-planner-progress.js"
 import { NativePlannerWait } from "./native-planner-wait.js"
 import { ProtectedNativeBridge } from "./native-bridge.js"
@@ -19,16 +21,19 @@ import { listenNativeTransport } from "./native-transport.js"
 import { prepareNativePeerProofs } from "./native-bootstrap-secrets.js"
 import { NativeContextSources } from "./native-context-source.js"
 import { NativePassiveWorkers } from "./native-passive-worker.js"
-import { NativeWorkerPreparation, NativeDispatchFrontier } from "./native-worker-preparation.js"
+import { NativeWorkerPreparation, NativeDispatchFrontier,type NativeWorkerPreparer } from "./native-worker-preparation.js"
+import {selectNativeWorkerPreparation} from "./native-worker-selection.js"
+import {createSplitWorkerPreparationHost,type WorkerRecoveryReport} from "./native-worker-coordinator.js"
 import { LinuxGitWitness } from "./linux-git-witness.js"
 import { NativeResultRetention, advanceCandidateDelivery, type RetentionRequest, type CandidateDeliveryProfile,
   type CandidateTestRequest, type CandidateTestOutcome } from "./native-result-retention.js"
 import type { CandidateReviewAdapter } from "./native-result-retention.js"
 import type { CanonicalCandidateReview } from "./native-result-retention.js"
 import { CanonicalDispatchActivation } from "./native-plan-activation.js"
-import { CanonicalCandidateActivation } from "./native-candidate-activation.js"
+import { CanonicalCandidateActivation,CandidateActivationReadHold } from "./native-candidate-activation.js"
 import { NativeCandidateReviewLifecycle } from "./native-candidate-review.js"
 import { NativeAutomaticCandidateReview } from "./native-automatic-review.js"
+import {retainAndPublishReviewInputs,originalReviewInputJudgment} from "./native-review-inputs.js"
 import { NativeProjectChecks, decodeProjectCheckProfile, bindProjectCheckTemplate, type ProjectCheckProfile } from "./native-project-checks.js"
 import type { Info as NativeToolInfo, ToolContext as NativeToolCall } from "@opencode/plugin/promise/tool"
 import { closedObject, uuidPattern } from "./native-runtime-client.js"
@@ -36,7 +41,8 @@ import { exactJSON } from "./strict-json.js"
 import { contextJSON } from "./native-context-codec.js"
 import type { NativeCredentialRegistry } from "./native-credentials.js"
 import { NativeInitialAdapter } from "./native-initial.js"
-import { NativeInitialStart } from "./native-initial-start.js"
+import { NativeInitialStart,type NativeInitialExecution } from "./native-initial-start.js"
+import {sendContext} from "./native-context-protocol.js"
 import type { SessionContext,SessionModelRequest,SessionPrompt } from "@opencode/plugin/promise/session"
 import { nativeContextAdmission } from "./native-context-reference.js"
 import { NativeContextPolicy } from "./native-context-policy.js"
@@ -53,7 +59,7 @@ export function resultSubmissionPreflight(registry:NativeCredentialRegistry,cust
     const outcome=await registry.originalResultReceipt(actual.sessionID,raw,actual.signal)
     if(outcome==="match")return
     const worker=getWorker(),witness=getWitness()
-    if(outcome!=="missing"||!fresh||!worker||!witness)nativeUnavailable()
+    if(outcome!=="missing"||!worker||!witness)nativeUnavailable()
     const command=exactJSON(raw,nativeUnavailable),data=command.payload?.data
     const binding=await registry.inspect(actual.sessionID)
     if(command.operation!=="submit_result"||binding?.scope!=="assignment"||
@@ -68,6 +74,15 @@ export function resultSubmissionPreflight(registry:NativeCredentialRegistry,cust
     const effect=new NativeResultRetention(sourceRoot,custody,witness,
       (r,s)=>registry.retentionPermit(actual.sessionID,r,s),
       (r,s)=>worker.resultRetentionWorktree(r.assignmentId,r.generation,r.executionId,contextJSON(r.snapshot),s))
+    if(!fresh){
+      // A pre-ingress refusal can leave the canonical receipt missing after physical retention
+      // already completed. Reconcile that exact positive receipt read-only; never repeat retention
+      // merely because the work command itself was not admitted.
+      if(!await registry.retentionPermit(actual.sessionID,request,actual.signal))nativeUnavailable()
+      if(await effect.proof(request,actual.signal)===null)nativeUnavailable()
+      if(!await registry.retentionPermit(actual.sessionID,request,actual.signal))nativeUnavailable()
+      return
+    }
     await effect.retain(request,actual.signal)
   }
 }
@@ -77,8 +92,17 @@ export type RuntimeReference=Readonly<{hostId:string;registry:NativeCredentialRe
   checkContextPolicy(sessionID:string,profileRecordJSON:string):Promise<void>;
   bridge:ProtectedNativeBridge;adapter:ConnectedNativeAdapter;initial:NativeInitialAdapter;
   admitContext(sessionID:string,event?:SessionContext):Promise<void>;admitTool(sessionID:string,toolName?:string):Promise<void>;admitModel(event:SessionModelRequest):Promise<void>;
-  admitPrompt(event:SessionPrompt):Promise<void>}>
-const runtimeReferences=new Map<string,RuntimeReference>()
+  admitPrompt(event:SessionPrompt):Promise<void>;
+  attachTools?:(target:Plugin.Context)=>Promise<{dispose():Promise<void>}>}>
+// The native loader can instantiate this module separately for a controller location and its
+// worker worktree. Share ONLY the operational host registry, not planner memory/frontiers/messages.
+// Every entry remains exact-root/host/session scoped and every consumer reenters current service
+// admission. A missing, conflicting, stale or differently shaped registry still holds.
+const runtimeRegistryKey=Symbol.for("dev.writhelm.native-runtime-references.v1")
+const existingRuntimeRegistry=Reflect.get(globalThis,runtimeRegistryKey)
+if(existingRuntimeRegistry!==undefined&&!(existingRuntimeRegistry instanceof Map))nativeUnavailable()
+const runtimeReferences:Map<string,RuntimeReference>=existingRuntimeRegistry??new Map<string,RuntimeReference>()
+if(existingRuntimeRegistry===undefined)Object.defineProperty(globalThis,runtimeRegistryKey,{value:runtimeReferences})
 export function nativeRuntimeForSession(sessionID:string):Readonly<{root:string;runtime:RuntimeReference}>|undefined {
   const matches=[...runtimeReferences].filter(([,runtime])=>runtime.registry.bound(sessionID))
   if(matches.length>1)nativeUnavailable()
@@ -99,6 +123,7 @@ export type NativeRuntimeConfiguration = Readonly<{
   serviceProof: Uint8Array; transportProof: Uint8Array
   activationStage?:(stage:string)=>Promise<void>
   ownerOrderRoot?:string
+  attachTools?:(target:Plugin.Context)=>Promise<{dispose():Promise<void>}>
   /** Trusted bootstrap-selected candidate/check execution adapter. No default command runner or
    * implicit platform qualification; absent profile leaves delivery unavailable. */
   candidateDelivery?:Readonly<{profile:CandidateDeliveryProfile;pollMillis:number;
@@ -165,12 +190,32 @@ export class NativeSessionToolRouter {
   private readonly entries=new Set<{owner:string;owns:(sessionID:string)=>Promise<boolean>;tools:Map<string,NativeToolInfo>}>()
   private closed=false
   constructor(private readonly ctx:Plugin.Context){}
+  /** Attach original executable handlers, never metadata-only tools or planner state. Every call
+   * still routes by its actual native session and rechecks its current canonical service scope. */
+  async attach(target:Plugin.Context){
+    if(this.closed)nativeUnavailable()
+    const router=this
+    const registration=await target.tool.transform(editor=>{
+      const definitions=new Map<string,NativeToolInfo>()
+      for(const entry of router.entries)for(const [name,definition] of entry.tools)definitions.set(name,definition)
+      for(const [name,definition] of definitions)editor.add({...definition,
+        execute:(input,actual)=>router.execute(name,input,actual)})
+    })
+    await target.tool.reload()
+    return registration
+  }
   private async execute(name:string,input:unknown,actual:NativeToolCall){
     if(this.closed)nativeUnavailable()
     const candidates=[] as NativeToolInfo[]
-    for(const entry of this.entries){
-      const tool=entry.tools.get(name)
-      if(tool&&await entry.owns(actual.sessionID))candidates.push(tool)
+    try{
+      for(const entry of this.entries){
+        const tool=entry.tools.get(name)
+        if(tool&&await entry.owns(actual.sessionID))candidates.push(tool)
+      }
+    }catch(error){
+      if(!(error instanceof NativeRuntimeReadHold))throw error
+      return {content:contextJSON({phase:"native-tool-admission-held",httpStatus:error.status,
+        reason:"native-service-read-unavailable",effectsAsserted:false,handlerDispatched:false})}
     }
     if(this.closed||candidates.length!==1)nativeUnavailable()
     return candidates[0]!.execute(input,actual)
@@ -261,7 +306,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
   await orderCustody.initialize()
   const launchAdmission=new NativeLaunchAdmission(new NativeOwnerOrder(orderCustody,{
     storeId:config.storeId,projectId:config.projectId,controllerId:config.controllerId,sessionID:config.controllerSessionID}),
-    registry,config.controllerSessionID,config.projectId)
+    registry,config.controllerSessionID,config.projectId,custody)
   const bridge = new ProtectedNativeBridge(registry, custody, config.controllerSessionID, config.hostId,async sessionID=>{
     const frame=await registry.workerContext(sessionID)
     await launchAdmission.assignment({projectId:config.projectId,id:frame.assignmentId},BigInt(frame.recordGeneration),
@@ -284,8 +329,10 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
   },checkContextPolicy,(sessionID,bindingJSON)=>adapter.sameBindingCooperativelyPaused(sessionID,bindingJSON),
     (sessionID,bindingJSON)=>adapter.continuedPacketMatches(sessionID,bindingJSON),
     assignment=>{const a=assignment as {key:unknown;generation:unknown}
-      return launchAdmission.assignment(a.key,a.generation,new AbortController().signal)})
-  const initialStart=new NativeInitialStart(registry,initial,custody,deployment,config.controllerSessionID,config.projectId,launchAdmission)
+       return launchAdmission.assignment(a.key,a.generation,new AbortController().signal)},true)
+   let selectInitialExecution:((bindingJSON:string,signal:AbortSignal)=>Promise<NativeInitialExecution|undefined>)|undefined
+   const initialStart=new NativeInitialStart(registry,initial,custody,deployment,config.controllerSessionID,config.projectId,launchAdmission,
+     (bindingJSON,signal)=>selectInitialExecution?.(bindingJSON,signal)??Promise.resolve(undefined))
   let automaticReview:NativeAutomaticCandidateReview|undefined
   const candidateReview=new NativeCandidateReviewLifecycle(registry,initialStart,custody,config.controllerSessionID,config.projectId,
     (profile,candidate,selection,signal)=>{
@@ -296,7 +343,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
   await config.activationStage?.("runtime-adapter-registered")
   await initial.register()
   await config.activationStage?.("runtime-initial-registered")
-  let workers:NativePassiveWorkers|undefined,preparations:NativeWorkerPreparation|undefined,dispatch:NativeDispatchFrontier|undefined
+  let workers:NativePassiveWorkers|undefined,preparations:NativeWorkerPreparer|undefined,dispatch:NativeDispatchFrontier|undefined
   let canonicalDispatch:CanonicalDispatchActivation|undefined
   let canonicalCandidate:CanonicalCandidateActivation|undefined
   let retentionProof:NativeResultRetention|undefined
@@ -312,12 +359,35 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
   const plannerActivity=new NativePlannerActivity(plannerStore,{storeId:config.storeId,projectId:config.projectId,
     controllerId:config.controllerId,sessionID:config.controllerSessionID})
   const plannerProgress=new NativePlannerProgress(plannerActivity,registry,launchAdmission.order)
+  const incidentCustody=new LinuxNativeCustody(path.join(config.ownerOrderRoot??config.root,"planner-incidents"),forbidden)
+  await incidentCustody.initialize()
+  const incidents=new PlannerIncidents(incidentCustody)
+  const incidentScope={storeId:config.storeId,projectId:config.projectId,controllerId:config.controllerId,
+    sessionID:config.controllerSessionID}
   let plannerWait:NativePlannerWait|undefined
   let roleHook:{dispose():Promise<void>}|undefined
   const roles=new NativeRoleContinuation(custody,async sessionID=>{
     if(sessionID===config.controllerSessionID){
       if(plannerWait&&!await plannerWait.permitted())nativeUnavailable()
-      return plannerProgress.observe(new AbortController().signal)
+       const frame=await plannerProgress.observe(new AbortController().signal)
+        if(!frame)return
+        const pending=await incidents.pending(incidentScope),visible=[]
+        for(const incident of pending){
+          let subject=""
+          if(incident.subject){
+            const ref=exactLink(incident.subject);if(!ref||ref.project!==config.projectId)nativeUnavailable()
+            const signal=new AbortController().signal
+            const channel=await registry.planningKnowledgeContextChannel(sessionID,signal)
+            const response=exactJSON(await channel.send("reads",contextJSON({formatVersion:1,projectId:config.projectId,
+              operation:"read_request",subject:{id:ref.requestId}}),signal),nativeUnavailable)
+            const record=response.data?.record
+            if(response.kind==="read"&&record?.payload?.requestDigest===ref.requestDigest&&
+              record?.payload?.packetDigest===ref.packetDigest)subject=incident.subject
+            else if(response.kind!=="error")nativeUnavailable()
+          }
+          visible.push({...incident,subject})
+        }
+         return {...frame,incidents:visible,candidateProgress:canonicalCandidate?.plannerProgress()??[]}
     }
     if((await registry.inspect(sessionID))?.scope!=="assignment")return
     const frame=await registry.workerContext(sessionID)
@@ -326,13 +396,24 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         new AbortController().signal)
     return {assignmentId:frame.assignmentId,executionGeneration:frame.executionGeneration,bindingJSON:frame.bindingJSON,
       nativeReady:frame.nativeReady,finishedHandoff:frame.finishedHandoff,planJSON:frame.planJSON,checkpointJSON:frame.checkpointJSON}
-  },async input=>{
+  },async(input,signal)=>{
+    try{
     if(input.sessionID===config.controllerSessionID){
       if(plannerWait&&!await plannerWait.permitted())nativeUnavailable()
-      if(!await registry.controllerPlanningAdmission(input.sessionID,new AbortController().signal))nativeUnavailable()
+      if(!await registry.controllerPlanningAdmission(input.sessionID,signal))nativeUnavailable()
     }
-    return ctx.session.synthetic(input)
-  })
+    if(signal.aborted)nativeUnavailable()
+    }catch{
+      // Only the read-only preflight is inside this catch. The native API below is deliberately
+      // outside: transport failure after dispatch must remain UNKNOWN.
+      throw new NativeContinuationNotSent()
+    }
+    return ctx.session.synthetic(input,{signal})
+   },async(sessionID,ids)=>{
+     if(sessionID!==config.controllerSessionID||
+       !await registry.controllerPlanningAdmission(sessionID,new AbortController().signal))nativeUnavailable()
+      await incidents.acknowledge(incidentScope,ids)
+    },input=>observeNativeContinuationAdmission(native.session,input))
   plannerWait=new NativePlannerWait(plannerStore,plannerActivity.scope,controller.workRoot,async()=>{
     const binding=await registry.inspect(config.controllerSessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
@@ -340,12 +421,16 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
     return {id:actual.id,directory:actual.location.directory,busy:actual.time.busy,idle:actual.time.idle,outcome:actual.outcome,
       archived:actual.time.archived!==undefined,reverted:actual.revert!==undefined,
       binding:contextJSON({hostId:binding.hostId,epoch:binding.epoch,sessionID:binding.sessionID,controllerId:config.controllerId})}
-  },roles)
+   },roles,async()=> (await incidents.pending(incidentScope)).length>0)
   let orderTimer:ReturnType<typeof setInterval>|undefined,orderWork:Promise<void>|undefined,orderClosed=false
   const orderAbort=new AbortController()
   let orderStatus="waiting-owner-order"
   const closeOrder=async()=>{orderClosed=true;if(orderTimer)clearInterval(orderTimer);orderAbort.abort();await orderWork}
   let preparationTool:{dispose():Promise<void>}|undefined,tools:{dispose():Promise<void>}|undefined
+  let workerRecoveryState:"unobserved"|"not-selected"|"observed"|"held"="unobserved"
+  let workerReconstruction:WorkerRecoveryReport|undefined
+  let workerRecoveryStage="unobserved"
+  let recoverWorkers:()=>Promise<void>=async()=>{}
   try {
   const passiveRaw=await deployment.read("passive-profile","current")
   if(passiveRaw!==undefined){
@@ -368,12 +453,68 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         await provisionHarnessExecutionDeployment({root:config.root,projectId:config.projectId,
           forbiddenAreas:[controller.workRoot,p.worktreeParent],sessionID:config.controllerSessionID,
            workRoot:controller.workRoot,profileRecordJSON},native)
-       },(selection,signal)=>launchAdmission.preparation(selection,signal))
+        },(selection,signal,assignmentId)=>launchAdmission.preparation(selection,signal,assignmentId))
     // This instance supplies only immutable proof. Effect dispatch is bound to the actual worker
     // below and still requires a separately qualified service permit, denied by default.
     retentionProof=new NativeResultRetention(controller.workRoot,custody,witness,async()=>false,async()=>false)
-    preparations=new NativeWorkerPreparation(registry,workers,custody,config.controllerSessionID,
-      {projectId:config.projectId,controllerId:config.controllerId,hostId:config.hostId,worktreeParent:p.worktreeParent},launchAdmission)
+     const legacyPreparation=new NativeWorkerPreparation(registry,workers,custody,config.controllerSessionID,
+       {projectId:config.projectId,controllerId:config.controllerId,hostId:config.hostId,worktreeParent:p.worktreeParent},launchAdmission)
+     let selectedWorkerJSON:string|undefined,splitPreparation:Promise<Readonly<{hostId:string;driver:NativeWorkerPreparer;
+       initialExecution:(sessionID:string,signal:AbortSignal)=>NativeInitialExecution}>>|undefined
+      const selectedSplit=async()=>{
+        workerRecoveryStage="retained-worker-selection"
+       const raw=await deployment.read("worker-host-selection","current")
+       if(raw===undefined){if(selectedWorkerJSON!==undefined)nativeUnavailable();return undefined}
+       if(selectedWorkerJSON!==undefined&&selectedWorkerJSON!==raw)nativeUnavailable()
+       const selection=closedObject(exactJSON(raw,nativeUnavailable),["formatVersion","kind","workerProfileJSON"])
+       if(selection.formatVersion?.value!=="1"||selection.kind!=="split-worker-selection-v1"||typeof selection.workerProfileJSON!=="string")nativeUnavailable()
+        workerRecoveryStage="current-worker-profile"
+        const profile=await registry.workerHostProfile(config.controllerSessionID,orderAbort.signal)
+        workerRecoveryStage="worker-profile-identity"
+       if(contextJSON(exactJSON(selection.workerProfileJSON,nativeUnavailable))!==contextJSON(profile))nativeUnavailable()
+       selectedWorkerJSON=raw
+       if(!splitPreparation)splitPreparation=(async()=>{
+         const split=await createSplitWorkerPreparationHost(ctx,registry,profile,{worktreeParent:p.worktreeParent,
+            repositoryId:p.repositoryId,git:witness,passiveProfileJSON:passiveRaw,agents:agents as Record<"executor-v1"|"reviewer-v1",string>,
+            admit:(selected,signal,assignmentId)=>launchAdmission.preparation(selected,signal,assignmentId),
+            recoveryStage:stage=>{workerRecoveryStage=stage}},orderAbort.signal)
+         workerReconstruction=split.recovery
+         const driver=new NativeWorkerPreparation(registry,split.passive,custody,config.controllerSessionID,
+           {projectId:config.projectId,controllerId:config.controllerId,hostId:split.hostId,worktreeParent:p.worktreeParent},
+           launchAdmission,split.executionHost)
+         return {hostId:split.hostId,driver,initialExecution:split.initialExecution}
+       })()
+       const original=splitPreparation
+       try{return await original}catch(error){if(splitPreparation===original)splitPreparation=undefined;throw error}
+     }
+     preparations=selectNativeWorkerPreparation(custody,{projectId:config.projectId,controllerId:config.controllerId,
+       controllerSessionID:config.controllerSessionID,legacyHostId:config.hostId},legacyPreparation,selectedSplit)
+     // A selected split host must reconnect even when every assignment is already bound/active;
+     // otherwise dispatch has no new preparation operation to reconstruct its observation graph.
+     recoverWorkers=async()=>{
+       if(await deployment.read("worker-host-selection","current")===undefined){workerRecoveryState="not-selected";return}
+        try{await selectedSplit();workerRecoveryState="observed";workerRecoveryStage="observed"}
+       catch{
+         workerRecoveryState="held"
+         // An unavailable/revoked worker is a scoped recovery hold, not a reason to disable its
+         // original independent planner. Later governed preparation can retry current observation.
+         await custody.retain("worker-recovery-hold",config.controllerSessionID,JSON.stringify({
+            sessionID:config.controllerSessionID,stage:"selected-host-reconnection",boundary:workerRecoveryStage,state:"held"}))
+       }
+     }
+     selectInitialExecution=async(bindingJSON,signal)=>{
+       const ref=exactJSON(bindingJSON,nativeUnavailable)
+       const channel=await registry.contextChannel(config.controllerSessionID,signal)
+       const response=await sendContext(channel,"reads",contextJSON({formatVersion:2,projectId:config.projectId,
+         operation:"read_assignment_bindings",subject:{key:ref.key,digest:ref.digest}}),signal)
+       const record=response.data,execution=record?.payload?.execution
+       if(response.kind!=="read"||record.family!=="assignment-bindings"||
+         contextJSON(record.key)!==contextJSON(ref.key)||!execution||typeof execution.nativeSessionId!=="string")nativeUnavailable()
+       if(execution.nativeHostId===config.hostId)return undefined
+       const split=await selectedSplit()
+       if(!split||split.hostId!==execution.nativeHostId)nativeUnavailable()
+       return split.initialExecution(execution.nativeSessionId,signal)
+     }
     automaticReview=new NativeAutomaticCandidateReview(registry,preparations,candidateReview,custody,config.controllerSessionID,config.projectId)
     canonicalDispatch=new CanonicalDispatchActivation(custody,config.projectId,config.controllerSessionID,
       async(planId,signal)=>{
@@ -381,7 +522,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         if(typeof frame.planJSON!=="string")nativeUnavailable()
         return {planJSON:frame.planJSON}
       },
-      planId=>new NativeDispatchFrontier(registry,preparations!,initialStart,custody,config.controllerSessionID,planId,4,1000,launchAdmission),launchAdmission)
+      planId=>new NativeDispatchFrontier(registry,preparations!,initialStart,custody,config.controllerSessionID,planId,4,5000,launchAdmission),launchAdmission)
     const explicitChecks=await deployment.read("project-check-profile","current"),templateChecks=await deployment.read("project-check-template","current")
     if(explicitChecks!==undefined&&templateChecks!==undefined)nativeUnavailable()
     const projectChecksRaw=templateChecks??explicitChecks
@@ -419,7 +560,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           return registry.candidateTestPermit(config.controllerSessionID,original,profile.planRefJSON,JSON.stringify(job),signal)
         }):undefined
         return startCandidateDeliveryLoop(controller.workRoot,custody,witness,registry,config.controllerSessionID,
-        {profile,pollMillis:1000,canonicalReview:(selected,candidate,selection,signal)=>candidateReview.advance(selected,candidate,selection,signal),
+        {profile,pollMillis:5000,canonicalReview:(selected,candidate,selection,signal)=>candidateReview.advance(selected,candidate,selection,signal),
           checkAdmission:async(job)=>job.command[0]!=="project-check-v1"||Boolean(projectChecks&&
             await projectPolicyCurrent()&&await projectChecks.current(job,profile.head)),execute:async(job,signal)=>{
           if(job.command[0]==="project-check-v1")return projectChecks?projectChecks.run(job,profile.head,signal):
@@ -431,7 +572,25 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
       })
   }
     transport = await listenNativeTransport(config.transportOrigin, config.transportProof, bridge, adapter, sources,workers,initial,
-      undefined,retentionProof)
+      undefined,retentionProof,async(requestJSON,signal)=>{
+        if(!projectPreparation)nativeUnavailable()
+        const request=closedObject(exactJSON(requestJSON,nativeUnavailable),["formatVersion","storeId","projectId",
+          "controllerId","hostId","sessionID","epoch","basis","commandDigest","taskJSON","snapshotJSON"])
+        const current=registry.scopeForPrivateProof(config.controllerSessionID) // no SDK/service reentry
+        if(!current||current.scope!=="controller"||current.hostId!==config.hostId||
+          request.formatVersion?.value!=="1"||request.storeId!==config.storeId||request.projectId!==config.projectId||
+          request.controllerId!==config.controllerId||request.hostId!==config.hostId||request.sessionID!==config.controllerSessionID||
+          request.epoch!==current.epoch||typeof request.snapshotJSON!=="string"||typeof request.taskJSON!=="string"||
+          !/^[0-9a-f]{64}$/.test(request.commandDigest))nativeUnavailable()
+        const task=closedObject(exactJSON(request.taskJSON,nativeUnavailable),["projectId","taskId","revision"])
+        const basis=closedObject(request.basis,["algorithm","hex"])
+        if(task.projectId!==config.projectId||!uuidPattern.test(task.taskId)||
+          !/^(0|[1-9][0-9]{0,18})$/.test(task.revision?.value??"")||
+          BigInt(task.revision.value)>9223372036854775807n||!["sha1","sha256"].includes(basis.algorithm)||
+          !new RegExp(`^[0-9a-f]{${basis.algorithm==="sha1"?40:64}}$`).test(basis.hex))nativeUnavailable()
+        const snapshotJSON=await projectPreparation.preparedSourceProof(request.snapshotJSON,signal)
+        return {formatVersion:1,requestJSON,snapshotJSON}
+      })
     await config.activationStage?.("runtime-transport-listening")
     const initialRecovery=await initial.restore() // no model wake, canonical transition or incarnation adoption
     await config.activationStage?.("runtime-initial-restored")
@@ -466,6 +625,17 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
       }
       const intentSchema={type:"object",additionalProperties:false,required:["intentId"],
         properties:{intentId:{type:"string",minLength:1,maxLength:128}}}
+      const reviewInputProperties={planRefJSON:{type:"string",minLength:1,maxLength:8192},
+        assemblyId:{type:"string",pattern:"^[0-9a-f-]{36}$"},checkPlanId:{type:"string",pattern:"^[0-9a-f-]{36}$"}}
+      const recordReviewInputs=async(value:any,actual:ToolContext,resume:boolean)=>{
+        const {work}=await preparationCaller(actual)
+        const knowledge=await registry.planningKnowledgeChannel(actual)
+        const scope={projectId:config.projectId,sessionID:actual.sessionID,
+          planRefJSON:value.planRefJSON,assemblyId:value.assemblyId,checkPlanId:value.checkPlanId}
+        const rationale=resume?await originalReviewInputJudgment(scope,custody):value.rationale
+        const proposal=await registry.candidateReviewInputPreparation(actual.sessionID,value.planRefJSON,value.assemblyId,value.checkPlanId,rationale,actual.signal)
+        return {content:contextJSON(await retainAndPublishReviewInputs(scope,rationale,proposal,custody,work,knowledge,actual.signal))}
+      }
       editor.add({name:"writhelm_prepare_project",
         description:"Observe and pin this chat's clean source base and actual selected native model settings; create its canonical unqualified profile and prepare deployment where current configuration allows. No owner key, model wake or launch. Dirty source holds without staging/committing it. Retry identical intentId.",
         input:intentSchema,execute:async(input,actual)=>{
@@ -474,12 +644,35 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           return {content:contextJSON(await preparation.prepare((input as any).intentId,work,actual.signal))}
         },options:{codemode:false}})
       editor.add({name:"writhelm_prepare_task",
-        description:"Prepare one exact executable implementation task from this chat's project preparation and complete approved request packets. Pins knowledge/applicability/verification/input manifests and publishes its task head. Semantic scope/closure remain planner obligations; no execution or owner approval is inferred. Use existing taskId and a new revision to finalize a retained draft. Retry identical intentId.",
+        description:"Prepare one exact executable task with contract-coverage-v1: criterion-specific approved packet/clause selectors, finite cases with contract-derived expected results, check IDs, method/boundary/stage, justified context-only clauses, test-adequacy review scope and planner acceptance rationale. Full mandatory input closure is retained separately. No blanket coverage or invented execution evidence. Correct existing tasks with a successor revision/new intent; resume retained originals with writhelm_resume_task.",
         input:projectTaskSchema(),execute:async(input,actual)=>{
           const {work,preparation}=await preparationCaller(actual)
           const knowledge=await registry.planningKnowledgeChannel(actual)
           const result=await preparation.task(input,work,knowledge,actual.signal)
           return {content:contextJSON(result)}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_prepare_review_inputs",
+        description:"Record your attributed compatibility assessment for ALL service-selected producer results of an exact checked candidate. Preserve every producer's inputs/provenance in a new review-owned basis. Missing/uncertain/conflicting meaning must be escalated, never guessed from IDs or hashes. Uses ordinary canonical commands; does not start a reviewer, approve, accept or integrate.",
+        input:{type:"object",additionalProperties:false,required:["planRefJSON","assemblyId","checkPlanId","rationale"],properties:{
+          ...reviewInputProperties,rationale:{type:"string",minLength:1,maxLength:65536}}},
+        execute:async(input,actual)=>{
+          const value=closedObject(input,["planRefJSON","assemblyId","checkPlanId","rationale"])
+          return recordReviewInputs(value,actual,false)
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_resume_review_inputs",
+        description:"Recover this exact chat's retained composed-review assessment and original command bytes after lost acknowledgement/restart. Supply only the original plan/assembly/check IDs; never invent a replacement rationale or fresh operation. Current authority and the complete exact selection are rechecked. No reviewer start, acceptance or integration.",
+        input:{type:"object",additionalProperties:false,required:["planRefJSON","assemblyId","checkPlanId"],properties:reviewInputProperties},
+        execute:async(input,actual)=>{
+          const value=closedObject(input,["planRefJSON","assemblyId","checkPlanId"])
+          return recordReviewInputs(value,actual,true)
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_resume_task",
+        description:"Recover this exact chat's already retained task preparation by original intentId only, including historical legacy terms. Never creates a new legacy task, retargets inputs or upgrades old coverage/commands. Missing original refuses; corrections require a successor task revision and new intent.",
+        input:intentSchema,execute:async(input,actual)=>{
+          const value=closedObject(input,["intentId"])
+          const {work,preparation}=await preparationCaller(actual)
+          const knowledge=await registry.planningKnowledgeChannel(actual)
+          return {content:contextJSON(await preparation.resumeTask(value.intentId,work,knowledge,actual.signal))}
         },options:{codemode:false}})
       editor.add({name:"writhelm_prepare_checks",
         description:"Select fixed trusted test/build recipes for this project within the agreed technical design. No arbitrary paths, argv, secrets, dependency installation or test execution. An empty project may select its future test recipe. Existing conflicting policy holds; this never authorizes model/worker launch.",
@@ -540,6 +733,19 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           return {content:contextJSON({available:projectCheckProfile!==undefined,profileDigest:projectCheckProfileDigest,
             checks:projectCheckProfile?.checks.map(check=>({id:check.id,timeoutMillis:check.timeoutMillis,outputBytes:check.outputBytes}))??[]})}
         },options:{codemode:false}})
+      editor.add({name:"writhelm_recovery_status",description:"Read this original planner session's operational recovery state, exact last continuation selector and safe reconciliation actions. Read-only: does not resend, reset markers, release claims, grant permissions or assert completion.",
+        input:{type:"object",additionalProperties:false,properties:{}},execute:async(input,actual)=>{
+          closedObject(input,[])
+          const caller=await registry.resolve(actual)
+          if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID)nativeUnavailable()
+          await registry.sourceIdentity(actual.sessionID,actual.signal)
+          return {content:contextJSON({continuation:roles.recoveryStatus(actual.sessionID),
+            selectedWorkerObservation:workerRecoveryState,plannerWaitHold:plannerWait?.lastFailure??null,
+            workerRecoveryStage,
+            lastWorkerReconstruction:workerReconstruction??null,
+            candidateProgress:canonicalCandidate?.plannerProgress()??[],
+            message:"Operational observations only. Reconcile current rights and original effects; do not treat a hold or observed host as successful recovery."})}
+        },options:{codemode:false}})
       editor.add({name:"writhelm_start_candidate_review",description:"Issue an exact service-bound final candidate review ticket and start its fresh reviewer through the held native lifecycle. Use candidate activation profile/status for assemblyId, checkPlanId, candidate, selectedJSON, excludedPrincipals and tests.results receipt digests; use canonical reviewer assignment/binding/execution for reviewer identity. No qualification or independence is inferred from supplied fields. Retry the original ticket only.",
         input:{type:"object",additionalProperties:false,required:["ticketJSON"],properties:{ticketJSON:{type:"string",maxLength:262144}}},
         execute:async(input,actual)=>{
@@ -563,9 +769,19 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         execute:async(input,actual)=>{
           const value=closedObject(input,["planRefJSON"])
           if(typeof value.planRefJSON!=="string"||Buffer.byteLength(value.planRefJSON)>4096)nativeUnavailable()
-          const caller=await registry.resolve(actual)
-          if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID||!canonicalCandidate||config.candidateDelivery)nativeUnavailable()
-          return {content:contextJSON(await canonicalCandidate.activate(value.planRefJSON,actual.signal))}
+          try{
+            const caller=await registry.resolve(actual)
+            if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID||!canonicalCandidate||config.candidateDelivery)nativeUnavailable()
+            return {content:contextJSON(await canonicalCandidate.activate(value.planRefJSON,actual.signal))}
+          }catch(error){
+            const status=error instanceof NativeRuntimeReadHold?error.status:
+              error instanceof CandidateActivationReadHold?error.status:undefined
+            if(status===undefined)throw error
+            return {content:contextJSON({phase:"candidate-delivery-held",httpStatus:status,
+              reason:status===429?"native-service-read-admission-limit":"native-service-read-unavailable",
+              message:"Reconcile the same exact plan under current authority; do not create a new candidate operation.",
+              effectsAsserted:false})}
+          }
         },options:{codemode:false}})
       editor.add({name:"writhelm_activate_dispatch",description:"Activate automatic reconciliation of an existing canonical dispatch plan for this controller chat. No readiness assertion; service qualification gates still apply. Repeated activation/resume reuses the original plan.",
         input:{type:"object",additionalProperties:false,required:["planId"],properties:{planId:{type:"string",maxLength:36}}},
@@ -611,6 +827,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
     await ctx.tool.reload()
     await config.activationStage?.("runtime-tools-reloaded")
     reference=Object.freeze({hostId:config.hostId,registry,bridge,adapter,initial,sources,custody,deployment,
+      attachTools:config.attachTools,
       controllerSessionID:config.controllerSessionID,checkContextPolicy,
       async admitContext(sessionID:string,event?:SessionContext){
         if(adapter.owns(sessionID)){if(event&&initial.managed(sessionID))await initial.configure(event);await adapter.admitContext(sessionID)}
@@ -623,7 +840,8 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
     })
     runtimeReferences.set(config.root,reference)
     if(config.candidateDelivery&&(await custody.scan("candidate-activation")).length)nativeUnavailable()
-    await canonicalCandidate?.restore()
+    // Candidate restore depends on current service/native observations and is invoked through
+    // recoverWorkers() only after the primary connect handshake (including legacy single-host).
     const dispatchRaw=await deployment.read("dispatch-profile","current")
     // Legacy single-plan deployment and chat-bound activation must not create competing frontiers.
     // Preserve both original records and require an explicit migration rather than guessing owner.
@@ -655,10 +873,18 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           }catch(error){orderStatus=error instanceof OwnerOrderHold?error.code:"owner-order-admission-held"}
         })().finally(()=>{orderWork=undefined})
       }
-      orderTimer=setInterval(wake,1000);orderTimer.unref();wake()
+      orderTimer=setInterval(wake,5000);orderTimer.unref();wake()
     }
     plannerWait.start()
     return Object.freeze({ registry, bridge, sources, workers, preparations, initial, initialStart, initialRecovery, dispatch,
+      async recoverWorkers(){
+        await recoverWorkers()
+        try{await canonicalCandidate?.restore()}
+        catch{
+          await custody.retain("candidate-recovery-hold",config.controllerSessionID,JSON.stringify({
+            sessionID:config.controllerSessionID,stage:"retained-candidate-reconciliation",state:"held"}))
+        }
+      },
       roleContinuationState:(sessionID:string)=>roles.state(sessionID),
       get plannerWaitHold(){return plannerWait?.lastFailure},
       get ownerOrderStatus(){return orderStatus},get candidateDeliveryStatus(){return deliveryLoop?.status},async close() {

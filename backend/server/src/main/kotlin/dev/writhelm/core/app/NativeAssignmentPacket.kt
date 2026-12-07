@@ -7,11 +7,38 @@ import dev.writhelm.core.codec.*
 import dev.writhelm.core.knowledge.*
 import dev.writhelm.core.work.*
 import java.util.UUID
+import dev.writhelm.core.auth.PresentedCredential
+import dev.writhelm.core.workflow.Capability
 
 /** Exact fixed assignment/base instructions, not a transcript or a replacement for residual
  * checkpoint extraction. Sources are selected from the existing delegated task/base closure;
  * mutable progress and controller-only blocker/assessment records are not recursively copied. */
 internal object NativeAssignmentPacket {
+    /** Service-prepared fixed assignment context, independent of launch, runtime qualification,
+     * progress/checkpoint initialization and native tool permissions. No dispatch/ACTIVE permit. */
+    fun read(state:H1BoundState,key:PresentedCredential,project:UUID,controller:UUID,host:UUID,
+        reviewTickets:CandidateReviewTicketIssuer?=null):JsonValue {
+        val actor=state.authority.authenticate(key,project) ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        val scope=actor.scope as? CredentialScope.Assignment ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        if(!state.authority.allows(actor,project,Capability.READ))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        val delegated=state.authority.delegations[scope.delegationId]?.binding
+            ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        if(delegated.controllerId!=controller)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        val subject=WAssignmentSubject(delegated.assignmentId,delegated.executionGeneration)
+        val work=state.work.getValue(project);val a=work.assignment(subject.assignmentId)
+        val binding=work.binding(subject)
+        workRequire(a.executionGeneration==subject.generation && a.state !in setOf("completed","replaced") &&
+            a.delegationId==scope.delegationId && binding.execution.principalId==actor.credential.principalId &&
+            binding.execution.credentialId==actor.credential.id &&
+            a.intendedExecution.controllerId==controller && binding.execution.nativeHostId==host,WorkProblem.INVALID_BINDING)
+        val packet=render(state,project,subject,reviewTickets)
+        return obj("formatVersion" to num(2),"basis" to state.basis.json(),
+            "assignmentId" to uuid(subject.assignmentId),"executionGeneration" to str(subject.generation.toString()),
+            "recordGeneration" to str(a.generation.toString()),"handoffDeliveries" to nativeHandoffDeliveries(work,subject),
+            "bindingJSON" to str(identityCodec.encodeReference(requireNotNull(a.binding)).decodeToString()),
+            "profileRecordJSON" to str(WorkCodec().encodeRecord(work.record(WorkFamily.PROFILES,binding.profile),true).decodeToString()),
+            "packet" to str(StrictJson.encode(JArray(packet.map {obj("key" to str(it.first),"value" to str(it.second))}),2*1024*1024).decodeToString()))
+    }
     fun render(state: H1BoundState,project: UUID,subject: WAssignmentSubject,reviewTickets:CandidateReviewTicketIssuer?=null): List<Pair<String,String>> {
         state.requireCurrentContinuation(project,subject)
         val work=state.work.getValue(project);val a=work.assignment(subject.assignmentId)
@@ -63,6 +90,12 @@ internal object NativeAssignmentPacket {
             }
             else -> Unit // Mutable assignment status/progress is restored separately, not frozen as base.
         } }
+        if(ContractVerificationProcedure.marker in work.task(a.task).constraints){
+            val identity=identityCodec.encodeKey(a.task)
+            add("verification-procedure",identity,obj("profile" to str("contract-coverage-v1"),
+                "workerDelivery" to str(ContractVerificationProcedure.workerDelivery),
+                "independentAssessment" to str(ContractVerificationProcedure.testAdequacy)))
+        }
         if(a.intendedExecution.template=="reviewer-v1") {
             val issuer=reviewTickets ?: throw WorkFault(WorkProblem.NOT_READY)
             val ticket=issuer.forAssignment(subject) ?: throw WorkFault(WorkProblem.NOT_READY)

@@ -45,6 +45,24 @@ object SystemGitStopChild {
 @EnabledOnOs(OS.LINUX)
 @Timeout(40)
 class SystemGitLifecycleTest {
+    @Test fun concurrentLifecyclePublicationHasOneCompleteImmutableWinner(){
+        val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_APP_TEST_ROOT"))),"lifecycle-publication-")
+        val owner=root.resolve("service-owner.json")
+        val pool=Executors.newFixedThreadPool(4)
+        try{
+            val attempts=(0 until 24).map { number->pool.submit(Callable {
+                try{
+                    LinuxAutomaticClientService.retain(owner,"complete-owner-$number".toByteArray())
+                    true
+                }catch(_:FileAlreadyExistsException){false}
+            })}
+            assertEquals(1,attempts.count{it.get(10,TimeUnit.SECONDS)})
+            val original=LinuxAutomaticClientService.metadata(owner)
+            assertTrue(original.toString(Charsets.UTF_8).matches(Regex("complete-owner-[0-9]+")))
+            repeat(20){assertContentEquals(original,LinuxAutomaticClientService.metadata(owner))}
+            assertEquals(1,Files.getAttribute(owner,"unix:nlink"))
+        }finally{pool.shutdown()}
+    }
     @Test fun normalOwnedStopDoesNotDependOnMissingOrIncompatibleGitAndStillRefusesUnknownOwnership(){
         val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_APP_TEST_ROOT"))),"git-stop-")
         Files.setPosixFilePermissions(root,java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))

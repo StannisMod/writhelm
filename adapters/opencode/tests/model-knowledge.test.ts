@@ -60,6 +60,7 @@ test("26-source review submits one command with offline exact selectors and no s
   assert.equal(local,1);assert.equal(sends,1)
   const command=exactJSON(submitted,()=>{throw Error("invalid command")})
   assert.equal(command.operation,"submit_review")
+  assert.equal(command.payload.requireReady,true)
   const projected=JSON.parse(submitted)
   validateModelContract(operationSchema("commands","submit_review"),projected.payload)
   const validate=createRequire(import.meta.url)("ajv/dist/2020.js").default
@@ -78,6 +79,22 @@ test("26-source review submits one command with offline exact selectors and no s
   })
   await assert.rejects(()=>model.review({...input,scope:"Changed"},retry,"ses_atomic",new AbortController().signal,
     async()=>{throw Error("Conflicting operation must not dispatch")}),/Original review input conflict/)
+})
+
+test("ready-review rejection is actionable and never reported as publication",async()=>{
+  const reads={reviewSelector:async()=>({operation:"read_revision",subject:{revisionKey,revisionDigest:"a".repeat(64)}})} as unknown as ModelReads
+  const channel={projectID:project,readBinding:binding,originalReview:async()=>undefined} as unknown as BoundWorkChannel
+  let original=""
+  const result=await new ModelKnowledge(reads).review(closureInput(),channel,"ses_held",new AbortController().signal,async raw=>{
+    original=raw
+    return JSON.stringify({kind:"settled",outcome:{kind:"rejected",code:"UNAPPROVED_INPUT"}})
+  })
+  assert.equal(JSON.parse(original).payload.requireReady,true)
+  assert.ok(result.metadata&&"writhelmReviewPublished" in result.metadata)
+  assert.equal(result.metadata.writhelmReviewPublished,false)
+  assert.match(result.content,/before any new request was published/)
+  assert.match(result.content,/explicit decision item/)
+  assert.match(result.content,/Never retry changed input/)
 })
 
 test("new friendly review refuses missing language/coverage before command custody; old originals still reconcile",async()=>{

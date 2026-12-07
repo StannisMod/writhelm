@@ -24,8 +24,8 @@ function fixture(delayed=false,journal?:ApprovalDelivery,retained=new Map<string
   const {document,window}=parseHTML("<html><body></body></html>")
   Object.assign(globalThis,{document,window})
   const original={key:"sidecar\nses_gui_a",id:"ses_gui_a",server:{id:"sidecar"},directory:"/synthetic/project",project:{worktree:"/synthetic/project"}}
-  const opens:any[]=[],closes:any[]=[],toggles:any[]=[],requests:any[]=[],acks:any[]=[],reads:any[]=[],contributions:any[]=[],timers=new Set<()=>void>()
-  let resolve!:(value:any)=>void,dispose=()=>{},disposePanel=()=>{},change!:(s:typeof original)=>void,answers=0,ackFails=false
+  const opens:any[]=[],closes:any[]=[],toggles:any[]=[],requests:any[]=[],acks:any[]=[],reads:any[]=[],incidents:any[]=[],contributions:any[]=[],timers=new Set<()=>void>()
+  let resolve!:(value:any)=>void,dispose=()=>{},disposePanel=()=>{},change!:(s:typeof original)=>void,answers=0,ackFails=false,heldCode=""
   const bridge={
     requested:async(input:any)=>{requests.push(input)
       if(journal){
@@ -42,6 +42,7 @@ function fixture(delayed=false,journal?:ApprovalDelivery,retained=new Map<string
     open:async(input:any)=>{reads.push(input);return reply("OK",{handle:"00000000-0000-0000-0000-000000000899",bundleJSON:raw,
       pageJSON:JSON.stringify({formatVersion:1,language:"en",scope:{storeId:"00000000-0000-0000-0000-000000000001",
         projectId:ref.project,sessionID:input.session.id,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest}})})},
+    report:async(input:any)=>{incidents.push(input);return reply(input.code===heldCode?"FORBIDDEN":"OK")},
     pending:async()=>reply(),answer:async()=>{answers++;return reply()},dismiss:async()=>reply(),
     reconcile:async()=>reply(),rotate:async()=>reply(),setup:async()=>reply(),connect:async()=>reply(),
     load:async()=>reply("OK",{pageJSON:JSON.stringify({digest:"",comments:[],reason:""})}),
@@ -61,12 +62,16 @@ function fixture(delayed=false,journal?:ApprovalDelivery,retained=new Map<string
       stores:{reviewLink:(session:any)=>({
         get value(){return retained.get(session.key)??{reference:""}},
         set(value:{reference:string}){retained.set(session.key,value)}
-      })},
+       }),incidents:(session:any)=>({
+         get value(){return retained.get("incidents:"+session.key)??{pending:[]}},
+         set(value:any){retained.set("incidents:"+session.key,value)}
+       })},
       locale:{locale:()=>"en"},sessions:{current},add:(token:any,item:any)=>contributions.push({token,item}),main:()=>bridge,
       layout:{open:(key:any,session:any)=>opens.push({key,session}),
         close:(key:any,session:any)=>closes.push({key,session}),toggle:(key:any,session:any)=>toggles.push({key,session})},toast:{show:()=>({dismiss(){}})}})
   })
-  return {original,opens,closes,toggles,contributions,window,requests,acks,reads,change,timers,answers:()=>answers,
+  return {original,opens,closes,toggles,contributions,window,requests,acks,reads,incidents,change,timers,answers:()=>answers,
+    holdIncident:(code:string)=>{heldCode=code},
     release:()=>resolve(reply("OK",{pageJSON:JSON.stringify(ref)})),failAck:()=>{ackFails=true},
     render(){const panel=contributions.find(x=>x.token===sdk.Panel).item;let root!:HTMLElement
       createRoot(d=>{disposePanel=d;root=panel.render({session:original,tab:{id:"review"},screen:{}});document.body.append(root)});return root},
@@ -86,6 +91,24 @@ test("active tab label and repeated exact link close through native layout witho
     handler.open({href:`writhelm-review/v1/${ref.project}/${ref.requestId}/${ref.requestDigest}/${ref.packetDigest}`,session:f.original})
     assert.equal(f.toggles.length,1);assert.equal(f.answers(),0)
     assert.equal(f.reads.length,0,"closing does not submit or reopen content")
+  }finally{f.close()}
+})
+
+test("an inaccessible retained incident neither hides a ready review nor blocks another diagnostic",async()=>{
+  const retained=new Map<string,{reference:string}>()
+  retained.set("incidents:sidecar\nses_gui_a",{pending:[
+    {stage:"approval-render",code:"TEST_HELD"},{stage:"approval-render",code:"UNAVAILABLE"}]} as any)
+  const f=fixture(false,undefined,retained);f.holdIncident("TEST_HELD")
+  try{
+    await tick()
+    assert.equal(f.opens[0]?.key,"writhelm-opencode:review")
+    assert.equal(f.incidents.length,2)
+    assert.deepEqual((retained.get("incidents:"+f.original.key) as any).pending.map((p:any)=>p.code),["TEST_HELD"])
+    f.holdIncident("")
+    for(const timer of f.timers)timer()
+    await tick()
+    assert.equal((retained.get("incidents:"+f.original.key) as any).pending.length,0)
+    assert.equal(f.answers(),0)
   }finally{f.close()}
 })
 test("built GUI automatically opens exact routed-chat panel and acknowledges only loaded material",async()=>{
@@ -118,6 +141,10 @@ test("render acknowledgement loss does not submit, discard or disable a complete
     assert.equal(root.querySelector("fieldset")!.disabled,false)
     assert.ok(root.textContent?.includes("Ошибка подтверждения показа"))
     assert.ok(root.querySelector('[role="alert"]'))
+    assert.equal(f.incidents.length,1)
+    assert.equal(f.incidents[0].session.id,f.original.id)
+    assert.equal(f.incidents[0].stage,"review-operation")
+    assert.equal(f.incidents[0].code,"DISPLAY_ACK_FAILED")
   }finally{f.close()}
 })
 

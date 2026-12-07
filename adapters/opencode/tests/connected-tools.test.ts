@@ -8,8 +8,65 @@ import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { boundedWorkChannel, boundedDispatchAttemptChannel, LinuxWorkRequestCustody, registerConnectedWorkTools } from "../src/connected-tools.js"
 import { exactJSON } from "../src/strict-json.js"
 import { OwnerOrderHold } from "../src/native-owner-order.js"
+import {NativeRuntimeReadHold} from "../src/native-runtime-client.js"
 
 type MockTool = { name: string; execute(input: unknown, actual: ToolContext): Promise<{ content?: unknown }> }
+test("native context selector uses only actual assignment scope and cannot select another session or issue a canonical command",async()=>{
+  const tools=new Map<string,MockTool>();let observed=0,sent=0,revoked=false,temporary=false
+  const ctx={tool:{reload:async()=>{},transform:async(callback:any)=>{
+    callback({add:(tool:MockTool)=>tools.set(tool.name,tool)});return {dispose:async()=>{}}
+  }}} as unknown as Plugin.Context
+  const resolver={resolve:async(actual:Pick<ToolContext,"sessionID">)=>actual.sessionID==="ses_unbound"?undefined:
+    {scope:actual.sessionID==="ses_controller"?"controller" as const:"assignment" as const,projectID:"mock-project",
+      send:async()=>{sent++;throw Error("No service command/read should be dispatched by the native observation selector")}}}
+  const actual={sessionID:"ses_worker",signal:new AbortController().signal} as ToolContext
+  const registered=await registerConnectedWorkTools(ctx,resolver,undefined,undefined,undefined,undefined,async call=>{
+    assert.equal(call,actual)
+    if(revoked)throw Error("PRIVATE sentinel must not escape")
+    if(temporary)throw new NativeRuntimeReadHold(429)
+    observed++;return {kind:"native-context-observation",sourceCutData:{retainedLocatorId:"mock-source"}}
+  })
+  try{
+    const tool=tools.get("writhelm_work_read")!
+    const result=await tool.execute({nativeContext:"current"},actual)
+    assert.equal(JSON.parse(String(result.content)).kind,"native-context-observation")
+    for(const input of [{nativeContext:"current",sessionID:"ses_foreign"},{nativeContext:"foreign"}])
+      assert.equal(JSON.parse(String((await tool.execute(input,actual)).content)).code,"WORK_UNAVAILABLE_OR_FORBIDDEN")
+    for(const sessionID of ["ses_unbound","ses_controller"])
+      assert.equal(JSON.parse(String((await tool.execute({nativeContext:"current"},{...actual,sessionID} as ToolContext)).content)).code,"WORK_UNAVAILABLE_OR_FORBIDDEN")
+    assert.equal(observed,1);assert.equal(sent,0)
+    temporary=true
+    const held=JSON.parse(String((await tool.execute({nativeContext:"current"},actual)).content))
+    assert.equal(held.code,"NATIVE_SERVICE_READ_HELD");assert.equal(held.httpStatus,429)
+    assert.equal(held.effectsAsserted,false);assert.equal(sent,0)
+    temporary=false
+    revoked=true
+    const refused=String((await tool.execute({nativeContext:"current"},actual)).content)
+    assert.equal(JSON.parse(refused).code,"WORK_UNAVAILABLE_OR_FORBIDDEN");assert.equal(refused.includes("PRIVATE"),false)
+    assert.equal(sent,0)
+  }finally{await registered.dispose()}
+})
+test("generic model work command cannot bypass executable coverage preparation; drafts remain available",async()=>{
+  const tools=new Map<string,MockTool>();let dispatched=0
+  const project="00000000-0000-0000-0000-000000000001"
+  const ctx={tool:{reload:async()=>{},transform:async(callback:any)=>{
+    callback({add:(tool:MockTool)=>tools.set(tool.name,tool)});return {dispose:async()=>{}}
+  }}} as unknown as Plugin.Context
+  const registered=await registerConnectedWorkTools(ctx,{resolve:async()=>({scope:"controller",projectID:project,
+    send:async()=>{dispatched++;return '{"kind":"settled"}'}})})
+  try{
+    const actual={sessionID:"ses_coverage",signal:new AbortController().signal} as ToolContext
+    const input=(state:string)=>({json:JSON.stringify({formatVersion:3,projectId:project,requestKey:project,
+      operation:"create_task_revision",payload:{data:{state}}})})
+    for(let i=0;i<2;i++){
+      const result=await tools.get("writhelm_work_command")!.execute(input("executable"),actual)
+      assert.equal(JSON.parse(String(result.content)).code,"TASK_PREPARATION_REQUIRED")
+    }
+    assert.equal(dispatched,0,"Repeated refused authoring cannot become an admitted historical retry")
+    await tools.get("writhelm_work_command")!.execute(input("draft"),actual)
+    assert.equal(dispatched,1,"Drafts still pass to actual service schema/authority checks")
+  }finally{await registered.dispose()}
+})
 test("operation help specializes only the requesting chat's work schema; typed executor retains exact Int64 wire",async()=>{
   const tools=new Map<string,any>(),sent:string[]=[];let hook!:(event:any)=>void
   const id="00000000-0000-0000-0000-000000000001"

@@ -43,7 +43,7 @@ class H1BoundaryContractTest {
         return StrictJson.encode(JObject(e.entries+("payload" to JObject(p.entries+("draft" to foreign)))))
     }
 
-    @Test fun `publication and every reopened original edge see exact H C after bytes not latest pointer`() {
+    @Test fun `publication and explicit historical audit see exact H C after bytes not latest pointer`() {
         val f=H1PublicationTest.Fixture(); val dir=storeTestDirectory("h1-boundary-history-")
         val edges=mutableListOf<Edge>(); var legacyCalls=0
         f.boundary={ h,c,r -> edges.add(subjectChecked(h,c,r)) }
@@ -57,14 +57,18 @@ class H1BoundaryContractTest {
             assertEquals(3,legacyCalls); assertEquals(3,edges.size)
         }
         val originals=edges.toList(); edges.clear()
-        GitCommandStore.open(dir,id(1),ports).close()
+        GitCommandStore.open(dir,id(1),ports).use {
+            assertTrue(edges.isEmpty(),"Ordinary reopen does not replay temporal callbacks")
+            assertEquals(3,legacyCalls)
+            it.auditHistory()
+        }
         assertEquals(originals,edges,"audit must supply each original boundary, including rejection, not the final H/C")
         assertEquals(6,legacyCalls,"legacy historical metadata/provenance callback still runs")
         assertEquals(sha(f.record()),originals[0].after)
         assertEquals(sha(f.record(1,"next")),originals[1].after)
     }
 
-    @Test fun `callback validates complete registration across core auth work on publication and reopen`() {
+    @Test fun `callback validates complete registration across core auth work on publication and explicit audit`() {
         val f=H1RegistrationTest.Fixture(); val dir=storeTestDirectory("h1-boundary-registration-")
         val edges=mutableListOf<Edge>()
         f.boundary={ h,c,r ->
@@ -76,7 +80,10 @@ class H1BoundaryContractTest {
         GitCommandStore.initialize(dir,id(1),f.genesis,f.ports,admission=AdmissionPolicy(formatVersion=2)).use { s ->
             assertIs<CommandResult.Settled>(s.execute(f.command,f.access,f.evaluation()))
         }
-        GitCommandStore.open(dir,id(1),f.ports).close()
+        GitCommandStore.open(dir,id(1),f.ports).use {
+            assertEquals(1,edges.size)
+            it.auditHistory()
+        }
         assertEquals(2,edges.size); assertEquals(edges[0],edges[1])
     }
 
@@ -108,7 +115,7 @@ class H1BoundaryContractTest {
         }
     }
 
-    @Test fun `startup callback rejects historical wrong after subject even with valid shape hashes and tree`() {
+    @Test fun `explicit audit rejects historical wrong after subject even with synthetic deficient current validators`() {
         val f=H1PublicationTest.Fixture(); val dir=storeTestDirectory("h1-boundary-audit-refusal-")
         // Deliberately deficient synthetic initial validator seeds a structurally valid wrong edge.
         // This is not a genuine CORE/AUTH-admitted workflow; it isolates the historical callback.
@@ -116,7 +123,10 @@ class H1BoundaryContractTest {
         f.create(dir).use { s -> assertIs<CommandResult.Settled>(s.execute(f.command(),f.access,f.evaluator(foreignRecord(f)))) }
         val ref=dir.resolve("data.git/refs/heads/state"); val published=Files.readString(ref); var calls=0
         f.boundary={ h,c,r -> calls++; subjectChecked(h,c,r) }
-        assertEquals(StoreProblem.INTEGRITY,assertFailsWith<StoreFault> { GitCommandStore.open(dir,id(1),f.ports()) }.problem)
+        GitCommandStore.open(dir,id(1),f.ports()).use {store->
+            assertEquals(0,calls)
+            assertEquals(StoreProblem.INTEGRITY,assertFailsWith<StoreFault> { store.auditHistory() }.problem)
+        }
         assertEquals(1,calls); assertEquals(published,Files.readString(ref)); assertEquals(1,f.cas)
     }
 
@@ -156,7 +166,10 @@ class H1BoundaryContractTest {
             subjectChecked(h,c,r); callbackReached=true
             repeat(1000) { assertNotNull(c.file(f.key.path)) }
         }
-        val result=assertFailsWith<StoreFault> { GitCommandStore.open(dir,id(1),f.ports(),bounds=StoreBounds(auditBytes=65536)) }
+        val result=GitCommandStore.open(dir,id(1),f.ports(),bounds=StoreBounds(auditBytes=65536)).use {store->
+            assertFalse(callbackReached)
+            assertFailsWith<StoreFault> {store.auditHistory()}
+        }
         assertTrue(callbackReached); assertEquals(StoreProblem.UNAVAILABLE,result.problem); assertEquals(1,f.cas)
     }
 }

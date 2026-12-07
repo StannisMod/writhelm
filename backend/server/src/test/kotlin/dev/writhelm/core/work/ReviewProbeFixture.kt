@@ -6,7 +6,7 @@ import dev.writhelm.core.knowledge.*
 import kotlin.test.*
 import org.junit.jupiter.api.Test
 
-internal class ReviewProbeFixture {
+internal class ReviewProbeFixture(independent:Boolean=false) {
     val project=uid(1);val controller=uid(2);val assignmentId=uid(3);val workspace=uid(4)
     val taskKey=WorkKey.TaskRevision(project,uid(5),0);val profileKey=WorkKey.Profile(project,uid(6),0)
     val planKey=WorkKey.Revision(project,uid(7),0);val appKey=WorkKey.Revision(project,uid(8),0)
@@ -17,7 +17,7 @@ internal class ReviewProbeFixture {
     val base=WBase(listOf(snapshot),uid(15),Digest.of(byteArrayOf(1)))
     val profile=WProfile("qualified-synthetic",listOf(source),WorkModelReference("synthetic","no-call",null),"no-call","bounded",8192,512,512,512,"native","synthetic","E-COOP-1",emptyList(),"linux","qualified")
     val task=WTaskRevisions("research","executable","Research bounded question",base,WScope("declared input closure","bounded work area","routine implementation",emptyList()),emptyList(),emptyList(),listOf(criterion),listOf("escalate changed meaning"),"report",profileKey,planKey,emptyList(),emptyList())
-    val plan=WVerificationPlans(taskKey,null,listOf(criterion),listOf(WGate(uid(16),listOf(criterion.id),"pure",false,"acceptance",null,false,"bounded test")),"initial",emptyList())
+    val plan=WVerificationPlans(taskKey,null,listOf(criterion),listOf(WGate(uid(16),listOf(criterion.id),"pure",independent,"acceptance",null,false,"bounded test")),"initial",emptyList())
     val executionIntent=WExecutionIntent(controller,uid(17),"executor-v1",uid(18),"ses_synthetic")
     val execution=WExecution(uid(17),uid(19),uid(20),uid(18),"ses_synthetic",workspace)
     val actor=WorkExecutionInput(uid(21),uid(22),controller,null,null)

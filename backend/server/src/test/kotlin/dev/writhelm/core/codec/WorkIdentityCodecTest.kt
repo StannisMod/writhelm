@@ -36,12 +36,13 @@ class WorkIdentityCodecTest {
         assertEquals(27, original.entries.size)
         assertEquals(setOf("assignment-replacements", "conditions", "condition-confirmations", "continuations"),
             inventory.entries.keys - original.entries.keys)
-        assertEquals(inventory.entries.keys, WorkFamily.entries.map { it.tag }.toSet())
+        val dispatch=setOf("dispatch-plans","dispatch-attempts","dispatch-materializations","dispatch-closures")
+        assertEquals(inventory.entries.keys+dispatch, WorkFamily.entries.map { it.tag }.toSet())
         val schemaKinds = mapOf("taskKey" to WorkKeyKind.TASK, "taskRevisionKey" to WorkKeyKind.TASK_REVISION,
             "profileKey" to WorkKeyKind.PROFILE, "revisionKey" to WorkKeyKind.REVISION, "idKey" to WorkKeyKind.ID,
             "resourceKey" to WorkKeyKind.RESOURCE, "assignmentBindingKey" to WorkKeyKind.ASSIGNMENT_BINDING,
             "controllerContinuationKey" to WorkKeyKind.CONTROLLER_CONTINUATION)
-        WorkFamily.entries.forEach { family ->
+        WorkFamily.entries.filter { it.tag !in dispatch }.forEach { family ->
             val entry = (inventory.entries.getValue(family.tag) as JObject).entries
             val keyRef = ((entry.getValue("key") as JObject).entries.getValue("\$ref")).string().substringAfterLast('/')
             assertEquals(schemaKinds.getValue(keyRef), family.keyKind)
@@ -52,6 +53,10 @@ class WorkIdentityCodecTest {
                 assertEquals(oldKey, keyRef)
                 assertEquals(fields.getValue("mutable"), entry.getValue("mutable"))
             }
+        }
+        WorkFamily.entries.filter { it.tag in dispatch }.forEach { family ->
+            assertEquals(WorkKeyKind.ID,family.keyKind)
+            assertFalse(family.mutable)
         }
     }
 
@@ -74,7 +79,7 @@ class WorkIdentityCodecTest {
                 assertFailsWith<IllegalArgumentException> { WorkMutableSelector(identity, 0) }
             }
         }
-        assertEquals(31, paths.size)
+        assertEquals(35, paths.size)
     }
 
     @Test fun `independently supplied original record key paths remain exact`() {

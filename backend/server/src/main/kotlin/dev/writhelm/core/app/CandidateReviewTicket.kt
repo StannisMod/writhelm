@@ -22,6 +22,7 @@ internal fun interface CandidateReviewTicketIssuer {
     fun forAssignment(subject:WAssignmentSubject):CandidateReviewTicket?=null
     fun currentReceipts(state:H1BoundState,ticket:CandidateReviewTicket):Boolean=false
     fun preparationReceipts(project:UUID,assemblyId:UUID,checkPlanId:UUID,plan:DispatchPlanCandidate):ObservedCandidateReviewReceipts?=null
+    fun originalPreparationTask(project:UUID,assemblyId:UUID,checkPlanId:UUID,plan:WorkReference):WorkKey.TaskRevision?=null
 }
 
 internal class CandidateReviewTicketCodec {

@@ -11,14 +11,16 @@ import java.util.UUID
  * possession of candidate/ref/UUID bytes is NOT authentication. No native effects are issued here. */
 internal class ServiceCandidateReviewTickets(private val root:Path,private val controller:UUID,
     private val receipts:NativeCandidateReviewReceipts,private val safety:NativeRuntimeSafety,
-    private val epoch:String?=null):CandidateReviewTicketIssuer {
+    private val epoch:String?=null,
+    private val receiverEpoch:((CandidateReviewTicket)->String?)?=null):CandidateReviewTicketIssuer {
     private val journal=CandidateReviewTicketJournal(root,controller)
     private val codec=CandidateReviewTicketCodec()
     @Synchronized override fun issue(state:H1BoundState,ticket:CandidateReviewTicket,authorizeAssembly:(String)->Unit):ByteArray {
         require(ticket.controller==controller)
         validateCandidateReviewTicketState(state,ticket,safety)
         val previous=retained(ticket.reviewId)
-        if(previous==null)require(epoch!=null && receipts.freshReceiver(state,ticket,epoch))
+        val actualEpoch=if(receiverEpoch==null)epoch else receiverEpoch.invoke(ticket)
+        if(previous==null)require(actualEpoch!=null && receipts.freshReceiver(state,ticket,actualEpoch))
         else require(previous==ticket)
         val plan=(state.work.getValue(ticket.project).resolve(ticket.plan).payload as WDispatchPlanPayload).value
         val observed=requireNotNull(receipts.observe(ticket.project,ticket.assemblyId,ticket.checkPlanId,plan))
@@ -28,7 +30,8 @@ internal class ServiceCandidateReviewTickets(private val root:Path,private val c
         val bytes=codec.encode(ticket)
         journal.reserve(ticket)
         require(receipts.observe(ticket.project,ticket.assemblyId,ticket.checkPlanId,plan)==observed)
-        if(previous==null)require(epoch!=null && receipts.freshReceiver(state,ticket,epoch))
+        if(previous==null)require(actualEpoch!=null && (receiverEpoch==null || receiverEpoch.invoke(ticket)==actualEpoch) &&
+            receipts.freshReceiver(state,ticket,actualEpoch))
         authorizeAssembly(observed.assemblyJSON)
         // Publish issuance only AFTER final current-authority/evidence checks. A reserved ticket
         // left by failure/crash must not enter a mandatory packet as though issuance succeeded.
@@ -43,6 +46,8 @@ internal class ServiceCandidateReviewTickets(private val root:Path,private val c
     }catch(_:Exception){false}
     override fun preparationReceipts(project:UUID,assemblyId:UUID,checkPlanId:UUID,plan:DispatchPlanCandidate)=
         receipts.observe(project,assemblyId,checkPlanId,plan)
+    override fun originalPreparationTask(project:UUID,assemblyId:UUID,checkPlanId:UUID,plan:WorkReference)=
+        receipts.originalPreparationTask(project,assemblyId,checkPlanId,plan)
     override fun retained(reviewId:UUID)=journal.retained(reviewId)
     override fun forAssignment(subject:WAssignmentSubject)=journal.forAssignment(subject)
 }

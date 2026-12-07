@@ -44,6 +44,49 @@ internal interface ConnectedNativeControl {
     fun release(envelope: ConnectedEnvelope)
 }
 
+/** Operational host routing for ONE originating controller/engine. It is not a planner, host
+ * enrollment or qualification source. Targets come from canonical bindings/original envelopes;
+ * missing/disconnected hosts never fall back to the primary or another worker. */
+internal class ConnectedNativeHostRouter:ConnectedNativeControl,AutoCloseable {
+    private class Entry(val peer:ConnectedNativeControl)
+    private val peers=java.util.concurrent.ConcurrentHashMap<UUID,Entry>()
+    private var closed=false
+    @Synchronized fun register(host:UUID,peer:ConnectedNativeControl) {
+        check(!closed)
+        val prior=peers.putIfAbsent(host,Entry(peer))
+        require(prior==null || prior.peer===peer) { "Native host route already registered" }
+    }
+    @Synchronized fun remove(host:UUID){peers.remove(host)}
+    @Synchronized override fun close(){closed=true;peers.clear()}
+    private fun required(host:UUID)=peers[host]?.peer ?: throw WorkFault(WorkProblem.NOT_READY)
+    override fun hold(envelope:ConnectedEnvelope):Boolean {
+        val peer=peers[envelope.nativeHostId] ?: return false
+        return peer.peer.hold(envelope) && peers[envelope.nativeHostId]===peer
+    }
+    override fun rehold(target:ConnectedBindingTarget)=required(target.nativeHostId).rehold(target)
+    override fun pause(target:ConnectedBindingTarget,intent:WorkKey.Id)=required(target.nativeHostId).pause(target,intent)
+    override fun reconcilePause(target:ConnectedBindingTarget,intent:WorkKey.Id):WorkNativeObservation? {
+        val peer=peers[target.nativeHostId] ?: return null
+        val observed=peer.peer.reconcilePause(target,intent)
+        return observed.takeIf {peers[target.nativeHostId]===peer}
+    }
+    override fun cooperativePauseHeld(target:ConnectedBindingTarget,intent:WorkKey.Id):Boolean {
+        val peer=peers[target.nativeHostId] ?: return false
+        return peer.peer.cooperativePauseHeld(target,intent) && peers[target.nativeHostId]===peer
+    }
+    override fun deliver(envelope:ConnectedEnvelope):NativeConnectedOutcome {
+        val peer=peers[envelope.nativeHostId] ?: return NativeConnectedOutcome.Unknown
+        val observed=peer.peer.deliver(envelope)
+        return if(peers[envelope.nativeHostId]===peer)observed else NativeConnectedOutcome.Unknown
+    }
+    override fun reconcile(envelope:ConnectedEnvelope):NativeConnectedOutcome {
+        val peer=peers[envelope.nativeHostId] ?: return NativeConnectedOutcome.Unknown
+        val observed=peer.peer.reconcile(envelope)
+        return if(peers[envelope.nativeHostId]===peer)observed else NativeConnectedOutcome.Unknown
+    }
+    override fun release(envelope:ConnectedEnvelope)=required(envelope.nativeHostId).release(envelope)
+}
+
 /** Service-owned identity plus an immutable original native observation; never caller-supplied
  * pause readiness, and deliberately not writer fencing. Claims/work-area ownership remain held. */
 private fun pauseObservation(native:ConnectedNativeControl,work:WorkState,key:WorkKey.Id):WorkNativeObservation? {

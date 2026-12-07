@@ -65,7 +65,10 @@ internal class H1LegacyReduction(private val limits: AppLimits=AppLimits()) {
             affected(base.core.snapshot(limits.coreRecords),roots(v,base.core.snapshot(limits.coreRecords)))
             when(val p=v.payload) {
                 is CommandPayload.Propose -> effect(core.propose(actor,p.revision),::revisionKey)
-                is CommandPayload.Request -> effect(core.request(actor,v.projectId,p.requestId,p.packet)) { uuid(it.id) }
+                is CommandPayload.Request -> effect(
+                    if((decoded.payload as? CommandPayload.SubmitReview)?.requireReady==true)
+                        core.requestReady(actor,v.projectId,p.requestId,p.packet)
+                    else core.request(actor,v.projectId,p.requestId,p.packet)) { uuid(it.id) }
                 is CommandPayload.SubmitReview -> fail(StoreProblem.INTEGRITY) // resolved above, never a second publisher
                 is CommandPayload.Resolve -> effect(core.resolve(actor,v.projectId,p.requestId,p.requestDigest,p.packetDigest,p.answer)) { uuid(it.requestId) }
                 is CommandPayload.Assess -> effect(core.assess(actor,p.assessment)) { uuid(it.assessment.id) }

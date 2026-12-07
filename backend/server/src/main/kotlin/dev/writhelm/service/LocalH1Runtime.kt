@@ -114,7 +114,7 @@ object AutomaticTestClientInstall {
 internal fun prepareAutomaticClientProject(directory:Path,clientRoot:Path,git:Path,gitDigest:Digest):Path {
     val work=directory.toRealPath()
     require(clientRoot.isAbsolute && !work.startsWith(clientRoot) && !clientRoot.startsWith(work))
-    LinuxTestClientRepository(git,gitDigest).prepare(work)
+    LinuxTestClientRepository(git,gitDigest,clientRoot.resolve("private/repository-preparation")).prepare(work)
     return work
 }
 
@@ -123,14 +123,28 @@ object AutomaticTestClient {
     @JvmStatic fun main(args:Array<String>){
         try {
             require(args.size==1)
-            val profile=automaticClientProfile()
+            val management=args.single() in setOf("--stop-service","--service-status","--retry-service","--recover-service","--audit-store")
+            val profile=automaticClientProfile(!management)
             if(args.single()=="--stop-service"){LinuxAutomaticClientService.stop(profile);return}
+            if(args.single()=="--audit-store"){
+                for(name in listOf("lifecycle/service-owner.json","lifecycle/service-ready.json","state/opencode/service.json"))
+                    check(!Files.exists(profile.root.resolve(name),LinkOption.NOFOLLOW_LINKS)){"Stop the managed installation before offline audit"}
+                val instance=profile.root.resolve("private/instance")
+                check(Files.isDirectory(instance.resolve("store/data.git"),LinkOption.NOFOLLOW_LINKS)){"Audit cannot initialize a store"}
+                LinuxTestClientInstance.open(instance,SharedH1ControllerFacts().options()).use {it.app.auditHistory()}
+                println("Historical audit passed; no canonical changes or semantic assessment published")
+                return
+            }
+            if(args.single()=="--service-status"){System.out.write(LinuxAutomaticClientService.status(profile));return}
+            if(args.single()=="--retry-service"){System.out.write(LinuxAutomaticClientService.retry(profile));return}
+            if(args.single()=="--recover-service"){System.out.write(LinuxAutomaticClientService.recoverStartup(profile));return}
             val directory=prepareAutomaticClientProject(Path.of(args.single()),profile.root,profile.git,profile.gitDigest)
             LinuxAutomaticClientService.ensure(profile)
             check(checkNotNull(LinuxAutomaticTestClient.openExistingUI(profile,directory)).waitFor()==0){"Native UI refused"}
         }catch(error:Exception){
             val code=(error as? dev.writhelm.core.store.StoreFault)?.problem?.name?.takeIf {it.startsWith("GIT_")}
             System.err.println("Writhelm test-client startup held${code?.let {": $it"}?:""}; no unmanaged fallback was launched")
+            System.err.println("Installation management: --service-status, --retry-service, --recover-service; offline diagnostic: --audit-store")
             // Fixed code locations only. Exception messages/causes can contain credential-bearing
             // transport payloads and are deliberately not printed into the terminal.
             error.stackTrace.filter {it.className.startsWith("dev.writhelm.")}.take(3).forEach {
@@ -157,11 +171,14 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
     }
     @Synchronized override fun close(){if(closed)return;closed=true;try{stopService()}finally{instance.close()}}
     companion object {
-        private fun environment(root:Path)=mapOf("HOME" to root.resolve("home").toString(),"PATH" to "/usr/bin:/bin","LANG" to "C.UTF-8",
+        private fun environment(profile:LinuxAutomaticClientProfile):Map<String,String> {
+            val root=profile.root
+            return mapOf("HOME" to root.resolve("home").toString(),"PATH" to "${profile.node.parent}:/usr/bin:/bin","LANG" to "C.UTF-8",
             "XDG_CONFIG_HOME" to root.resolve("config").toString(),"XDG_DATA_HOME" to root.resolve("data").toString(),
             "XDG_STATE_HOME" to root.resolve("state").toString(),"XDG_CACHE_HOME" to root.resolve("cache").toString(),
             "XDG_RUNTIME_DIR" to root.resolve("runtime").toString(),"OPENCODE_DESKTOP_TEST_ROOT" to root.toString(),
             "OPENCODE_DB" to root.resolve("data/opencode/client.db").toString(),"WRITHELM_PRIMARY_ROOT" to root.resolve("private").toString())
+        }
         private fun startUI(profile:LinuxAutomaticClientProfile,environment:Map<String,String>,directory:Path):Process {
             val work=prepareAutomaticClientProject(directory,profile.root,profile.git,profile.gitDigest)
             pinned(profile.cli,profile.cliDigest)
@@ -169,7 +186,7 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
             builder.environment().clear();builder.environment().putAll(environment);return builder.start()
         }
         fun openExistingUI(profile:LinuxAutomaticClientProfile,directory:Path):Process? =
-            if(discover(profile))startUI(profile,environment(profile.root),directory)else null
+            if(discover(profile))startUI(profile,environment(profile),directory)else null
         /** Authenticated discovery only: never open a second APP or forward its owner credential. */
         fun discover(profile:LinuxAutomaticClientProfile):Boolean {
             val registration=profile.root.resolve("state/opencode/service.json")
@@ -251,22 +268,36 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
             require(module.startsWith(profile.plugin) && module.toRealPath()==module && Files.isRegularFile(module,LinkOption.NOFOLLOW_LINKS))
             return module
         }
-        fun start(profile:LinuxAutomaticClientProfile):LinuxAutomaticTestClient {
+        fun start(profile:LinuxAutomaticClientProfile,stage:(String)->Unit={},
+                  children:OwnedServiceChildren=OwnedServiceChildren()):LinuxAutomaticTestClient {
+            stage("profile-validation")
             validateProfile(profile)
             val custody=LinuxConnectedCustody(profile.root)
             fun directory(name:String)=profile.root.resolve(name).also {LinuxConnectedCustody(it)}
             val home=directory("home");val config=directory("config/opencode");directory("data");directory("state");directory("cache");directory("runtime");directory("logs")
             directory("state/opencode");directory("data/opencode")
             val privateRoot=directory("private");val facts=SharedH1ControllerFacts()
+            stage("store-open")
             val instance=LinuxTestClientInstance.open(privateRoot.resolve("instance"),facts.options())
             var closeRuntime:(()->Unit)?=null;var nativeStarted=false
-            val environment=environment(profile.root)
+            val environment=environment(profile)
             fun cli(vararg args:String){
+                val problem=if(args.contentEquals(arrayOf("service","start")))"NATIVE_START"
+                    else if(args.contentEquals(arrayOf("service","stop")))"NATIVE_STOP" else "NATIVE_CONFIGURATION"
+                stage(if(args.contentEquals(arrayOf("service","start")))"native-start"
+                    else if(args.contentEquals(arrayOf("service","stop")))"native-stop" else "native-configuration")
                 val builder=ProcessBuilder(profile.cli.toString(),*args).directory(home.toFile())
                     .redirectOutput(ProcessBuilder.Redirect.appendTo(profile.root.resolve("logs/native-cli.log").toFile())).redirectErrorStream(true)
                 builder.environment().clear();builder.environment().putAll(environment)
-                val child=builder.start();check(child.waitFor(35,java.util.concurrent.TimeUnit.SECONDS)){"Native client command timed out"}
-                check(child.exitValue()==0){"Native client command refused"}
+                val child=children.retain(builder.start())
+                if(!child.waitFor(90,java.util.concurrent.TimeUnit.SECONDS)){
+                    // Direct control of this invocation's original child handle, never PID adoption.
+                    child.destroy()
+                    if(!child.waitFor(15,java.util.concurrent.TimeUnit.SECONDS))throw ServicePhaseFault(problem+"_COMPLETION_PENDING")
+                    throw ServicePhaseFault(problem+"_TIMEOUT")
+                }
+                children.completed(child)
+                if(child.exitValue()!=0)throw ServicePhaseFault(problem+"_REFUSED")
             }
             try {
                 val id=UUID.nameUUIDFromBytes("writhelm.test-client.origins.v1".toByteArray())
@@ -296,6 +327,7 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                     require(policy.getValue("formatVersion").long()==1L)
                     arrayOf("executionDeployments" to policy.getValue("deployments"))
                 }else emptyArray()
+                stage("bootstrap-preparation")
                 val provision=obj(*extra,"root" to str(privateRoot.toString()),"forbiddenAreas" to JArray(listOf(str(home.toString()))),
                     "storeId" to uuid(instance.storeId),"serviceOrigin" to str(serviceOrigin),"nativeOrigin" to str(nativeOrigin),
                     "nativeRegistrationFile" to str(registration.toString()),"clientPolicyFile" to str(config.resolve("opencode.json").toString()),
@@ -305,8 +337,14 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                     installedModule(profile,".").toUri().toString(),installedModule(profile,"./tui").toUri().toString())
                     .redirectOutput(profile.root.resolve("logs/provision.log").toFile()).redirectErrorStream(true)
                 installer.environment().clear();installer.environment().putAll(environment)
-                val child=installer.start();child.outputStream.use {it.write(StrictJson.encode(provision))}
-                check(child.waitFor(35,java.util.concurrent.TimeUnit.SECONDS) && child.exitValue()==0){"Automatic provisioning held"}
+                val child=children.retain(installer.start())
+                var inputFailure:java.io.IOException?=null
+                try{child.outputStream.use {it.write(StrictJson.encode(provision))}}
+                catch(error:java.io.IOException){inputFailure=error}
+                if(!child.waitFor(35,java.util.concurrent.TimeUnit.SECONDS))throw ServicePhaseFault("BOOTSTRAP_COMPLETION_PENDING")
+                children.completed(child)
+                if(child.exitValue()!=0)throw ServicePhaseFault("BOOTSTRAP_REFUSED")
+                if(inputFailure!=null)throw ServicePhaseFault("BOOTSTRAP_INPUT_DELIVERY_FAILED")
                 val bootstrap=privateRoot.resolve("bootstrap/automatic-bootstrap-${Digest.of("current".toByteArray()).hex}.json")
                 val proof=java.util.Base64.getUrlDecoder().decode((StrictJson.decode(Files.readAllBytes(bootstrap)) as JObject).entries.getValue("enrollmentProof").string())
                 val observer:(String)->LinuxTestClientEnrollment.ObservedTestClientSession={session ->
@@ -315,8 +353,9 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                     val authorization="Basic "+java.util.Base64.getEncoder().encodeToString(("opencode:"+native.entries.getValue("password").string()).toByteArray())
                     TestClientNativeSessions(nativeOrigin,authorization).observe(session)
                 }
+                stage("enrollment-preparation")
                 val broker=LinuxTestClientEnrollment(instance.app,privateRoot.resolve("enrollment"),instance.storeId,instance.anchorProjectId,instance.ownerToken,
-                    LinuxTestClientRepository(profile.git,profile.gitDigest),serviceOrigin,observer)
+                    LinuxTestClientRepository(profile.git,profile.gitDigest,privateRoot.resolve("repository-preparation")),serviceOrigin,observer)
                 val passive=AutomaticPassiveDeployment(profile.root.resolve("worktrees"),privateRoot,profile.git,profile.gitDigest)
                 val projectChecks=AutomaticProjectCheckDeployment(profile.root.resolve("installation"))
                 val router=NativeRuntimeEndpointRouter();val manager=SharedH1ControllerRuntime(instance.app,router,privateRoot.resolve("controllers"),facts,
@@ -334,6 +373,7 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                 val http=HttpAdapter(WrithelmService(instance.app),HttpProfile(serviceOrigin),enrollmentEndpoint=endpoint,nativeEndpoints=router)
                 val server=embeddedServer(CIO,host="127.0.0.1",port=java.net.URI(serviceOrigin).port){http.install(this)}
                 closeRuntime={endpoint.close();manager.close();server.stop(0,5000);runBlocking{http.mcp.close()}}
+                stage("application-http-start")
                 server.start(wait=false)
                 cli("service","set","port",java.net.URI(nativeOrigin).port.toString())
                 nativeStarted=true;cli("service","start")
@@ -341,7 +381,8 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                     try{cli("service","stop")}finally{closeRuntime?.invoke()}
                 }
             }catch(error:Throwable){
-                try{if(nativeStarted)cli("service","stop")}finally{try{closeRuntime?.invoke()}finally{instance.close()}}
+                try{children.stopAndJoin();if(nativeStarted)cli("service","stop")}
+                finally{try{closeRuntime?.invoke()}finally{instance.close()}}
                 throw error
             }
         }
@@ -351,28 +392,60 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
 /** Shared service facts are routed by canonical assignment/controller identity, never by whichever
  * session connected last. Unattributed/unconnected observations remain unavailable. */
 internal class SharedH1ControllerFacts:H1RuntimeFacts {
-    private data class Peer(val project:UUID,val native:HttpConnectedNativeControl,val facts:H1RuntimeFacts,val retention:RetentionEffectQualification,val safety:NativeRuntimeSafety,val reviews:CandidateReviewTicketIssuer?)
+    private data class Peer(val project:UUID,val native:HttpConnectedNativeControl,val facts:H1RuntimeFacts,val retention:RetentionEffectQualification,val safety:NativeRuntimeSafety,val reviews:CandidateReviewTicketIssuer?,val host:UUID?,
+        val preparedSource:((H1RuntimeFacts,UUID)->H1RuntimeFacts)?=null,val includesOriginSource:Boolean=false)
     private val peers=java.util.concurrent.ConcurrentHashMap<UUID,Peer>()
-    fun install(project:UUID,controller:UUID,native:HttpConnectedNativeControl,facts:H1RuntimeFacts,retention:RetentionEffectQualification,
-        safety:NativeRuntimeSafety=UnavailableNativeRuntimeSafety,reviews:CandidateReviewTicketIssuer?=null) {
-        val prior=peers.putIfAbsent(controller,Peer(project,native,facts,retention,safety,reviews))
-        require(prior==null || prior.native===native) { "Controller connection already installed" }
+    private val workerPeers=java.util.concurrent.ConcurrentHashMap<Pair<UUID,UUID>,Peer>()
+    @Synchronized fun install(project:UUID,controller:UUID,native:HttpConnectedNativeControl,facts:H1RuntimeFacts,retention:RetentionEffectQualification,
+        safety:NativeRuntimeSafety=UnavailableNativeRuntimeSafety,reviews:CandidateReviewTicketIssuer?=null,host:UUID?=null,
+        preparedSource:((H1RuntimeFacts,UUID)->H1RuntimeFacts)?=null) {
+        val prior=peers.putIfAbsent(controller,Peer(project,native,facts,retention,safety,reviews,host,preparedSource))
+        require(prior==null || prior.native===native && prior.project==project && prior.host==host) { "Controller connection already installed" }
     }
-    fun remove(controller:UUID){peers.remove(controller)}
+    /** Bootstrap-owned observation routing only; never an enrollment or qualification fact. A
+     * primary with an explicit host must already exist for the exact originating controller. */
+    @Synchronized fun installWorker(project:UUID,controller:UUID,host:UUID,native:HttpConnectedNativeControl,facts:H1RuntimeFacts,
+        retention:RetentionEffectQualification,safety:NativeRuntimeSafety=UnavailableNativeRuntimeSafety,includesOriginSource:Boolean=false) {
+        val primary=requireNotNull(peers[controller]) { "Originating controller observation required" }
+        require(primary.project==project && primary.host!=null && primary.host!=host)
+        val prior=workerPeers.putIfAbsent(controller to host,Peer(project,native,facts,retention,safety,null,host,
+            includesOriginSource=includesOriginSource))
+        require(prior==null || prior.native===native) { "Worker observation already installed" }
+    }
+    @Synchronized fun removeWorker(controller:UUID,host:UUID){workerPeers.remove(controller to host)}
+    @Synchronized fun upgradeWorker(project:UUID,controller:UUID,host:UUID,native:HttpConnectedNativeControl,
+        facts:H1RuntimeFacts,retention:RetentionEffectQualification,safety:NativeRuntimeSafety) {
+        val primary=requireNotNull(peers[controller]);val prior=requireNotNull(workerPeers[controller to host])
+        require(primary.project==project && prior.project==project && prior.native===native && prior.host==host)
+        // Replace the observation identity, invalidating in-flight positive passive observations.
+        workerPeers[controller to host]=Peer(project,native,facts,retention,safety,null,host,includesOriginSource=true)
+    }
+    fun reviewIssuer(controller:UUID)=peers[controller]?.reviews
+    fun reviewSafety(state:H1BoundState,subject:WAssignmentSubject)=safeAccess(state,subject)
+    @Synchronized fun remove(controller:UUID){peers.remove(controller);workerPeers.keys.removeIf {it.first==controller}}
+    private fun executionPeer(controller:UUID,host:UUID):Peer? {
+        val primary=peers[controller] ?: return null
+        // Legacy isolated compositions did not provide a primary host. They cannot install worker
+        // observations; their original single-host behavior is preserved.
+        if(primary.host==null || primary.host==host)return primary
+        return workerPeers[controller to host]
+    }
     fun connectedControllers():Set<UUID> = peers.keys.toSet()
     private fun retention(state:H1BoundState,project:UUID,subject:WAssignmentSubject,execution:UUID,result:WSnapshot):Boolean {return try {
         val assignment=state.work[project]?.assignment(subject.assignmentId) ?: return false
-        val peer=peers[assignment.intendedExecution.controllerId] ?: return false
-        peer.project==project && peer.retention.qualified(state,project,subject,execution,result)
+        val peer=executionPeer(assignment.intendedExecution.controllerId,assignment.intendedExecution.nativeHostId) ?: return false
+        peer.project==project && peer.retention.qualified(state,project,subject,execution,result) &&
+            executionPeer(assignment.intendedExecution.controllerId,assignment.intendedExecution.nativeHostId)===peer
     }catch(_:Exception){false}}
     private fun safeAccess(state:H1BoundState,subject:WAssignmentSubject):Boolean {return try {
         val matches=state.work.entries.mapNotNull { (project,work) ->
             val assignment=work.records[WorkRecordIdentity(WorkFamily.ASSIGNMENTS,WorkKey.Id(project,subject.assignmentId))]
                 ?.payload as? WAssignmentsPayload ?: return@mapNotNull null
-            val peer=peers[assignment.value.intendedExecution.controllerId] ?: return@mapNotNull null
-            if(peer.project!=project)null else peer
+            val peer=executionPeer(assignment.value.intendedExecution.controllerId,assignment.value.intendedExecution.nativeHostId) ?: return@mapNotNull null
+            if(peer.project!=project)null else Triple(assignment.value.intendedExecution.controllerId,assignment.value.intendedExecution.nativeHostId,peer)
         }
-        matches.singleOrNull()?.safety?.safeAccess(state,subject)==true
+        val selected=matches.singleOrNull() ?: return false
+        selected.third.safety.safeAccess(state,subject) && executionPeer(selected.first,selected.second)===selected.third
     }catch(_:Exception){false}}
     fun options()=H1Options(this,workModelVersion=4,nativeSafety=NativeRuntimeSafety(::safeAccess),retentionEffectQualification=RetentionEffectQualification(::retention),candidateReviewTickets={controller->peers[controller]?.reviews},candidateAssemblyProofByController={ operation,controller ->
         peers[controller]?.native?.candidateAssemblyProof(operation)
@@ -390,12 +463,30 @@ internal class SharedH1ControllerFacts:H1RuntimeFacts {
             else -> null
         }
         val controller=invocation.controllerId ?: assignment?.let { work.assignment(it).intendedExecution.controllerId } ?:
+            (command.operation as? CPinInputManifestOperation)?.let { operation ->
+                operation.value.data.items.mapNotNull { (it.source as? WSourceVariant2Value)?.value?.reference }
+                    .filter {it.identity.family==WorkFamily.RESULTS}.map {ref->
+                        val result=(work.resolve(ref).payload as WResultsPayload).value
+                        work.binding(result.assignment).intendedExecution.controllerId
+                    }.distinct().singleOrNull()
+            } ?:
             (command.operation as? CCreateTaskRevisionOperation)?.let { operation ->
                 work.records.values.mapNotNull { (it.payload as? WAssignmentsPayload)?.value }
                     .filter { it.task==operation.value.key }.map { it.intendedExecution.controllerId }.distinct().singleOrNull()
             }
-        val peer=controller?.let(peers::get)
-        return if(peer!=null && peer.project==command.projectId)peer.facts.capture(state,command)
+        val intended=(command.operation as? CReserveAssignmentOperation)?.value?.intendedExecution ?:
+            assignment?.let {work.assignment(it).intendedExecution}
+        val peer=if(intended!=null)executionPeer(intended.controllerId,intended.nativeHostId)else controller?.let(peers::get)
+        return if(peer!=null && peer.project==command.projectId) {
+            val primary=(intended?.controllerId ?: controller)?.let(peers::get)
+            val selected=if(primary!=null && primary!==peer && !peer.includesOriginSource && primary.project==command.projectId && intended!=null)
+                primary.preparedSource?.invoke(peer.facts,intended.nativeHostId) ?: peer.facts else peer.facts
+            val observed=selected.capture(state,command)
+            val stillSelected=if(intended!=null)executionPeer(intended.controllerId,intended.nativeHostId)===peer
+                else controller?.let(peers::get)===peer
+            if(stillSelected && (primary==null || (intended?.controllerId ?: controller)?.let(peers::get)===primary))observed
+            else CanonicalTaskDecisionFacts(UnavailableH1RuntimeFacts).capture(state,command)
+        }
             else CanonicalTaskDecisionFacts(UnavailableH1RuntimeFacts).capture(state,command)
     }
 }
@@ -410,8 +501,13 @@ internal class SharedH1ControllerRuntime(private val app:H1Application,private v
     },private val configuration:(Path,Path)->RuntimeConfigurationObservation={_,_->RuntimeConfigurationObservation {null}},
     private val provisionPassive:(LinuxTestClientEnrollment.Controller,Path)->Unit={_,_->}):AutoCloseable {
     private val custody=LinuxConnectedCustody(root)
-    private data class Running(val native:HttpConnectedNativeControl,val connection:LocalH1ControllerConnection)
+    private data class Running(val native:HttpConnectedNativeControl,val connection:LocalH1ControllerConnection,
+        val project:UUID,val sourceRoot:Path,val hosts:ConnectedNativeHostRouter)
     private val running=linkedMapOf<UUID,Running>()
+    private data class Worker(val profile:Map<String,JsonValue>,val observed:Map<String,JsonValue>,
+        val native:HttpConnectedNativeControl,var passiveConnected:Boolean=false,var executionConnected:Boolean=false,
+        var configuration:RuntimeConfigurationObservation?=null)
+    private val workers=java.util.concurrent.ConcurrentHashMap<UUID,Worker>()
     private var closed=false
     @Synchronized fun configure(binding:LinuxTestClientEnrollment.Controller):JsonValue {
         check(!closed)
@@ -438,23 +534,268 @@ internal class SharedH1ControllerRuntime(private val app:H1Application,private v
         provisionPassive(binding,operational)
         if(binding.controllerId !in running) {
             val native=HttpConnectedNativeControl(profile.getValue("transportOrigin").string(),java.util.Base64.getUrlDecoder().decode(profile.getValue("transportProof").string()))
+            val hosts=ConnectedNativeHostRouter().also {it.register(uuid(profile.getValue("hostId")),native)}
             val reports=operational.resolve("reports");LinuxConnectedCustody(reports)
             val connection=LocalH1ControllerConnection(app,native,operational,binding.projectId,binding.controllerId,uuid(profile.getValue("hostId")),binding.token,
                 LinuxOwnedDirectoryPreparation(emptyList()),OwnedCheckCustody(reports,emptyMap()),
-                { facts,retention,safety,reviews ->observations.install(binding.projectId,binding.controllerId,native,facts,retention,safety,reviews) },observeNativeProcess,
-                configuration(binding.workRoot,operational),{epoch ->NativeCheckpointPreparation(NativeRecordedWorkArea(operational,binding.workRoot,root.parent,epoch))})
-            val endpoint=WrithelmService(app).nativeEndpoint(binding.projectId,binding.controllerId,uuid(profile.getValue("hostId")),
-                java.util.Base64.getUrlDecoder().decode(profile.getValue("serviceProof").string()),connection::connectNative)
-            try {router.register(binding.controllerId,endpoint);running[binding.controllerId]=Running(native,connection)}
+                { facts,retention,safety,reviews,source ->observations.install(binding.projectId,binding.controllerId,native,facts,retention,safety,reviews,uuid(profile.getValue("hostId")),source) },observeNativeProcess,
+                configuration(binding.workRoot,operational),{epoch ->NativeCheckpointPreparation(NativeRecordedWorkArea(operational,binding.workRoot,root.parent,epoch))},
+                connectedNative=hosts,reviewTicketSafety=NativeRuntimeSafety(observations::reviewSafety),
+                reviewReceiverRoot={ticket->
+                    if(ticket.execution.nativeHostId==uuid(profile.getValue("hostId")))operational.resolve("native")
+                    else workers[binding.controllerId]?.takeIf {it.executionConnected &&
+                        uuid(it.profile.getValue("hostId"))==ticket.execution.nativeHostId}
+                        ?.let {Path.of(it.profile.getValue("root").string()).resolve("native")}
+                },reviewReceiverEpoch={target,primaryEpoch->
+                    if(target==uuid(profile.getValue("hostId")))primaryEpoch
+                    else workers[binding.controllerId]?.takeIf {it.executionConnected && uuid(it.profile.getValue("hostId"))==target}
+                        ?.observed?.getValue("epoch")?.string()
+                })
+            val endpoint=WrithelmService(app).nativeEndpointWithWorkerHostProfile(binding.projectId,binding.controllerId,uuid(profile.getValue("hostId")),
+                java.util.Base64.getUrlDecoder().decode(profile.getValue("serviceProof").string()),connection::connectNative,
+                workerHostProfile={token->reconcileWorkerHostProfile(binding,token)})
+            try {router.register(binding.controllerId,endpoint);running[binding.controllerId]=Running(native,connection,binding.projectId,binding.workRoot,hosts)}
             catch(error:Throwable){endpoint.close();connection.close();native.close();throw error}
         }
         return JObject(profile)
     }
+    /** Prepare protected metadata for a separate execution host, AFTER observing the original
+     * chat-bound primary. This starts no process, creates no native session, registers no planner
+     * and contributes no readiness/qualification fact. Existing primary bootstrap bytes stay exact. */
+    @Synchronized fun prepareWorkerHostProfile(binding:LinuxTestClientEnrollment.Controller,token:String=binding.token):JsonValue {
+        check(!closed)
+        val access=app.inspectAccess(token)
+        if(access.projectId!=binding.projectId || access.principalId!=binding.principalId ||
+            access.scope!=CredentialScope.Controller(binding.controllerId))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        val credential=CredentialVerifier.parse(token)?.use {it.credentialId}
+        if(credential!=binding.credentialId)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        app.coordinationCapture(token,binding.projectId)
+        val primary=requireNotNull(running[binding.controllerId]) { "Original primary connection required" }
+        require(primary.project==binding.projectId && primary.sourceRoot==binding.workRoot &&
+            binding.workRoot.toRealPath()==binding.workRoot) { "Original controller work root required" }
+        require(binding.controllerId in observations.connectedControllers()) { "Original primary is not connected" }
+        val origin=primary.native.startupIdentity()
+        require(uuid(origin.getValue("controllerId"))==binding.controllerId &&
+            uuid(origin.getValue("principalId"))==binding.principalId &&
+            uuid(origin.getValue("credentialId"))==binding.credentialId)
+        val originHost=uuid(origin.getValue("hostId"));val originSession=origin.getValue("sessionID").string()
+        val originEpoch=origin.getValue("epoch").string()
+        require(originSession.matches(Regex("ses_[A-Za-z0-9_-]{1,128}")) &&
+            originEpoch.matches(Regex("[0-9a-f]{64}")) && observeNativeProcess(primary.native,originEpoch))
+        val primaryPath=root.resolve("${binding.controllerId}.dispatch")
+        val primaryBytes=Files.readAllBytes(primaryPath)
+        val primaryProfile=StrictJson.decode(primaryBytes).fields("root","hostId","transportOrigin","serviceProof","transportProof")
+        require(uuid(primaryProfile.getValue("hostId"))==originHost)
+        val area=root.resolve("worker-${binding.controllerId}")
+        require(!area.startsWith(binding.workRoot) && !binding.workRoot.startsWith(area))
+        val profileRoot=root.resolve("worker-host-profiles")
+        val profileCustody=LinuxConnectedCustody(profileRoot)
+        val record=profileRoot.resolve("${binding.controllerId}.dispatch")
+        val bytes=if(Files.exists(record,LinkOption.NOFOLLOW_LINKS)) {
+            require(Files.isRegularFile(record,LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(record) && Files.size(record)<=16384)
+            Files.readAllBytes(record)
+        }else {
+            val random=SecureRandom()
+            fun proof()=ByteArray(32).also(random::nextBytes).let {secret->
+                try{java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(secret)}finally{secret.fill(0)}
+            }
+            val port=java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1")).use {it.localPort}
+            StrictJson.encode(obj("formatVersion" to num(1),"kind" to str("worker-host-profile-v1"),
+                "storeId" to uuid(requireNotNull(access.storeId)),"projectId" to uuid(binding.projectId),"controllerId" to uuid(binding.controllerId),
+                "originHostId" to uuid(originHost),"originSessionID" to str(originSession),"originEpoch" to str(originEpoch),
+                "workRoot" to str(binding.workRoot.toString()),"root" to str(area.toString()),"hostId" to uuid(UUID.randomUUID()),
+                "transportOrigin" to str("http://127.0.0.1:$port"),"serviceProof" to str(proof()),"transportProof" to str(proof())))
+        }
+        profileCustody.retain(binding.controllerId,"dispatch",bytes)
+        val p=StrictJson.decode(bytes).fields("formatVersion","kind","storeId","projectId","controllerId",
+            "originHostId","originSessionID","originEpoch","workRoot","root","hostId","transportOrigin","serviceProof","transportProof")
+        require(p.getValue("formatVersion").long()==1L && p.getValue("kind").string()=="worker-host-profile-v1" &&
+            uuid(p.getValue("storeId"))==access.storeId && uuid(p.getValue("projectId"))==binding.projectId &&
+            uuid(p.getValue("controllerId"))==binding.controllerId && uuid(p.getValue("originHostId"))==originHost &&
+            p.getValue("originSessionID").string()==originSession && p.getValue("originEpoch").string().matches(Regex("[0-9a-f]{64}")) &&
+            p.getValue("workRoot").string()==binding.workRoot.toString() && p.getValue("root").string()==area.toString() &&
+            uuid(p.getValue("hostId"))!=originHost)
+        // originEpoch is the original observation, never a current start permit after reconnect.
+        val transport=java.net.URI(p.getValue("transportOrigin").string())
+        require(transport.scheme=="http" && transport.host=="127.0.0.1" && transport.port in 1..65535 &&
+            transport.rawUserInfo==null && transport.rawQuery==null && transport.rawFragment==null &&
+            transport.rawPath.isNullOrEmpty() && p.getValue("transportOrigin")!=primaryProfile.getValue("transportOrigin"))
+        val proofs=listOf("serviceProof","transportProof").map {name->
+            val value=p.getValue(name).string()
+            require(value.matches(Regex("[A-Za-z0-9_-]{43}")) &&
+                java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(java.util.Base64.getUrlDecoder().decode(value))==value &&
+                value!=primaryProfile.getValue("serviceProof").string() && value!=primaryProfile.getValue("transportProof").string())
+            value
+        }
+        require(proofs.distinct().size==2)
+        LinuxConnectedCustody(area)
+        require(Files.readAllBytes(primaryPath).contentEquals(primaryBytes)) { "Primary bootstrap changed during worker profile preparation" }
+        return JObject(p)
+    }
+    /** Ordinary reconnect of an already selected host. Retained bootstrap is only a selector:
+     * observe the actual protected transport again before reinstalling its endpoint. This creates
+     * neither a session nor execution permission and never falls back to the primary host. */
+    @Synchronized private fun reconcileWorkerHostProfile(binding:LinuxTestClientEnrollment.Controller,token:String):JsonValue {
+        val profile=prepareWorkerHostProfile(binding,token)
+        val retained=root.resolve("worker-bootstrap-observations/${binding.controllerId}.dispatch")
+        if(!workers.containsKey(binding.controllerId) && Files.exists(retained,LinkOption.NOFOLLOW_LINKS)){
+            protectedRuntimeBytes(retained.parent,retained,16384)
+            observeUnassignedWorkerHost(binding)
+        }
+        return profile
+    }
+    /** Actual authenticated bootstrap observation only. It intentionally installs NO worker
+     * qualification/safety facts, execution route, planner, or reconciliation engine. */
+    @Synchronized fun observeUnassignedWorkerHost(binding:LinuxTestClientEnrollment.Controller):JsonValue {
+        val profile=(prepareWorkerHostProfile(binding) as JObject).entries
+        val (observed,api)=HttpConnectedNativeControl(profile.getValue("transportOrigin").string(),
+            java.util.Base64.getUrlDecoder().decode(profile.getValue("transportProof").string())).use {
+                it.unassignedWorkerStartup() to it.workerNativeApi()
+            }
+        for(name in listOf("storeId","projectId","controllerId","hostId","originHostId","originSessionID","originEpoch","workRoot"))
+            require(observed.getValue(name)==profile.getValue(name)) { "Worker bootstrap identity mismatch" }
+        val epoch=Digest.of(StrictJson.encode(JArray(listOf(str("native-logical-host-v2"),profile.getValue("storeId"),
+            profile.getValue("projectId"),profile.getValue("hostId"))))).hex
+        require(observed.getValue("epoch").string()==epoch)
+        require(api.getValue("hostId")==profile.getValue("hostId") && api.getValue("epoch").string()==epoch)
+        val operational=Path.of(profile.getValue("root").string())
+        val registrationFile=operational.resolve("native-profile/state/opencode/service.json")
+        val registration=StrictJson.decode(protectedRuntimeBytes(registrationFile.parent,registrationFile,65536)) as JObject
+        require(registration.entries.getValue("url")==api.getValue("nativeOrigin")) { "Worker native API link mismatch" }
+        require(StrictJson.encode(prepareWorkerHostProfile(binding)).contentEquals(StrictJson.encode(JObject(profile)))) {
+            "Original controller/profile changed during worker bootstrap observation"
+        }
+        val custody=LinuxConnectedCustody(root.resolve("worker-bootstrap-observations"))
+        custody.retain(binding.controllerId,"dispatch",StrictJson.encode(JObject(observed)))
+        LinuxConnectedCustody(root.resolve("worker-native-api-observations")).retain(UUID.nameUUIDFromBytes(
+            "worker-native-api:${binding.controllerId}:${api.getValue("nativeOrigin").string()}".toByteArray()),"dispatch",StrictJson.encode(JObject(api)))
+        val prior=workers[binding.controllerId]
+        if(prior==null){
+            val native=HttpConnectedNativeControl(profile.getValue("transportOrigin").string(),
+                java.util.Base64.getUrlDecoder().decode(profile.getValue("transportProof").string()))
+            val worker=Worker(profile,observed,native)
+            val endpoint=WrithelmService(app).nativeWorkerExecutionEndpoint(binding.projectId,binding.controllerId,uuid(profile.getValue("hostId")),
+                java.util.Base64.getUrlDecoder().decode(profile.getValue("serviceProof").string()),
+                {token->connectPassiveWorkerPreparation(binding,token)},{token->connectWorkerExecution(binding,token)})
+            try {
+                router.registerWorkerHost(binding.controllerId,uuid(profile.getValue("hostId")),endpoint)
+                workers[binding.controllerId]=worker
+            }catch(error:Throwable){endpoint.close();native.close();throw error}
+        }else require(StrictJson.encode(JObject(prior.profile)).contentEquals(StrictJson.encode(JObject(profile))))
+        return JObject(observed)
+    }
+    /** Separate explicit admission step: passive reservation/preparation ONLY. No configuration,
+     * start, ACTIVE, retention effect, writer proof, worker engine or planner is installed here. */
+    @Synchronized private fun connectPassiveWorkerPreparation(binding:LinuxTestClientEnrollment.Controller,token:String) {
+        val p=(prepareWorkerHostProfile(binding,token) as JObject).entries
+        val worker=requireNotNull(workers[binding.controllerId])
+        require(StrictJson.encode(JObject(worker.profile)).contentEquals(StrictJson.encode(JObject(p))))
+        require(StrictJson.encode(JObject(worker.native.unassignedWorkerStartup())).contentEquals(StrictJson.encode(JObject(worker.observed))))
+        if(worker.passiveConnected)return
+        val primary=requireNotNull(running[binding.controllerId]);val source=primary.native.startupIdentity()
+        val sourceEpoch=source.getValue("epoch").string();val sourceHost=uuid(source.getValue("hostId"))
+        val sourceSession=source.getValue("sessionID").string()
+        require(sourceHost==uuid(p.getValue("originHostId")) && sourceSession==p.getValue("originSessionID").string() &&
+            sourceEpoch==p.getValue("originEpoch").string())
+        val host=uuid(p.getValue("hostId"));val epoch=worker.observed.getValue("epoch").string()
+        val origin=Model2ControllerExecution(binding.controllerId,
+            UUID.nameUUIDFromBytes("writhelm-native-controller:${binding.controllerId}:$sourceHost:$sourceSession:$sourceEpoch".toByteArray(Charsets.UTF_8)),
+            sourceHost,sourceSession)
+        val environment=ControllerProfileEnvironment(binding.projectId,binding.controllerId,host,epoch,{
+            try {
+                if(!StrictJson.encode(JObject(worker.native.unassignedWorkerStartup())).contentEquals(StrictJson.encode(JObject(worker.observed))))null
+                else ObservedNativeProcess("2.2.5",Digest.of("native-logical-host-v2:2.2.5".toByteArray()),epoch)
+            }catch(_:Exception){null}
+        },{null}) // deliberate: no execution configuration/admission on this passive connection
+        val qualification=ControllerPhaseAdmission(binding.projectId,environment)
+        val prepared=NativePreparationFacts(CanonicalTaskDecisionFacts(UnavailableH1RuntimeFacts),worker.native,epoch,origin,sourceEpoch)
+        val sourceFacts=NativePreparedSourceFacts(prepared,primary.native,origin,sourceEpoch,host)
+        val facts=qualification.executionFacts(ReservationProofFacts(sourceFacts,DeclaredPrebindingInputVerifier(sourceFacts)))
+        observations.installWorker(binding.projectId,binding.controllerId,host,worker.native,facts,
+            RetentionEffectQualification {_,_,_,_,_->false},qualification,includesOriginSource=true)
+        val bootstrap=root.resolve("controller-${binding.controllerId}/bootstrap");LinuxConnectedCustody(bootstrap)
+        val selection=StrictJson.encode(obj("formatVersion" to num(1),"kind" to str("split-worker-selection-v1"),
+            "workerProfileJSON" to str(StrictJson.encode(JObject(p)).decodeToString())))
+        val selected=bootstrap.resolve("worker-host-selection-${Digest.of("current".toByteArray()).hex}.json")
+        if(Files.exists(selected,LinkOption.NOFOLLOW_LINKS)){
+            require(protectedRuntimeBytes(bootstrap,selected,65536).contentEquals(selection)) { "Worker selection conflict" }
+        }else {
+            FileChannel.open(selected,setOf(StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))).use {channel->
+                val bytes=java.nio.ByteBuffer.wrap(selection);while(bytes.hasRemaining())channel.write(bytes);channel.force(true)
+            }
+            FileChannel.open(bootstrap,StandardOpenOption.READ).use {it.force(true)}
+        }
+        worker.passiveConnected=true
+    }
+    @Synchronized private fun connectWorkerExecution(binding:LinuxTestClientEnrollment.Controller,token:String) {
+        val p=(prepareWorkerHostProfile(binding,token) as JObject).entries
+        val worker=requireNotNull(workers[binding.controllerId])
+        require(worker.passiveConnected && StrictJson.encode(JObject(worker.profile)).contentEquals(StrictJson.encode(JObject(p))))
+        val runtime=worker.native.workerRuntimeIdentity()
+        for(name in listOf("hostId","controllerId","originHostId","originSessionID"))require(runtime.getValue(name)==p.getValue(name))
+        val epoch=worker.observed.getValue("epoch").string()
+        require(runtime.getValue("epoch").string()==epoch)
+        if(worker.executionConnected)return
+        val primary=requireNotNull(running[binding.controllerId]);val source=primary.native.startupIdentity()
+        val sourceHost=uuid(source.getValue("hostId"));val sourceSession=source.getValue("sessionID").string()
+        val sourceEpoch=source.getValue("epoch").string()
+        require(sourceHost==uuid(p.getValue("originHostId")) && sourceSession==p.getValue("originSessionID").string() &&
+            sourceEpoch==p.getValue("originEpoch").string())
+        val host=uuid(p.getValue("hostId"));val operational=Path.of(p.getValue("root").string())
+        val api=worker.native.workerNativeApi();require(api.getValue("hostId")==p.getValue("hostId") && api.getValue("epoch").string()==epoch)
+        val registration=operational.resolve("native-profile/state/opencode/service.json")
+        val nativeOrigin=api.getValue("nativeOrigin").string()
+        require((StrictJson.decode(protectedRuntimeBytes(registration.parent,registration,65536)) as JObject).entries.getValue("url").string()==nativeOrigin)
+        val primaryRoot=root.resolve("controller-${binding.controllerId}")
+        val observedWorker=LinuxNativeRuntimeEnvironment(nativeOrigin,registration,binding.workRoot,operational.resolve("native-profile/plugin"),operational,
+            PinnedNativeExecutable("2.2.5",Digest.parse("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050")),root.parent)
+        val observedSource=configuration(binding.workRoot,primaryRoot)
+        val observed=object:RuntimeConfigurationObservation {
+            override fun observe(current:String):Digest? {
+                if(current!=epoch)return null
+                val workerDigest=observedWorker.observe(epoch) ?: return null
+                val sourceDigest=observedSource.observe(sourceEpoch) ?: return null
+                return Digest.of(StrictJson.encode(obj("worker" to digest(workerDigest),"origin" to digest(sourceDigest))))
+            }
+            override fun close(){observedWorker.close();observedSource.close()}
+        }
+        try {
+            val origin=Model2ControllerExecution(binding.controllerId,UUID.nameUUIDFromBytes(
+                "writhelm-native-controller:${binding.controllerId}:$sourceHost:$sourceSession:$sourceEpoch".toByteArray(Charsets.UTF_8)),sourceHost,sourceSession)
+            val environment=ControllerProfileEnvironment(binding.projectId,binding.controllerId,host,epoch,{
+                try {
+                    val current=worker.native.workerRuntimeIdentity()
+                    if(current.getValue("epoch").string()!=epoch || current.getValue("hostId")!=p.getValue("hostId") ||
+                        current.getValue("originHostId")!=p.getValue("originHostId") || current.getValue("originSessionID")!=p.getValue("originSessionID"))null
+                    else ObservedNativeProcess("2.2.5",Digest.of("native-logical-host-v2:2.2.5".toByteArray()),epoch)
+                }catch(_:Exception){null}
+            },{observed.observe(epoch)},NativeExecutionProbe {state,subject,purpose->
+                worker.native.executionAdmission(state,binding.projectId,subject,purpose,epoch)})
+            val qualification=ControllerPhaseAdmission(binding.projectId,environment)
+            val reviews=observations.reviewIssuer(binding.controllerId)
+            val decisions=CanonicalTaskDecisionFacts(UnavailableH1RuntimeFacts)
+            val prepared=NativePreparationFacts(NativeContextFacts(decisions,worker.native,epoch,origin,reviews),worker.native,epoch,origin,sourceEpoch)
+            val started=NativeInitialFacts(prepared,worker.native,epoch,reviews)
+            val retained=NativeResultRetentionFacts(started,worker.native,qualification)
+            val diff=NativeResultDiffFacts(retained,NativeResultDiffTransportProof(worker.native,epoch))
+            val sources=NativePreparedSourceFacts(diff,primary.native,origin,sourceEpoch,host)
+            val reviewInputs=NativeCandidateReviewInputFacts(sources,NativeCandidateReviewReceipts(primaryRoot.resolve("native")),primary.native,qualification)
+            val bound=NativeDeclaredStartInputFacts(reviewInputs,binding.controllerId,reviews)
+            val inputs=ReservationProofFacts(bound,DeclaredPrebindingInputVerifier(bound))
+            require(StrictJson.encode(prepareWorkerHostProfile(binding,token)).contentEquals(StrictJson.encode(JObject(p))))
+            val currentRuntime=worker.native.workerRuntimeIdentity()
+            require(currentRuntime.getValue("hostId")==p.getValue("hostId") && currentRuntime.getValue("epoch").string()==epoch)
+            observations.upgradeWorker(binding.projectId,binding.controllerId,host,worker.native,qualification.executionFacts(inputs),qualification,qualification)
+            primary.hosts.register(host,worker.native)
+            worker.configuration=observed;worker.executionConnected=true
+        }catch(error:Throwable){observed.close();throw error}
+    }
     @Synchronized override fun close() {
         if(closed)return
         closed=true
-        running.forEach { (controller,value) -> observations.remove(controller);value.connection.close();value.native.close() }
-        running.clear();router.close()
+        running.forEach { (controller,value) -> observations.remove(controller);value.hosts.close();value.connection.close();value.native.close() }
+        running.clear();workers.values.forEach {it.configuration?.close();it.native.close()};workers.clear();router.close()
     }
 }
 
@@ -464,10 +805,15 @@ internal class LocalH1ControllerConnection(private val app:H1Application,
     private val native: HttpConnectedNativeControl,private val root: Path,private val project: UUID,
     private val controller: UUID,private val host: UUID,private val token: String,
      private val preparation: LinuxOwnedDirectoryPreparation,private val checks: OwnedCheckCustody,
-     private val installFacts: (H1RuntimeFacts,RetentionEffectQualification,NativeRuntimeSafety,CandidateReviewTicketIssuer)->Unit,
+     private val installFacts: (H1RuntimeFacts,RetentionEffectQualification,NativeRuntimeSafety,CandidateReviewTicketIssuer,
+         (H1RuntimeFacts,UUID)->H1RuntimeFacts)->Unit,
      private val observeNativeProcess:(HttpConnectedNativeControl,String)->Boolean,
      private val configuration:RuntimeConfigurationObservation=RuntimeConfigurationObservation {null},
-     private val preparationForEpoch:((String)->ConnectedPreparation)?=null): AutoCloseable {
+      private val preparationForEpoch:((String)->ConnectedPreparation)?=null,
+       private val connectedNative:ConnectedNativeControl=native,
+       private val reviewTicketSafety:NativeRuntimeSafety?=null,
+       private val reviewReceiverRoot:((CandidateReviewTicket)->Path?)?=null,
+       private val reviewReceiverEpoch:((UUID,String)->String?)?=null): AutoCloseable {
     private var engine: ConnectedWorkEngine?=null
     private var closed=false
     /** Run after the explicitly configured in-process native peer is listening. No worker is
@@ -496,18 +842,22 @@ internal class LocalH1ControllerConnection(private val app:H1Application,
             {native.observeHostCapability(epoch,"2.2.5")},
              {configuration.observe(epoch)},NativeExecutionProbe {state,subject,purpose->native.executionAdmission(state,project,subject,purpose,epoch)})
         val qualification=ControllerPhaseAdmission(project,environment)
-        val reviewTickets=ServiceCandidateReviewTickets(root.resolve("review-tickets"),controller,NativeCandidateReviewReceipts(root.resolve("native")),qualification,epoch)
+        val reviewTickets=ServiceCandidateReviewTickets(root.resolve("review-tickets"),controller,
+            NativeCandidateReviewReceipts(root.resolve("native"),reviewReceiverRoot),reviewTicketSafety?:qualification,epoch,
+            reviewReceiverEpoch?.let {lookup->{ticket->lookup(ticket.execution.nativeHostId,epoch)}})
         val profileFacts=CanonicalTaskDecisionFacts(UnavailableH1RuntimeFacts)
         val nativeFacts=NativeInitialFacts(NativePreparationFacts(NativeContextFacts(profileFacts,native,epoch,provenance,reviewTickets),native,epoch),native,epoch,reviewTickets)
         val retained=NativeResultRetentionFacts(nativeFacts,native,qualification)
         val resultFacts=NativeResultDiffFacts(retained,NativeResultDiffTransportProof(native,epoch))
-        val reviewInputs=NativeCandidateReviewInputFacts(resultFacts,NativeCandidateReviewReceipts(root.resolve("native")),native,qualification)
-        val inputs=ReservationProofFacts(reviewInputs,DeclaredPrebindingInputVerifier(reviewInputs))
+        val preparedSources=NativePreparedSourceFacts(resultFacts,native,provenance,epoch)
+        val reviewInputs=NativeCandidateReviewInputFacts(preparedSources,NativeCandidateReviewReceipts(root.resolve("native")),native,qualification)
+        val boundInputs=NativeDeclaredStartInputFacts(reviewInputs,controller,reviewTickets)
+        val inputs=ReservationProofFacts(boundInputs,DeclaredPrebindingInputVerifier(boundInputs))
         val selectedPreparation=preparationForEpoch?.invoke(epoch) ?: preparation
-        installFacts(qualification.executionFacts(ConnectedRuntimeFacts(inputs,selectedPreparation,native,
+        installFacts(qualification.executionFacts(ConnectedRuntimeFacts(inputs,selectedPreparation,connectedNative,
             provenance,checks::observed)),qualification,qualification,
-            reviewTickets)
-        engine=ConnectedWorkEngine(app,project,{token},selectedPreparation,native,LinuxConnectedCustody(root.resolve("engine")))
+            reviewTickets,{delegate,targetHost->NativePreparedSourceFacts(delegate,native,provenance,epoch,targetHost)})
+        engine=ConnectedWorkEngine(app,project,{token},selectedPreparation,connectedNative,LinuxConnectedCustody(root.resolve("engine")))
     }
     @Synchronized fun holds()=engine?.holds.orEmpty()
     @Synchronized override fun close() {
@@ -528,7 +878,7 @@ internal class LocalH1Runtime private constructor(val app: H1Application,private
     preparation: LinuxOwnedDirectoryPreparation,checks: OwnedCheckCustody,
     installFacts: (H1RuntimeFacts)->Unit,
     observeNativeProcess:(HttpConnectedNativeControl,String)->Boolean): AutoCloseable {
-    private val connection=LocalH1ControllerConnection(app,native,root,project,controller,host,token,preparation,checks,{facts,_,_,_->installFacts(facts)},observeNativeProcess)
+    private val connection=LocalH1ControllerConnection(app,native,root,project,controller,host,token,preparation,checks,{facts,_,_,_,_->installFacts(facts)},observeNativeProcess)
     private var closed=false
     @Synchronized fun connectNative()=connection.connectNative()
     @Synchronized fun holds()=connection.holds()

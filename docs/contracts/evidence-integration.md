@@ -1,6 +1,6 @@
 # Proportionate verification, exact acceptance and integration
 
-Contract K-EVIDENCE, revision 5. Status: seven disclosed decisions, connected-work mechanical evidence handling, deterministic correction attribution, grouped delivery and explicit contract-to-test
+Contract K-EVIDENCE, revision 6. Status: seven disclosed decisions, connected-work mechanical evidence handling, deterministic correction attribution, grouped delivery and explicit contract-to-test
 traceability approved by owner; no verification/runtime implementation claimed. Governing
 [K-HARNESS](agent-workflow.md), [K-TASK](task-contract.md), [K-DISPATCH](dispatch.md),
 [K-CONTEXT](context-continuity.md), [K-RETRO](retrospective.md), [K-EXECUTION](execution.md).
@@ -33,6 +33,30 @@ reports without an infinite recursive reviewer pipeline.
 
 ## EV-03 — Exact independent assessment, separate fixing role
 
+Owner-approved procedure materialization (2026-11-22, H1-CONTRACT-VERIFICATION-001):
+before executable task publication, distinguish the complete required reading/input closure from
+the exact clauses discharged by each criterion. Retain finite case identifiers, scenarios,
+contract-derived expected outcomes, test/check identifiers, evidence method/boundary and required
+stage. Explicitly justify context-only clauses and later-stage checks; never assign every input
+clause to every criterion as a substitute for assessment. The plan is versioned task data, not
+evidence that a check ran. Many-to-many mappings remain valid when individually justified.
+
+Independent assessment includes test adequacy, not merely reading a green summary: evaluate oracle
+provenance against the contract, ordinary/boundary/negative cases, missing obligations and the
+claimed execution boundary. Baseline/unchanged tests relevant to the claim are also in scope.
+Record assessed and uncovered criteria/cases, actual run references and findings/limits. The
+planner must reconcile this coverage and the findings before exact-result acceptance.
+No mandatory second reviewer or automatic semantic certification follows from metadata completeness.
+
+The opt-in preparation profile `contract-coverage-v1` retains its readable finite specification in
+existing canonical criterion statements and gate reasons, identified by the immutable task constraint
+`Verification procedure profile: contract-coverage-v1`. For this profile, graph admission/restoration
+checks case/gate agreement and mandatory independent review; acceptance/condition evidence matches
+the declared case AND test identifier at the required boundary, not just any passed evidence for the
+same clause. This is structural/run traceability, not proof that the oracle/scenario is sufficient.
+Unmarked historical records retain their old interpretation. New-profile automatic reviewer tasks
+use a distinct v2 operation identity domain and cannot submit a final report omitting mandatory gates.
+
 Fresh-context non-author reviewer gets immutable identified result/read-only snapshot and separate
 report/scratch under declared profile. Assess conformance/whole diff proportionally to risk. Findings
 identify requirement/source/scenario/expected-versus-actual with evidence where feasible. Style alone
@@ -61,6 +85,19 @@ proportionally. Only authorized owner exception/design change can alter binding 
 scope/basis; exception doesn't fabricate success or factual verification.
 
 ## EV-06 — Planner accepts justified exact result
+
+Owner-approved C9 amendment (2026-11-25): new service-derived review plans may carry optional
+`lineage` with `formatVersion:1`, exact immutable candidate, complete selected-result references
+and bounded gate links. Each link names exact source task/plan references (including digests),
+source/derived gate IDs and source/derived criterion IDs. This is not a claim that IDs are equal.
+The service derives the links from the complete producer set. Admission and restore resolve all
+references and verify complete, unambiguous obligation-preserving correspondence and task
+dependencies. Acceptance may discharge a source gate through the linked gate only with a complete
+independent report on the exact selected set and candidate; whole-candidate review remains required.
+Absent or invalid lineage confers no new coverage. Legacy plans omit the field and retain their
+original encoding and interpretation; historical operations are not rewritten. New automatic
+lineage-enabled reviews use a separate v4 identity domain. Current authority, evidence applicability,
+blocker disposition, author exclusion and explicit planner acceptance remain independent checks.
 
 Planner checks criteria, applicable evidence/dispositions and required stage readiness, then accepts
 identified R1 with actor/basis/permitted integration. Service enforces typed rights/bindings/records/
@@ -130,6 +167,30 @@ inputs. Do not automatically reread/review everything or appoint another reviewe
 reviewer need not be replaced just because it reported findings; it must remain non-author and
 follow exact new-subject/assignment/freshness rules for reassessment. Review-side authored changes
 still lose that author's independence. No recursive reviewer-of-reviewer ritual is introduced.
+
+### EV-10 implementation binding — composed review inputs
+
+Owner-approved C1/C2 (2026-11-23, H1-DETERMINISTIC-JOURNEY-002-design-v1):
+“all producers” means the complete selected bounded set, not a two-producer limit.
+Independently prepared tasks need not share knowledge-manifest/applicability identities.
+An attributed planner assessment binds the exact selected set; the review owns a new composed
+knowledge manifest and applicability/closure basis retaining every producer's exact task, input
+manifest, applicability, closure and mandatory obligations. Never pick the first producer's basis,
+drop sources to fit a bound or replace provenance with content equality.
+
+Mechanical checks establish exact selection, current authority/input availability, declared gaps,
+profile/base constraints and structural closure, not semantic compatibility. Missing assessment
+holds review preparation with `REVIEW_COMPATIBILITY_ASSESSMENT_REQUIRED`; it cannot dispatch a reviewer
+or imply acceptance. Proposing the assessment commands has no publication effect. Recording them
+uses ordinary authenticated canonical commands and retained original bytes/keys; partial/unknown
+outcomes reconcile under those same identities.
+
+Historical shared-input v1/v2 review operations retain their exact meaning and bytes. Composed
+reviews use a distinct v3 identity domain binding plan, candidate, checks and the complete result
+selection. Bounds cause an explicit hold, not silent source truncation. Bounded preflight predicates
+may also run in the Writhelm harness adapter, with no additional authority, semantic certification,
+test-owner capability or production fault-injection shortcut. Implementation and qualification
+are separate; this approval alone does not establish a passing complete journey.
 
 ## Approval provenance/readiness
 

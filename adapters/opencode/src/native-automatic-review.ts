@@ -4,7 +4,7 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { NativeCandidateReviewLifecycle } from "./native-candidate-review.js"
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
-import { nativeUnavailable } from "./native-runtime-client.js"
+import { nativeUnavailable,ReviewCompatibilityAssessmentRequired } from "./native-runtime-client.js"
 import { sendContext } from "./native-context-protocol.js"
 import type { CandidateDeliveryProfile, CandidateAssemblyResult } from "./native-result-retention.js"
 
@@ -17,7 +17,14 @@ export class NativeAutomaticCandidateReview {
     private readonly sessionID:string,private readonly projectId:string){}
   async prepare(profile:CandidateDeliveryProfile,candidate:CandidateAssemblyResult,selectedJSON:string,signal:AbortSignal){
     if(signal.aborted)nativeUnavailable()
-    const proposal=await this.registry.candidateReviewPreparation(this.sessionID,profile.planRefJSON,profile.operationId,profile.testPlanId,signal)
+    let proposal
+    try{
+      proposal=await this.registry.candidateReviewPreparation(this.sessionID,profile.planRefJSON,profile.operationId,profile.testPlanId,signal)
+    }catch(error){
+      if(error instanceof ReviewCompatibilityAssessmentRequired)return {phase:"review-inputs-required",code:error.message,
+        planRefJSON:profile.planRefJSON,assemblyId:profile.operationId,checkPlanId:profile.testPlanId,integrationAllowed:false as const}
+      throw error
+    }
     const basis=exactJSON(proposal.ticketBasisJSON,nativeUnavailable)
     if(basis.projectId!==this.projectId||basis.assemblyId!==profile.operationId||basis.checkPlanId!==profile.testPlanId||
       contextJSON(basis.selected)!==contextJSON(exactJSON(selectedJSON,nativeUnavailable))||
@@ -40,7 +47,8 @@ export class NativeAutomaticCandidateReview {
     if(prepared.phase!=="binding-confirmed")return {phase:"review-preparation-held",integrationAllowed:false as const}
     if(!prepared.execution||!prepared.binding||typeof prepared.assignmentId!=="string")nativeUnavailable()
     const ticketJSON=contextJSON({...basis,assignment:{assignmentId:prepared.assignmentId,generation:0},binding:prepared.binding,execution:prepared.execution})
-    await this.lifecycle.start(ticketJSON,signal)
+    if(!prepared.assignmentSelector)nativeUnavailable()
+    await this.lifecycle.start(ticketJSON,signal,contextJSON(prepared.assignmentSelector))
     return {phase:"review-start-requested",integrationAllowed:false as const}
   }
 }

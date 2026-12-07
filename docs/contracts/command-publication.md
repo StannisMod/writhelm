@@ -1,6 +1,6 @@
 # Durable command outcomes and atomic Git publication
 
-Contract K-PUBLISH, revision 1. Status: scope approved; bounded internal mechanism/binding implemented.
+Contract K-PUBLISH, revision 2. Status: scope approved; bounded internal mechanism/binding implemented.
 Author/parent checks and bounded independent store review completed; real crash/supervision gates pending.
 Task: [DESIGN-007](../tasks/DESIGN-007.md). Dependencies:
 [K-CODEC revision 2](state-codec.md), [K-CONTENT](knowledge-content.md),
@@ -190,6 +190,15 @@ descriptors refer to their original parent/result boundary, not today's changed 
 Temporal authorization auditing of every historical transition is a separate audit, not reconstructed
 by applying today's grants/blockers to old records. In-process bases validated by this publisher can
 reuse unchanged objects; unrecognized head movement requires reconciliation/full validation.
+
+Owner-directed startup correction (2026-11-23, H1-STORE-STARTUP-REPAIR-001): ordinary open checks
+reachable object integrity, current whole-store state and journal/ancestry/boundary structure without
+replaying temporal domain/authorization validation at every historical edge. Validate each historical
+descriptor/result at its original boundary, not against today's mutable records. A separate explicit
+bounded historical audit retains temporal validation; its success is not implied by startup readiness.
+Publication-time transition/candidate validation and full reconciliation of unrecognized ref movement
+remain mandatory. A bounded, lifetime-local cache of hash-verified immutable objects is dispensable;
+it does not become a trust anchor, suppress logical restore meters or change any canonical format.
 
 Missing/corrupt objects, wrong identity/root, unsupported versions and incomplete receipt/effect
 bindings fail explicitly, not latest/worktree/empty-store fallback. Resource insufficiency is an

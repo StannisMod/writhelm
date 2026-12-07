@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package dev.writhelm.core.codec
 
+import dev.writhelm.core.knowledge.Digest
+
 /**
  * Interpreter for the finite retained structural JSON Schema vocabulary. No filesystem/network ref
  * resolution and no executable source. WorkCodec still owns exact numeric/token/byte limits, domain
@@ -10,7 +12,21 @@ internal object WorkProtocol {
     private val contract:JObject by lazy {
         val raw=WorkProtocol::class.java.getResourceAsStream("/writhelm/model-work-v1.json")
             ?.use {it.readBytes()} ?: error("Missing packaged work protocol")
-        StrictJson.decode(raw,JsonLimits(bytes=2*1024*1024,collection=8192,tokens=200000)) as JObject
+        val original=StrictJson.decode(raw,JsonLimits(bytes=2*1024*1024,collection=8192,tokens=200000)) as JObject
+        val lineage=WorkProtocol::class.java.getResourceAsStream("/writhelm/review-gate-lineage-v1.json")
+            ?.use {it.readBytes()} ?: error("Missing review gate lineage contract")
+        val defs=(original.entries.getValue("\$defs") as JObject).entries
+        val plan=defs.getValue("work-model2--verification-plans") as JObject
+        val properties=(plan.entries.getValue("properties") as JObject).entries
+        JObject(original.entries+mapOf(
+            "\$defs" to JObject(defs+mapOf(
+                "review-gate-lineage-v1" to StrictJson.decode(lineage),
+                "work-model2--verification-plans" to JObject(plan.entries+("properties" to
+                    JObject(properties+("lineage" to obj("\$ref" to str("#/\$defs/review-gate-lineage-v1")))))))),
+            "sourceDigests" to JObject((original.entries.getValue("sourceDigests") as JObject).entries+
+                ("review-gate-lineage-v1.json" to digest(Digest.of(lineage)))),
+            "amendments" to JArray(original.entries.getValue("amendments").list()+
+                str("C9: optional exact review-gate-lineage-v1; absent legacy bytes unchanged"))))
     }
     private val definitions get()=(contract.entries.getValue("\$defs") as JObject).entries
     private fun table(kind:String)=(contract.entries.getValue(kind) as JObject).entries

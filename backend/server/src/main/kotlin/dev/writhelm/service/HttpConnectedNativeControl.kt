@@ -16,7 +16,7 @@ import java.util.Base64
  * only by trusted startup and its separate retained proof, never a command/tool argument. Effects
  * are never retried here. Immutable reconcile deliberately does NOT first retain/re-authorize the
  * envelope: application runtime-facts capture can own the monitor during that call. */
-internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): ConnectedNativeControl,NativeSourceProofControl,NativePreparationProofControl,NativeInitialProofControl,NativeResultDiffRawControl,NativeResultRetentionRawControl,AutoCloseable {
+internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): ConnectedNativeControl,NativeSourceProofControl,NativePreparationProofControl,NativeInitialProofControl,NativeResultDiffRawControl,NativeResultRetentionRawControl,NativePreparedSourceControl,AutoCloseable {
     private val origin=HttpProfile(origin).origin
     private val proof=proof.copyOf().also { require(it.size==32) }
     private val client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build()
@@ -37,6 +37,34 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
     private fun key(e: ConnectedEnvelope)=e.continuation.id.toString()
     fun identity(): Map<String,JsonValue> = call("identity").fields("hostId","controllerId","principalId","credentialId","sessionID","epoch","workRoots")
     fun startupIdentity(): Map<String,JsonValue> = call("identity-immutable").fields("hostId","controllerId","principalId","credentialId","sessionID","epoch","workRoots")
+    /** Different protocol from controller identity. An unassigned host cannot provide a local
+     * controller session, assignment admission, packet proof, or execution qualification. */
+    fun unassignedWorkerStartup():Map<String,JsonValue> {
+        val p=call("worker-startup-identity").fields("formatVersion","kind","storeId","projectId","controllerId",
+            "hostId","epoch","originHostId","originSessionID","originEpoch","workRoot","assignmentReady")
+        workRequire(p.getValue("formatVersion").long()==1L && p.getValue("kind").string()=="unassigned-worker-native-host-v1" &&
+            p.getValue("assignmentReady")==JBoolean(false),WorkProblem.NATIVE_UNKNOWN)
+        val capability=call("host-capabilities").fields("version","protocol")
+        workRequire(capability.getValue("version").string()=="2.2.5" &&
+            capability.getValue("protocol").string()=="native-logical-host-v2",WorkProblem.NATIVE_UNKNOWN)
+        return p
+    }
+    fun workerNativeApi():Map<String,JsonValue> {
+        val p=call("worker-native-api").fields("formatVersion","hostId","epoch","nativeOrigin")
+        workRequire(p.getValue("formatVersion").long()==1L,WorkProblem.NATIVE_UNKNOWN)
+        HttpProfile(p.getValue("nativeOrigin").string())
+        return p
+    }
+    fun workerRuntimeIdentity():Map<String,JsonValue> {
+        val p=call("worker-runtime-identity").fields("formatVersion","kind","hostId","epoch","controllerId",
+            "originHostId","originSessionID","planner","sessions")
+        workRequire(p.getValue("formatVersion").long()==1L && p.getValue("kind").string()=="assignment-worker-runtime-v1" &&
+            p.getValue("planner")==JBoolean(false),WorkProblem.NATIVE_UNKNOWN)
+        val sessions=(p.getValue("sessions") as JArray).values.map {it.string()}
+        workRequire(sessions.isNotEmpty() && sessions.size<=256 && sessions.distinct()==sessions &&
+            sessions.all {it.matches(Regex("ses_[A-Za-z0-9_-]{1,128}"))},WorkProblem.NATIVE_UNKNOWN)
+        return p
+    }
     /** Authenticated logical-host observation; legacy type/name retained temporarily for callers.
      * Digest describes the selected protocol, never executable bytes or process attestation. */
     fun observeHostCapability(epoch: String,version: String): ObservedNativeProcess?=try {
@@ -81,6 +109,9 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
     }catch(_:Exception){null}
     fun candidateInputsProof(operationId:java.util.UUID,requestJSON:String):JsonValue?=try {
         call("candidate-inputs-proof","operationId" to uuid(operationId),"requestJSON" to str(requestJSON),maximum=1024*1024,stringMaximum=262144)
+    }catch(_:Exception){null}
+    override fun preparedSourceProof(requestJSON:String):JsonValue?=try {
+        call("prepared-source-proof","requestJSON" to str(requestJSON),maximum=65536,stringMaximum=32768)
     }catch(_:Exception){null}
     private fun envelopeCall(operation: String,e: ConnectedEnvelope)=call(operation,"key" to str(key(e)),"digest" to digest(Digest.of(e.bytes())))
     /** Trusted packet provisioner seam for the dependent context stage. Current service digest and

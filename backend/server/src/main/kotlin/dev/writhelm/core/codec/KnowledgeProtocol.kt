@@ -97,7 +97,8 @@ internal object KnowledgeProtocol {
     val payloads:Map<String,ProtocolShape> = linkedMapOf(
         "propose_revision" to record("revisionKey" to ref("revisionKey"),"body" to text(),"structure" to ref("structure")),
         "request_approval" to record("requestId" to uuid,"packet" to ref("packet")),
-        "submit_review" to record("requestId" to uuid,"draft" to ref("reviewDraft")),
+        "submit_review" to ProtocolShape.Record(mapOf("requestId" to uuid,"draft" to ref("reviewDraft")),
+            mapOf("requireReady" to ProtocolShape.Constant(JBoolean(true)))),
         "resolve_approval" to record("requestId" to uuid,"requestDigest" to digest,"packetDigest" to digest,"answer" to ref("answer")),
         "record_assessment" to record("assessmentId" to uuid,"references" to list(ref("reference")),"rationale" to text(),
             "links" to list(record("source" to ref("reference"),"target" to ref("reference"))),"blocked" to list(ref("reference"))),

@@ -532,8 +532,12 @@ class LocalH1SetupTest {
             val planRef=instance.app.coordinationCapture(enrolled.token,enrolled.projectId).work.reference(
                 WorkFamily.DISPATCH_PLANS,WorkKey.Id(enrolled.projectId,candidatePlan.planId))
             val selectedWork=instance.app.coordinationCapture(enrolled.token,enrolled.projectId)
-            val projectionProbe=WorkCommand((resultRef.identity.key as WorkKey.Id).id,enrolled.projectId,
-                CCreateTaskRevisionOperation(CCreateTaskRevision(taskKey,selectedWork.work.task(taskKey),null,emptyList())))
+            // Match the read-only exact published-result observation used by candidate selection.
+            // A task-creation probe cannot establish retention/diff facts for this result.
+            val projectionProbe=submit.copy(requestKey=(resultRef.identity.key as WorkKey.Id).id,
+                operation=(submit.operation as CSubmitResultOperation).let {
+                    CSubmitResultOperation(it.value.copy(bodies=emptyList()))
+                })
             observations.disarm()
             assertFailsWith<WorkFault> {instance.app.nativeCandidateDelivery(enrolled.token,enrolled.projectId,enrolled.controllerId,intended.nativeHostId,planRef)}
             observations.arm(CompositionSyntheticFacts.Scope(instance.storeId,enrolled.projectId,enrolled.controllerId,selectedWork.basis),

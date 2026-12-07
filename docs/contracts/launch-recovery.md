@@ -108,3 +108,48 @@ Acceptance: ordinary service/native-host restart needs no process rebinding; wal
 not affect ownership/stop; PID reuse cannot grant control of another service; reconnect cannot duplicate
 execution; surviving writers cannot publish conflicting state; recovery requires no process selection.
 Platform mechanisms and abnormal recovery retain their separate qualification gates.
+
+## RUN-08 — Management survives application startup failure
+
+Owner approved this amendment on 2026-11-21 in H1-LIFECYCLE-RECOVERY-002-v1. Implementation and
+qualification are separate; this is not a claim of a successful operational recovery.
+
+Publish/start the protected supervisor control channel before application/native initialization.
+STARTING, READY, FAILED, STOPPING and CLOSED are distinct logical states. An application startup
+exception must not terminate management or leave an owner to identify processes/edit markers.
+Retain original attempts, safe stages, outcomes and unresolved effects. Readiness is published only
+after actual application/native readiness, not from management availability or preparation.
+
+Provide a supported, exercised restoration or last-known-good rollback path that preserves exact
+published data, credentials, approvals, requests, drafts and history. A correct safety refusal alone
+does not complete recovery or authorize abandoning an installation. Supervisor status/continuation
+must remain usable while conflicting launch waits for missing safety evidence.
+
+Retry/recovery remains subject to RUN-02/04/07: take actual resource/control ownership and establish
+completion or reliable exclusion of previous effects; neither a free lock, elapsed time nor missing
+registration alone suffices. No OS-process identity, manual marker reset, invented business command,
+ref reset, unknown-effect waiver or unrelated OS/user-wide configuration change. A logical generation
+may be recovered through qualified resource/control takeover without pretending it is a process ID.
+Direct original child handles may be used for cooperative lifecycle control, not retained identity.
+
+Read-only startup correction approved through H1-STORE-STARTUP-REPAIR-001 (2026-11-23):
+exhausted validation is availability failure, not evidence of an uncertain publication. The adapter
+must establish the exact invocation's read-only capability under the verified repository profile
+and positive completion of its original child and IO before releasing owned runtime resources.
+Potential mutation, incomplete cleanup and pre-existing ambiguous witnesses retain their safety
+holds. Neither a command-name guess, timeout, free lock nor absence of a publication marker alone
+authorizes clearing a retained failure. Old failures need separately established recovery evidence.
+
+For the owner-approved one-time H1-STORE-STARTUP-REPAIR-001 continuation, authenticated exact
+installation-control-resource retirement plus positive original kernel-handle completion and a
+continuously held replacement control-resource fence may supply the trusted adapter's exclusion
+evidence. This does not infer safety from a PID, free lock or old marker text. The explicitly
+admitted known-read-only failed attempt is reconciled under actual store ownership, exact
+head/witness binding and full published-history validation; failed or withdrawn admission leaves
+the original witness intact. No generic automatic recovery of ambiguous historical markers follows.
+
+The Linux supervisor/socket/store/native profile needs its own positive and negative checks before
+use. No Windows/macOS, hostile same-UID confinement, arbitrary process-fault, power-loss or hardware
+availability guarantee follows. Necessary physical repair may remain a real external dependency;
+it must be diagnosed honestly rather than disguised as successful startup or an instruction to
+perform unsupported cleanup.

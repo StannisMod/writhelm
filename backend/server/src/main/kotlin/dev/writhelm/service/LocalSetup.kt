@@ -314,7 +314,8 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
 /** Explicit Linux project preparation; system Git path is selected by trusted client startup.
  * No staging/reset/checkout/clean, inherited Git environment, hooks or user-configured templates.
  * Existing repository roots are reused, including when a subdirectory is opened. */
-internal class LinuxTestClientRepository(private val executable:Path,private val executableDigest:Digest) {
+internal class LinuxTestClientRepository(private val executable:Path,private val executableDigest:Digest,
+    private val initializationRoot:Path?=null) {
     init {require(System.getProperty("os.name")=="Linux" && executable.isAbsolute)}
     private data class Reply(val code:Int,val text:String)
     private fun git(directory:Path,vararg args:String,input:ByteArray=byteArrayOf()):Reply {
@@ -345,6 +346,12 @@ internal class LinuxTestClientRepository(private val executable:Path,private val
         return null
     }
     @Synchronized fun prepare(directory:Path):Path {
+        val coordination=initializationRoot ?: return prepareExclusive(directory)
+        val canonical=directory.toRealPath()
+        require(coordination.isAbsolute && !coordination.startsWith(canonical) && !canonical.startsWith(coordination))
+        return LinuxServiceResourceGuard.withLock(coordination){prepareExclusive(canonical)}
+    }
+    private fun prepareExclusive(directory:Path):Path {
         val canonical=directory.toRealPath();require(Files.isDirectory(canonical))
         existing(canonical)?.let {return it}
         require(git(canonical,"rev-parse","--is-bare-repository").let { it.code!=0 || it.text!="true" }) { "Bare repository is not a working project directory" }

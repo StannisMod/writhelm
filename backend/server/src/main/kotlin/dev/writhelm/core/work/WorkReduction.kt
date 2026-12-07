@@ -237,6 +237,10 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
             val d=v.data;put(v.key,WResultsPayload(WResults(d.task,d.assignment,a.execution!!,d.manifest,d.artifacts,d.changes,d.claimedCriteria,d.evidence,d.retrospective,d.pending))) }
         is CSubmitVerificationReportOperation -> op.value.let { v ->val a=own(v.data.assignment,true,"reviewer-v1");val d=v.data
             workRequire(d.task==a.task && d.subjects==a.reviewSubjects,WorkProblem.INVALID_SUBJECT)
+            if(ContractVerificationProcedure.marker in h.task(a.task).constraints){
+                val plan=h.governingVerificationPlan(d.task,d.plan)
+                workRequire(plan.gates.filterNot {it.deferred}.all {it.id in d.gateIds},WorkProblem.INCOMPLETE_HANDOFF)
+            }
             d.subjects.forEach { workRequire((resolve(it,WorkFamily.RESULTS).payload as WResultsPayload).value.producer.executionId!=a.execution!!.executionId,WorkProblem.INVALID_SUBJECT) }
             source(d.freshContextBasis);d.readOnlySnapshotBasis.forEach(::source)
             put(v.key,WVerificationReportsPayload(WVerificationReports(d.task,d.assignment,a.execution!!,d.subjects,d.plan,d.gateIds,d.freshContextBasis,d.readOnlySnapshotBasis,d.findings,d.evidence,d.report,d.limits))) }
@@ -479,9 +483,11 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
             workRequire(body.digest==digest(f.getValue("digest")),WorkProblem.DIGEST_MISMATCH)
             if(body.sizeBytes>1024*1024)refuse(CodecProblem.ADMISSION_LIMIT);body }
         workRequire(attachments.map { it.digest }.distinct().size==attachments.size,WorkProblem.MISSING_BODY)
-        val required=changes.values.flatMap { workLinks(it.payload).bodies }
+        val required=changes.values.flatMap { workLinks(it.payload).bodies }.distinctBy { it.digest }
         required.forEach { b ->h.bodies[b.digest]?.let { workRequire(it.sizeBytes==b.byteLength,WorkProblem.DIGEST_MISMATCH) } }
         val missing=required.filter { it.digest !in h.bodies }
+        // REF-01: attachments are exactly the missing required bodies (deduplicated by digest);
+        // re-upload of retained bytes is rejected, never silently deduplicated.
         workRequire(attachments.map { it.digest }.toSet()==missing.map { it.digest }.toSet(),WorkProblem.MISSING_BODY)
         missing.forEach { b ->workRequire(attachments.single { it.digest==b.digest }.sizeBytes==b.byteLength,WorkProblem.DIGEST_MISMATCH) }
         // Explicitly validate supplied external source claims rather than promoting stored labels to authority.
@@ -502,7 +508,7 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
                 }
             };visit(encodeWorkPayload(r.payload))
         }
-        val after=h.derive(changes.values,attachments,facts.approvedDecisions)
-        return WorkEffect(h,after,result,changes.keys.sortedBy(identityCodec::recordPath).map { after.records.getValue(it) },attachments)
+        val after=h.derive(changes.values,attachments.filter { it.digest !in h.bodies },facts.approvedDecisions)
+        return WorkEffect(h,after,result,changes.keys.sortedBy(identityCodec::recordPath).map { after.records.getValue(it) },attachments.filter { it.digest !in h.bodies })
     }
 }

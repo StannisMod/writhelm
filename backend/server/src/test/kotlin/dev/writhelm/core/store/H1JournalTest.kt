@@ -114,10 +114,12 @@ class H1JournalTest {
             val codes=fields(fields(fields(rejected).getValue("properties")).getValue("code")).getValue("enum").list().map { it.string() }.toSet()
             assertEquals(codes,H1Catalog.workCodes.getValue(operation),operation); checked.add(operation)
         }
-        assertEquals(H1Catalog.workOperations,checked)
+        val dispatch=mapOf("record_dispatch_plan" to "dispatch-plans","bind_dispatch_attempt" to "dispatch-attempts",
+            "materialize_dispatch_dependency" to "dispatch-materializations","close_dispatch_inputs" to "dispatch-closures")
+        assertEquals(H1Catalog.workOperations-dispatch.keys,checked)
         val replies=fields(frozen("concrete-command-replies-v2.json"))
         val newReplies=composed("examples/effects.json").list().associate { row -> fields(row).getValue("operation").string() to fields(row).getValue("reply") }
-        H1Catalog.workOperations.forEach { op ->
+        checked.forEach { op ->
             val outcome=if(op=="replace_isolated_assignment")fields(fields(composed("examples/replacement-260-receipt.json")).getValue("payload")).getValue("outcome")
                 else fields(replies[op] ?: newReplies.getValue(op)).getValue("outcome")
             val result=fields(outcome).getValue("result")
@@ -125,6 +127,16 @@ class H1JournalTest {
             assertEquals(key.mutable,fields(result).getValue("generation")!==JNull,op)
             val invalid=JObject(fields(result)+("generation" to if(key.mutable)JNull else num(0)))
             assertFails(op) { H1Catalog.result(op,invalid) }
+        }
+        // New model4 families are not retroactively added to historical model2 golden bytes.
+        dispatch.forEach { (operation,family) ->
+            assertEquals(family,H1Catalog.resultFamilies.getValue(operation))
+            val result=obj("key" to obj("projectId" to uuid(id(2)),"id" to uuid(id(9))),
+                "generation" to JNull,"digest" to str("1".repeat(64)))
+            assertFalse(H1Catalog.result(operation,result).mutable)
+            assertEquals(StoreProblem.INTEGRITY,assertFailsWith<StoreFault> {
+                H1Catalog.result(operation,JObject(result.entries+("generation" to num(0))))
+            }.problem)
         }
     }
 

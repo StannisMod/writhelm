@@ -10,6 +10,8 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
 import { exactJSON } from "./strict-json.js"
 import { contextJSON } from "./native-context-codec.js"
+import type {OpenCodeClient} from "@opencode/client"
+import type {SessionContext} from "@opencode/plugin/promise/session"
 
 export type NativeContextScope = Readonly<{
   storeId: string; projectId: string; controllerId: string; hostId: string; sessionID: string; epoch: string
@@ -27,10 +29,15 @@ export type NativeSourceProof = Readonly<{
 }>
 const hash = (text: string) => createHash("sha256").update(text, "utf8").digest("hex")
 const same = (a: unknown, b: unknown) => contextJSON(a) === contextJSON(b)
+/** Missing source attribution is not a refusal of an otherwise admitted ordinary model turn. */
+export class NativeContextProvenanceHold extends Error {
+  constructor(readonly reason:string){super("native-context-provenance-held:"+reason)}
+}
 const attempt = <A>(f: (signal: AbortSignal) => Promise<A>) => Effect.tryPromise({ try: f, catch: () => new Error("native context source unavailable") })
 // Keep the actual SDK runtime codec; erase its enormous generated union at this consumer boundary
 // instead of instantiating that union through every Effect.gen yield. No substitute SDK schema.
 const encodeNative = Schema.encodeSync(SessionMessage.Info as unknown as Schema.Codec<unknown, unknown>)
+const decodeNative = Schema.decodeSync(SessionMessage.Info as unknown as Schema.Codec<unknown, unknown>)
 
 /** Refuse unsupported/secret-bearing structured metadata rather than redact or claim that a
  * partial native observation is the original. This is not universal free-text secret detection. */
@@ -140,6 +147,91 @@ export class NativeContextSources {
     return Object.freeze({ locatorId, scope: value.scope, profileJSON: value.profileJSON, modelJSON: value.modelJSON,
       renderedRequestDigest: hash(contextJSON({ system: value.system, prompt: value.prompt })), packetDigest: hash(value.packet),
       nativeMessages: Object.freeze(value.nativeMessages.map(m => Object.freeze({ messageId: m.messageId, digest: hash(m.rawJSON) }))) })
+  }
+  /** Actual ordinary context-hook observation, not a fabricated compaction event. Only the runtime
+   * calls this with the real native event. No caller-provided transcript, IDs, profile or source
+   * path is accepted by a model tool/RPC; callers can later obtain its bounded proof, not raw text. */
+  async observeContext(native:Pick<OpenCodeClient,"session">,event:SessionContext,profileJSON:string,packet:string){
+    try{return await this.captureContext(native,event,profileJSON,packet)}
+    catch(error){
+      if(!(error instanceof NativeContextProvenanceHold))throw error
+      return undefined
+    }
+  }
+  async captureContext(native:Pick<OpenCodeClient,"session">,event:SessionContext,profileJSON:string,packet:string){
+    const scope=await this.currentScope(event.sessionID)
+    // Native DTO numbers/optional fields are not domain Int64 data. Retain their native JSON
+    // rendering as opaque strings, just as native message bytes are retained below.
+    const system=JSON.stringify(event.system),prompt=JSON.stringify(event.messages)
+    const modelJSON=contextJSON({providerID:event.model.providerID,id:event.model.id,
+      ...(event.model.variant===undefined?{}:{variant:event.model.variant})})
+    const provenanceHold=async(reason:string):Promise<never>=>{
+      // Preserve actual rendered bytes separately, without manufacturing ledger IDs or a source
+      // proof. This private observation is deliberately not accepted by read()/proof()/readCut().
+      safeNative(event.system);safeNative(event.messages)
+      if(!same(scope,await this.currentScope(event.sessionID)))nativeUnavailable()
+      await this.custody.retain("native-rendered-observation",randomUUID(),contextJSON({
+        formatVersion:1,kind:"unattributed-native-render",scope,profileJSON,modelJSON,system,prompt,packet,reason
+      }))
+      throw new NativeContextProvenanceHold(reason)
+    }
+    const entries=(await native.session.instructions.entry.list({sessionID:event.sessionID}))
+      .filter(entry=>entry.key.startsWith("writhelm-")).map(entry=>({key:entry.key,value:entry.value}))
+      .sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0)
+    if(!entries.length||contextJSON(entries)!==packet)nativeUnavailable()
+    const observations=await native.session.context({sessionID:event.sessionID})
+    if(observations.length>4096)nativeUnavailable()
+    // Native rendering expands one ledger assistant row into assistant/tool-result messages.
+    // Id-less tool-result messages are associated ONLY through their actual retained native call;
+    // never invent a message ID, accept an arbitrary id-less input or count a call twice.
+    const calls=new Map<string,{messageId:string;name:string}>(),ambiguous=new Set<string>()
+    for(const message of observations){
+      const content=(message as {content?:ReadonlyArray<any>}).content
+      for(const part of content??[])if(part.type==="tool"&&typeof part.id==="string"){
+        if(calls.has(part.id))ambiguous.add(part.id)
+        calls.set(part.id,{messageId:message.id,name:part.name})
+      }
+    }
+    const rendered:string[]=[]
+    for(const message of event.messages){
+      if(typeof message.id==="string"){rendered.push(message.id);continue}
+      const parts=(message as {content?:ReadonlyArray<any>}).content
+      // Agent-mode reminders have rendered bytes but no native history ID. The complete
+      // prompt above retains them; never fabricate a history record for these bytes.
+      if(message.role==="user"&&Object.keys(message).every(key=>["role","content"].includes(key))&&
+        Array.isArray(parts)&&parts.length&&parts.every((part:any)=>part.type==="text"&&
+          typeof part.text==="string"&&part.text.length>0&&Object.keys(part).every(key=>["type","text"].includes(key)))){
+        safeNative(message)
+        continue
+      }
+      if(message.role!=="tool"||!parts?.length)return provenanceHold("unattributed-rendered-message")
+      for(const part of parts){
+        const call=calls.get(part.id)
+        if(part.type!=="tool-result"||!call||ambiguous.has(part.id)||part.name!==undefined&&part.name!==call.name)
+          return provenanceHold("unattributed-tool-result")
+        rendered.push(call.messageId)
+      }
+    }
+    const ids=[...new Set(rendered)]
+    if(!ids.length)return provenanceHold("no-ledger-attribution")
+    const observed:Array<{messageId:string;rawJSON:string}>=[]
+    let next=0,cut=-1,bytes=0
+    for(const message of observations){
+      // Promise HTTP client returns encoded native DTOs (including numeric timestamps), unlike
+      // the Effect plugin's decoded DateTime values. Validate, but retain the ORIGINAL DTO JSON.
+      decodeNative(message);safeNative(message)
+      const rawJSON=JSON.stringify(message);bytes+=Buffer.byteLength(rawJSON)
+      if(bytes>1024*1024)nativeUnavailable()
+      observed.push({messageId:message.id,rawJSON})
+      if(message.id===ids[next]){next++;cut=observed.length}
+    }
+    if(next!==ids.length)return provenanceHold("ledger-order-or-membership")
+    const artifact:NativeSourceFormat1={formatVersion:1,locatorId:randomUUID(),scope,profileJSON,modelJSON,
+      system,prompt,packet,nativeMessages:observed.slice(0,cut),pendingNativeMessages:observed.slice(cut)}
+    const raw=contextJSON(artifact);this.decode(raw)
+    if(!same(scope,await this.currentScope(event.sessionID)))nativeUnavailable()
+    await this.custody.retain("native-source",artifact.locatorId,raw)
+    return {artifact,digest:hash(raw),proof:await this.proof(artifact.locatorId)}
   }
   unchanged(ctx: Plugin.Context, source: NativeSourceFormat1): Effect.Effect<boolean, unknown> {
     const self = this

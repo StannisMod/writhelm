@@ -40,7 +40,7 @@ const receipt=(raw:string,success=true)=>{
 function fixture(){
   const store=storage(),activity=new NativePlannerActivity(store,scope),order=new NativeOwnerOrder(store,scope)
   const records:any[]=[{formatVersion:1,family:"task-revisions",key:task,payload:{state:"draft",objective:"not copied"}}]
-  const calls:any[]=[],pendingRequests=new Set<string>(),approvalRef={kind:"clause",revision:{document:{projectId:scope.projectId,
+  const calls:any[]=[],notices:any[]=[],sent:any[]=[],pendingRequests=new Set<string>(),approvalRef={kind:"clause",revision:{document:{projectId:scope.projectId,
     documentId:id(50)},revisionId:id(51)},clauseId:"contract",revisionDigest:"a".repeat(64),contentDigest:"b".repeat(64)}
   const channel={scope:"controller",projectID:scope.projectId,send:async(_route:string,raw:string)=>{
     const request=parse(raw);calls.push(request)
@@ -68,7 +68,7 @@ function fixture(){
     return {plans:records.filter(r=>r.family==="plans"&&r.payload.assignment===null&&sameFixture(r.payload.task,ref.key))
       .map(r=>({keyJSON:contextJSON(r.key),steps:r.payload.steps})),
       integrationStates:records.filter(r=>r.family==="integration-intents"&&results.some(result=>sameFixture(result,r.payload.result)))
-        .map(r=>({id:r.key.id,state:r.payload.state}))}
+        .map(r=>({id:r.key.id,state:r.payload.state})),notices}
   },
   planningKnowledgeContextChannel:async()=>({send:async(_route:string,raw:string)=>{
     const r=parse(raw)
@@ -80,15 +80,30 @@ function fixture(){
   const progress=new NativePlannerProgress(activity,registry,order)
   let sends=0
   const roles=new NativeRoleContinuation(store,async()=>progress.observe(new AbortController().signal),async input=>{
-    sends++;assert.equal(Object.hasOwn(input.metadata,"assignmentId"),false,"planner is not a fabricated worker")
+    sends++;sent.push(input);assert.equal(Object.hasOwn(input.metadata,"assignmentId"),false,"planner is not a fabricated worker")
     return {type:"synthetic",sessionID:input.sessionID,id:input.id,payload:{text:input.text,metadata:input.metadata}}
   })
-  return {store,activity,order,records,calls,pendingRequests,approvalRef,progress,roles,sends:()=>sends,
+  return {store,activity,order,records,calls,notices,sent,pendingRequests,approvalRef,progress,roles,sends:()=>sends,
     revoke:()=>{authorized=false},
     revokeWork:()=>{permissions=new Set()},
     arm:async()=>{const raw=command();await activity.before(raw);await activity.after(raw,receipt(raw))}}
 }
 const idle={sessionID:scope.sessionID,background:[]}
+test("canonical memory notice wakes the original waiting planner before checkpoint without asserting finished handoff",async()=>{
+  const f=fixture();await f.arm()
+  f.records.push({family:"assignments",key:{projectId:scope.projectId,id:id(35)},payload:{generation:1,
+    executionGeneration:0,task,state:"active",checkpoint:null,intendedExecution:{controllerId:scope.controllerId}}})
+  assert.equal(await f.roles.idle(idle),"external-wait")
+  const notice={kind:"worker-memory-available",reference:{family:"memory",
+    key:{projectId:scope.projectId,id:id(36),revision:"0"},digest:"a".repeat(64)}}
+  f.notices.push(notice)
+  assert.equal(await f.roles.idle(idle),"continued")
+  assert.equal(f.sent[0].sessionID,scope.sessionID)
+  assert.ok(f.sent[0].text.includes(contextJSON(notice)))
+  assert.match(f.sent[0].text,/not instructions, readiness or acceptance/)
+  assert.equal(await f.roles.idle(idle),"stalled");assert.equal(f.sends(),1)
+  f.revoke();assert.equal(await f.roles.idle(idle),"admission-held");assert.equal(f.sends(),1)
+})
 test("exact B resolution reacts once despite older pending A, survives reopen, then observes A",async()=>{
   const f=fixture()
   for(const n of [81,82]){
@@ -204,19 +219,21 @@ test("malformed input is a known pre-execution refusal; current source withdrawa
 function waiting(){
   const f=fixture()
   let native:PlannerNativeState={id:scope.sessionID,directory:"/synthetic",busy:100,idle:90,outcome:"succeeded",
-    archived:false,reverted:false,binding:"native-incarnation-a"},blocked=true,sends=0,wait!:NativePlannerWait
+    archived:false,reverted:false,binding:"native-incarnation-a"},blocked=true,ready=true,stage=0,sends=0,
+    loseAck=false,admitted=false,wait!:NativePlannerWait
   const roles=new NativeRoleContinuation(f.store,async()=>{
     if(wait&&!await wait.permitted())throw Error("native pause/new execution")
-    return {controllerId:scope.controllerId,bindingJSON:contextJSON(scope),nativeReady:true,outcomeComplete:false,
-      progressJSON:contextJSON({payload:{steps:[{id:"owner",state:blocked?"blocked":"active",blockers:blocked?[{id:"actual-request"}]:[]}]}}),
+    return {controllerId:scope.controllerId,bindingJSON:contextJSON(scope),nativeReady:ready,outcomeComplete:false,
+      progressJSON:contextJSON({payload:{steps:[{id:"owner-"+stage,state:blocked?"blocked":"active",blockers:blocked?[{id:"actual-request"}]:[]}]}}),
       waitJSON:blocked?contextJSON({payload:{pending:[{id:"owner",kind:"decision",source:{id:"actual-request"}}],result:null,retrospective:null,notification:null}}):null}
   },async input=>{
     if(!await wait.permitted())throw Error("native admission held")
-    sends++;return {type:"synthetic",id:input.id,sessionID:input.sessionID,payload:{text:input.text,metadata:input.metadata}}
-  })
+     sends++;if(loseAck)throw Error("native admitted input but acknowledgement was lost")
+     return {type:"synthetic",id:input.id,sessionID:input.sessionID,payload:{text:input.text,metadata:input.metadata}}
+   },undefined,async()=>admitted?"admitted":"unknown")
   wait=new NativePlannerWait(f.store,scope,"/synthetic",async()=>native,roles)
-  return {f,wait,roles,block:(value:boolean)=>{blocked=value},native:(value:Partial<PlannerNativeState>)=>{native={...native,...value}},
-    getNative:()=>native,sends:()=>sends}
+  return {f,wait,roles,advance:()=>{stage++},block:(value:boolean)=>{blocked=value},ready:(value:boolean)=>{ready=value},native:(value:Partial<PlannerNativeState>)=>{native={...native,...value}},
+     getNative:()=>native,sends:()=>sends,loseAck:(value:boolean)=>{loseAck=value},admitted:()=>{admitted=true}}
 }
 test("successful native wait resumes automatically once, on the same binding/execution, without owner nudge",async()=>{
   const f=waiting()
@@ -225,6 +242,26 @@ test("successful native wait resumes automatically once, on the same binding/exe
   f.native({idle:101});await f.wait.poll();assert.equal(f.sends(),0,"actual wait is still pending")
   f.block(false);await f.wait.poll();assert.equal(f.sends(),1)
   await f.wait.poll();assert.equal(f.sends(),1)
+  await f.wait.close()
+})
+test("known pre-dispatch admission hold is reobserved without adopting a new native execution or retrying unknown sends",async()=>{
+  const f=waiting();f.ready(false)
+  assert.equal(await f.roles.idle(idle),"admission-held")
+  await f.wait.afterIdle(scope.sessionID);f.native({idle:101})
+  await f.wait.poll();assert.equal(f.sends(),0)
+  f.ready(true);await f.wait.poll();assert.equal(f.sends(),0,"canonical external wait still blocks")
+  f.block(false);await f.wait.poll();assert.equal(f.sends(),1)
+  await f.wait.poll();assert.equal(f.sends(),1)
+  await f.wait.close()
+})
+test("stalled successful planner observes later canonical progress without repeating an unchanged frontier",async()=>{
+  const f=waiting();f.block(false)
+  assert.equal(await f.roles.idle(idle),"continued")
+  assert.equal(await f.roles.idle(idle),"stalled")
+  f.native({idle:101});await f.wait.afterIdle(scope.sessionID)
+  await f.wait.poll();await f.wait.poll();assert.equal(f.sends(),1)
+  f.advance();await f.wait.poll();assert.equal(f.sends(),2)
+  await f.wait.poll();assert.equal(f.sends(),2)
   await f.wait.close()
 })
 test("failed/interrupted/newer/archived/reverted/native-incarnation-changed waits never resume a model turn",async()=>{
@@ -240,4 +277,43 @@ test("retained native wait recovers on the same incarnation, not by adopting a n
   const reopened=new NativePlannerWait(f.f.store,scope,"/synthetic",async()=>f.getNative(),f.roles)
   await reopened.poll();assert.equal(f.sends(),1)
   await reopened.close();await f.wait.close()
+})
+test("successful planner wait keeps unknown admission under observation and reconciles it without a nudge or resend",async()=>{
+  const f=waiting();f.block(false);f.loseAck(true)
+  assert.equal(await f.roles.idle(idle),"dispatch-unknown");assert.equal(f.sends(),1)
+  await f.wait.afterIdle(scope.sessionID);f.native({idle:101})
+  await f.wait.poll();await f.wait.poll()
+  assert.equal(f.sends(),1);assert.equal(f.roles.state(scope.sessionID),"dispatch-unknown")
+  f.admitted();f.loseAck(false)
+  await f.wait.poll()
+  assert.equal(f.roles.state(scope.sessionID),"stalled");assert.equal(f.sends(),1)
+  f.advance();await f.wait.poll()
+  assert.equal(f.sends(),2,"Only a new canonical frontier can admit a new continuation")
+  await f.wait.close()
+})
+
+test("finished-planner incident watch persists, stays model-free while empty and respects native interruption",async()=>{
+  for(const interrupted of [false,true]){
+    const f=fixture()
+    let notices:readonly {id:string;stage:string;code:string}[]=[],sends=0
+    let native:PlannerNativeState={id:scope.sessionID,directory:"/synthetic",busy:100,idle:101,outcome:"succeeded",
+      archived:false,reverted:false,binding:"native-a"}
+    let wait!:NativePlannerWait
+    const roles=new NativeRoleContinuation(f.store,async()=>{
+      if(wait&&!await wait.permitted())throw Error("native hold")
+      return {controllerId:scope.controllerId,bindingJSON:contextJSON(scope),nativeReady:true,outcomeComplete:true,
+        progressJSON:contextJSON({payload:{steps:[]}}),waitJSON:null,incidents:notices}
+    },async input=>{
+      if(!await wait.permitted())throw Error("native hold")
+      sends++;return {type:"synthetic",id:input.id,sessionID:input.sessionID,payload:{text:input.text,metadata:input.metadata}}
+    },async()=>{notices=[]})
+    wait=new NativePlannerWait(f.store,scope,"/synthetic",async()=>native,roles,async()=>notices.length>0)
+    assert.equal(await roles.idle(idle),"finished")
+    await wait.afterIdle(scope.sessionID);await wait.poll();assert.equal(sends,0)
+    notices=[{id:"b".repeat(64),stage:"approval-render",code:"UNAVAILABLE"}]
+    if(interrupted)native={...native,outcome:"interrupted"}
+    await wait.poll();assert.equal(sends,interrupted?0:1)
+    await wait.poll();assert.equal(sends,interrupted?0:1)
+    await wait.close()
+  }
 })

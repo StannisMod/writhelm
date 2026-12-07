@@ -118,14 +118,15 @@ export class NativePlannerProgress {
     const original=await this.activity.snapshot(),proposal=await this.order.pending()
     if(!original.armed&&!proposal)return
     const canContinue=await this.registry.controllerPlanningAdmission(sessionID,signal)
-    const steps:any[]=[],pending:any[]=[],resolvedRequestIds:string[]=[]
+    const steps:any[]=[],pending:any[]=[],resolvedRequestIds:string[]=[],notices:any[]=[]
+    const memoryTasks=new Set<string>()
     const add=(id:string,state:string,source:unknown|null=null,kind="event")=>{
       steps.push({id,state,blockers:source===null?[]:[source]})
       if(state==="blocked")pending.push({id,kind,source})
     }
     const bindingJSON=contextJSON(scope)
     const result=(done=false):PlannerRoleProgress=>({controllerId,bindingJSON,nativeReady:canContinue,outcomeComplete:done,
-      resolvedRequestIds,
+      resolvedRequestIds,notices:[...notices].sort((a,b)=>contextJSON(a).localeCompare(contextJSON(b))),
       progressJSON:contextJSON({payload:{steps:steps.sort((a,b)=>a.id.localeCompare(b.id))}}),
       waitJSON:pending.length?contextJSON({payload:{pending,result:null,retrospective:null,notification:null}}):null})
     if(original.unknown){add("original-command","blocked",null,"effect");return result()}
@@ -178,6 +179,11 @@ export class NativePlannerProgress {
     for(const [encoded,key]of keys){
       const ref=references.get(encoded);if(!ref)nativeUnavailable()
       const observed=await this.registry.plannerTaskProgress(sessionID,contextJSON(ref),signal)
+      if(observed.notices?.length){
+        memoryTasks.add(contextJSON(key))
+        for(const notice of observed.notices)if(!notices.some(n=>same(n,notice)))notices.push(notice)
+        if(notices.length>256)nativeUnavailable()
+      }
       for(const plan of observed.plans){
         const planKey=parse(plan.keyJSON)
         if(planKey.projectId!==projectId||!Array.isArray(plan.steps)||plan.steps.length>256||
@@ -254,7 +260,8 @@ export class NativePlannerProgress {
       if(accepted&&!own.length)add(contextJSON(key),"complete")
       else if(!own.length&&externallyBlockedTasks.has(contextJSON(key)))
         add(contextJSON(key),"blocked",{kind:"approval-sources",task:key},"decision")
-      else if(handoffReady)add("reconcile-handoff-"+contextJSON(key),"active")
+       else if(memoryTasks.has(contextJSON(key)))add("reconcile-memory-"+contextJSON(key),"active")
+       else if(handoffReady)add("reconcile-handoff-"+contextJSON(key),"active")
       else if(own.length&&own.every(r=>r.payload.state==="active"))
         add(contextJSON(key),"blocked",{kind:"assignment-set",assignments:own.map(r=>r.key)},"event")
       else if(!own.length&&foreign.length)add(contextJSON(key),"blocked",{kind:"foreign-assignment-set",assignments:foreign.map(r=>r.key)},"event")

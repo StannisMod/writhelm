@@ -1,6 +1,6 @@
 # H1 — governed agent workflow inside OpenCode
 
-Contract K-HARNESS, revision 8. Status: H1 boundary, practical-control, connected-work coordination, deterministic correction, grouped delivery, owner-directed vertical-journey, chat-bound planner/document-only coordination and role-completion/native approval UX amendments approved,
+Contract K-HARNESS, revision 9. Status: H1 boundary, practical-control, connected-work coordination, deterministic correction, grouped delivery, owner-directed vertical-journey, chat-bound planner/document-only coordination and role-completion/native approval UX amendments approved,
 including initial cooperative execution. Component implementation/qualification still required. First user-pilot
 target, not a claim of implemented orchestration or acceptance of the whole draft specification.
 
@@ -142,6 +142,14 @@ task/plan revisions. Contract approval alone is not launch-order authorization. 
 deliberately constrain parallelism; display it as owner ordering, not an invented dependency.
 Changes outside the selected scope/order require the applicable decision, not silent expansion.
 
+Owner clarification, 2026-11-24: an instruction to execute an umbrella task authorizes its entire
+necessary cycle, including governed derived subtasks and independent review. The initial task list
+is not a frozen per-subtask permission allowlist. Do not request another launch approval merely
+because necessary work is derived later; establish its canonical ancestry and scope under the
+authorized umbrella and continue. Execution-order constraints govern scheduling, not a new owner
+permission checkpoint for each descendant. This does not approve a new design, authorize unrelated
+scope, share credentials or waive independent review, canonical input/effect/recovery checks.
+
 Within that authorized order/scope, the harness itself schedules and launches every eligible implementation task with maximum available
 parallelism, subject to its dependencies/readiness, resource claims, configured capacity and actual
 runtime/authority constraints. It must not serialize unrelated ready tasks merely because they were
@@ -232,6 +240,13 @@ explicit remaining blockers, not merely an implementation plan or success announ
 outcome is a complete assessment of the exact relevant diff against the task/contracts, with coverage,
 evidence, concrete requirement-linked findings and disposition. A reviewer cannot edit assessed
 code, treat checks alone as semantic review, or claim unseen material was reviewed.
+
+2026-11-22 materialization: planning must retain criterion-specific clause/case/oracle/check/
+boundary/stage obligations (EV-02, TASK-03), not blanket associations to all required reading.
+Worker delivery identifies actual checks and remaining coverage. Review includes the adequacy of
+relevant baseline and changed tests against the contract, not just implementation or green output.
+Planner acceptance reconciles that exact coverage/evidence/findings before its state-changing
+decision. These are role completion obligations, not additional recursive reviewer roles.
 
 ## H1-12 — Readable exact references and native approval presentation
 

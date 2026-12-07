@@ -17,6 +17,9 @@ import { contextJSON } from "./native-context-codec.js"
 import { ReviewDraftStore } from "./review-drafts.js"
 import { ReviewDisplayCustody } from "./review-display-custody.js"
 import {selectReviewDisplay,ReviewDisplayPending} from "./review-display.js"
+import {PlannerIncident,PlannerIncidentInput} from "./contracts.js"
+import {PlannerIncidents} from "./planner-incidents.js"
+import {exactLink} from "./link.js"
 
 export const main: Plugin.MainSetup = async ctx => {
   requireThat(ctx.app.platform === "desktop" && ctx.app.version === "2.2.5", "UNAVAILABLE")
@@ -43,6 +46,33 @@ export const main: Plugin.MainSetup = async ctx => {
     await custody.initialize()
     return new ApprovalDelivery(custody)
   }
+  ctx.provide(PlannerIncident,{
+    report:async(i,c)=>{
+      let phase="input"
+      try{
+        Schema.decodeUnknownSync(PlannerIncidentInput)(i)
+        phase="session"
+        await verify(i.session,c.window)
+        requireThat(automatic&&automaticRoot,"UNCONFIGURED")
+        phase="enrollment"
+        const client=await automatic.get(i.session,c.window)
+        phase="source"
+        if(i.reference){
+          const ref=exactLink(i.reference);requireThat(ref&&ref.project===client.projectId,"FORBIDDEN")
+          await client.controller.authorizeDisplay({session:i.session,requestId:ref.requestId,
+            requestDigest:ref.requestDigest,packetDigest:ref.packetDigest},c)
+        }
+        const custody=new LinuxNativeCustody(path.join(automaticRoot,"planner-incidents"),await projects(i.session))
+        phase="custody"
+        await custody.initialize()
+        phase="retention"
+        await new PlannerIncidents(custody).retain({storeId:client.storeId,projectId:client.projectId,
+          controllerId:client.controllerId,sessionID:i.session.id},i.stage,i.code,i.reference??"")
+        return reply()
+      }catch(e){return reply(e instanceof Fault?e.code:"UNAVAILABLE",{
+        pageJSON:JSON.stringify({kind:"incident-delivery-error",phase})})}
+    },
+  })
   const rawRuntime: unknown = ctx.options.javaRuntime
   let runtime: JavaRuntime | undefined
   if (rawRuntime !== undefined) {
@@ -101,6 +131,8 @@ export const main: Plugin.MainSetup = async ctx => {
   ctx.provide(OwnerOrderPresentation,{
     view:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(OwnerOrderInputs.view)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      if(!await automatic.ifEnrolled(i.session,c.window))return reply("OK",{pageJSON:""})
       const view=await orderView(i.session,c)
       return reply("OK",{pageJSON:view.pending?contextJSON({...view.pending,records:view.records}):""})
     }),
@@ -142,12 +174,12 @@ export const main: Plugin.MainSetup = async ctx => {
         const bundle=await client.controller.authorizeDisplay({session:i.session,requestId:ref.requestId,
           requestDigest:ref.requestDigest,packetDigest:ref.packetDigest},c)
         if(!bundle.actionable&&!bundle.resolution)return reply("INCOMPLETE",{pageJSON:JSON.stringify({
-          kind:"approval-preparation-error",requestId:ref.requestId,blockers:bundle.blockers??[]})})
+          kind:"approval-preparation-error",requestId:ref.requestId,reference:ref,blockers:bundle.blockers??[]})})
         const source=await (await display(i.session)).sourceLanguage({storeId:client.storeId,projectId:client.projectId,
           sessionID:i.session.id,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest})
         try{selectReviewDisplay(bundle.request.payload.packet,i.language,source?JSON.parse(source).language:undefined)}
         catch(error){if(error instanceof ReviewDisplayPending)return reply("INCOMPLETE",{pageJSON:JSON.stringify({
-          kind:"approval-preparation-error",requestId:ref.requestId,blockers:["DISPLAY_PREPARATION_REQUIRED"]})});throw error}
+          kind:"approval-preparation-error",requestId:ref.requestId,reference:ref,blockers:["DISPLAY_PREPARATION_REQUIRED"]})});throw error}
       }
       return reply("OK",{pageJSON:ref&&!await journal.shown(i.session.id,ref)?JSON.stringify(ref):""})
     }),

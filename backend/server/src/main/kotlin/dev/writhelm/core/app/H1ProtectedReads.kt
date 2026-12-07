@@ -56,6 +56,9 @@ internal class H1ProtectedReads {
         val taskAndBase=(exactTask+resources(p.manifest)+ProtectedResource.ImmutableWork(work.reference(WorkFamily.PROFILES,p.binding.profile))+
             ProtectedResource.ImmutableWork(work.reference(WorkFamily.ASSIGNMENT_BINDINGS,WorkKey.AssignmentBinding(project,subject.assignmentId,subject.generation)))+
             pinnedKnowledge(knowledge,p.base).map { ProtectedResource.Knowledge(it) }).toMutableSet()
+        work.task(p.assignment.task).verificationPlan?.let { plan ->
+            taskAndBase.add(ProtectedResource.ImmutableWork(work.reference(WorkFamily.VERIFICATION_PLANS,plan)))
+        }
         taskAndBase.addAll((p.manifest.knowledge+p.retainedOwnContinuation.filter { it.identity.family==WorkFamily.LOADED_VIEWS }.flatMap { it.knowledge })
             .map { ProtectedResource.Knowledge(it) })
         (p.task.references+p.manifest.references+p.retainedOwnContinuation.filter { it.identity.family==WorkFamily.LOADED_VIEWS }.flatMap { it.references })

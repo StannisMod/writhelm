@@ -13,6 +13,7 @@ import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { contextJSON } from "../src/native-context-codec.js"
 import { exactJSON } from "../src/strict-json.js"
 import type { NativeCredentialRegistry } from "../src/native-credentials.js"
+import {createHash} from "node:crypto"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
 const project=id(1),sessionID="ses_launch"
@@ -36,6 +37,38 @@ async function fixture(){
   const gate:LaunchAdmission={plan:deny,task:deny,assignment:deny,preparation:deny}
   return {custody,registry,gate,work,effects:()=>effects,admissions:()=>admissions}
 }
+test("umbrella authorization includes its exact mandatory service-derived review without another owner decision",async()=>{
+  const f=await fixture(),order=new NativeOwnerOrder(f.custody,{storeId:id(50),projectId:project,controllerId:id(2),sessionID})
+  const row=contextJSON({formatVersion:1,family:"task-revisions",key:task,payload:{objective:"MOCK umbrella producer"}})
+  let revoked=false,calls=0
+  const registry={sourceIdentity:async()=>{calls++;if(revoked)throw Error("MOCK current source denied");return {}},
+    dispatchContext:async()=>({planJSON:plan,entries:[{taskJSON:row,selectionJSON:contextJSON(selection)}]}),
+    candidateReviewPreparation:async()=>{throw Error("Ancestry admission must not duplicate service readiness")}} as unknown as NativeCredentialRegistry
+  const gate=new NativeLaunchAdmission(order,registry,sessionID,project,f.custody)
+  const choice=await gate.propose(id(3),[],id(40))
+  await order.select(choice.proposalId,choice.proposalDigest,null)
+  const current=await order.current(),reviewTask={...task,taskId:id(60)}
+  const manifestKey={projectId:project,id:id(65)},manifestData={task:reviewTask}
+  const digest=createHash("sha256").update(contextJSON({formatVersion:1,family:"input-manifests",key:manifestKey,payload:manifestData})).digest("hex")
+  const derived={...selection,task:reviewTask,manifest:{family:"input-manifests",key:manifestKey,digest},
+    reviewSubjects:[{family:"results",key:{projectId:project,id:id(61)},digest:"c".repeat(64)}]}
+  const basis={plan:parse(current.selection.planRefJSON),assemblyId:id(62),checkPlanId:id(63),selected:derived.reviewSubjects}
+  const proposal={taskCommandJSON:contextJSON({operation:"create_task_revision",payload:{key:reviewTask,
+      data:{dependencies:[{producer:task,selectedResult:derived.reviewSubjects[0]}]}}}),
+    manifestCommandJSON:contextJSON({operation:"pin_input_manifest",payload:{key:manifestKey,data:manifestData}}),
+    preparationId:id(64),selectionJSON:contextJSON(derived),ticketBasisJSON:contextJSON(basis)}
+  await f.custody.retain("candidate-review-automatic",contextJSON([basis.assemblyId,basis.checkPlanId]),
+    contextJSON({formatVersion:1,sessionID,projectId:project,...proposal}))
+  const signal=new AbortController().signal
+  await gate.task(reviewTask,signal);await gate.preparation(derived,signal)
+  assert.ok(calls>=3);assert.equal(f.effects(),0)
+  assert.equal((await order.current()).decisionDigest,current.decisionDigest,"No replacement or second owner selection")
+  await assert.rejects(gate.preparation({...derived,reviewSubjects:[]},signal),OwnerOrderHold)
+  await assert.rejects(gate.task({...task,taskId:id(70)},signal),OwnerOrderHold)
+  revoked=true
+  await assert.rejects(gate.task(reviewTask,signal))
+  assert.equal(f.effects(),0,"Lost current source access cannot authorize a native effect")
+})
 test("direct/planned preparation and every preparation recovery hold before reservation effects",async()=>{
   const f=await fixture(),preparation=new NativeWorkerPreparation(f.registry,{} as never,f.custody,sessionID,
     {projectId:project,controllerId:id(2),hostId:id(9),worktreeParent:f.work},f.gate)
@@ -91,6 +124,38 @@ test("shared service-bound gate rejects changed exact plan/task after owner sele
   await assert.rejects(restored.plan(planJSON),OwnerOrderHold)
 })
 
+test("own reserved claims reconcile changed resource generations without weakening fresh owner admission",async()=>{
+  const f=await fixture(),order=new NativeOwnerOrder(f.custody,{storeId:id(50),projectId:project,controllerId:id(2),sessionID})
+  const resource={projectId:project,resourceId:id(70)},assignmentId=id(71)
+  const original={...selection,resources:[{resource,expectedGeneration:null}]}
+  const current={...original,resources:[{resource,expectedGeneration:1}]}
+  const planJSON=contextJSON({...parse(plan),payload:{controllerId:id(2),entries:[]}})
+  let controller=id(2),state="reserved"
+  const assignment={family:"assignments",key:{projectId:project,id:assignmentId},generation:0}
+  const channel={scope:"controller",projectID:project,send:async(_route:string,raw:string)=>{
+    const request=parse(raw)
+    if(request.operation==="list_work_records")return contextJSON({kind:"read",data:{complete:true,nextCursor:null,items:[assignment]}})
+    assert.equal(request.operation,"read_assignments")
+    return contextJSON({kind:"read",data:{...assignment,payload:{state,task,manifest:selection.manifest,
+      profile:selection.profile,reviewSubjects:[],requiredResources:[resource],intendedExecution:{controllerId:controller}}}})
+  }}
+  const registry={sourceIdentity:async()=>({}),contextChannel:async()=>channel,
+    dispatchContext:async()=>({planJSON,entries:[{taskJSON:contextJSON({family:"task-revisions",key:task,payload:{}}),
+      selectionJSON:contextJSON(current)}]})} as unknown as NativeCredentialRegistry
+  const gate=new NativeLaunchAdmission(order,registry,sessionID,project),signal=new AbortController().signal
+  const proposal=await gate.propose(id(3),[],id(72));await order.select(proposal.proposalId,proposal.proposalDigest,null)
+  await assert.rejects(gate.preparation(original,signal),OwnerOrderHold,"Fresh preparation cannot ignore changed inputs")
+  await assert.rejects(gate.preparation(original,signal,id(73)),OwnerOrderHold)
+  await gate.preparation(original,signal,assignmentId)
+  // Actual passive preparation uses canonical owned resource keys, not reservation predicates.
+  await gate.preparation({...original,resources:[resource]},signal,assignmentId)
+  await assert.rejects(gate.preparation({...original,manifest:{...original.manifest,digest:"f".repeat(64)}},signal,assignmentId),OwnerOrderHold)
+  await assert.rejects(gate.preparation({...original,resources:[{resource:{...resource,resourceId:id(74)},expectedGeneration:null}]},signal,assignmentId),OwnerOrderHold)
+  controller=id(75);await assert.rejects(gate.preparation(original,signal,assignmentId),OwnerOrderHold)
+  controller=id(2);state="finished";await assert.rejects(gate.preparation(original,signal,assignmentId),OwnerOrderHold)
+  assert.equal(f.effects(),0,"This mechanical admission performs no reservation, native creation or wake")
+})
+
 test("ordered admission reads current service launch evidence; original recovery generations are not rewritten",async()=>{
   const f=await fixture(),order=new NativeOwnerOrder(f.custody,{storeId:id(50),projectId:project,controllerId:id(2),sessionID})
   const next={...task,taskId:id(5)},assignmentKey={projectId:project,id:id(10)}
@@ -127,7 +192,7 @@ test("ordered admission reads current service launch evidence; original recovery
   await gate.assignment(assignmentKey,0,signal)
 })
 
-test("closed dependency revision requires a new exact choice and becomes admissible only after it",async()=>{
+test("canonical dependency closure inherits the selected umbrella task without another owner choice",async()=>{
   const f=await fixture(),order=new NativeOwnerOrder(f.custody,{storeId:id(50),projectId:project,controllerId:id(2),sessionID})
   const original=contextJSON({formatVersion:1,family:"task-revisions",key:task,payload:{objective:"dependency closure"}})
   const newKey={...task,revision:1},closed=contextJSON({formatVersion:1,family:"task-revisions",key:newKey,payload:{objective:"closed"}})
@@ -137,8 +202,7 @@ test("closed dependency revision requires a new exact choice and becomes admissi
   const first=await gate.propose(id(3),[],id(81));await order.select(first.proposalId,first.proposalDigest,null)
   const old=(await order.current()).decisionDigest
   closedJSON=contextJSON({taskJSON:closed,selectionJSON:contextJSON({...selection,task:newKey})})
-  await assert.rejects(gate.task(newKey,signal),OwnerOrderHold)
-  const second=await gate.propose(id(3),[],id(82));await order.select(second.proposalId,second.proposalDigest,old)
   await gate.task(newKey,signal)
+  assert.equal((await order.current()).decisionDigest,old)
   await assert.rejects(gate.task(task,signal),OwnerOrderHold)
 })

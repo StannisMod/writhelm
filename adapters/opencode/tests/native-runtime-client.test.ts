@@ -3,12 +3,155 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { createHash } from "node:crypto"
-import { NativeRuntimeClient } from "../src/native-runtime-client.js"
+import path from "node:path"
+import { NativeRuntimeClient,ReviewCompatibilityAssessmentRequired,NativeRuntimeReadHold } from "../src/native-runtime-client.js"
+import * as fs from "node:fs/promises"
+import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
+import {resultSubmissionPreflight} from "../src/native-runtime.js"
 
 const id = "00000000-0000-0000-0000-000000000001"
 const token = `wh1.${id}.${id}.${Buffer.alloc(32, 1).toString("base64url")}`
 const proof = Buffer.alloc(32, 2).toString("base64url")
 const subject = { assignmentId: id, executionGeneration: "9223372036854775807", bindingJSON: "exact retained binding" }
+
+test("result retry after ingress refusal reconciles positive retention read-only; absent/unknown/revoked proofs never redispatch retention",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  for(const state of ["complete","absent","unknown","conflict","revoked","revoked-during-proof"]){
+    const root=await fs.mkdtemp(path.join(base,"result-retry-")),work=path.join(root,"work");await fs.mkdir(work)
+    const custody=new LinuxNativeCustody(path.join(root,"private"),[work]);await custody.initialize()
+    const snapshot={repositoryId:id,commit:{algorithm:"sha1",hex:"a".repeat(40)},
+      tree:{algorithm:"sha1",hex:"b".repeat(40)},dirtyContentDigest:null,retainedLocatorId:id}
+    const retained={formatVersion:1,assignmentId:id,generation:"0",executionId:id,snapshot}
+    const stored=state==="conflict"?{...retained,executionId:"00000000-0000-0000-0000-000000000002"}:retained
+    if(state!=="absent")await custody.retain("result-retention",id,JSON.stringify(stored))
+    if(["complete","conflict","revoked","revoked-during-proof"].includes(state))
+      await custody.retain("result-retention-receipt",id,JSON.stringify(stored))
+    let verifies=0,effects=0,permits=0
+    const registry={originalResultReceipt:async()=>"missing",inspect:async()=>({scope:"assignment",
+      assignmentId:id,executionGeneration:"0"}),retentionPermit:async()=>{
+        permits++;return state!=="revoked"&&(state!=="revoked-during-proof"||permits===1)}}
+    const worker={resultDiffProof:async()=>({preparationJSON:JSON.stringify({
+      intendedExecution:{nativeSessionId:"ses_result_retry",executionId:id}})}),
+      resultRetentionWorktree:async()=>{effects++;throw Error("retry must not observe a new retention effect")}}
+    const witness={verifyRetainedRef:async()=>{verifies++},
+      qualifySource:async()=>{effects++;throw Error("retry must not qualify another retention")},
+      pinRetainedRefOnce:async()=>{effects++;throw Error("retry must not pin another ref")}}
+    const preflight=resultSubmissionPreflight(registry as never,custody,work,()=>worker as never,()=>witness as never)
+    const raw=JSON.stringify({operation:"submit_result",payload:{data:{
+      assignment:{assignmentId:id,generation:0},artifacts:[snapshot]}}})
+    const run=()=>preflight(raw,false,{sessionID:"ses_result_retry",signal:new AbortController().signal} as never)
+    if(state==="complete")await run()
+    else await assert.rejects(run,state)
+    assert.equal(effects,0)
+    assert.equal(verifies,["complete","revoked-during-proof"].includes(state)?1:0)
+    assert.equal(permits,["complete","revoked-during-proof"].includes(state)?2:1)
+  }
+})
+
+test("v2 progress projections cross ingress only for their declared operation and retain closed shapes",async()=>{
+  const taskReferenceJSON=JSON.stringify({family:"task-revisions",key:{projectId:id,taskId:id,revision:0},digest:"a".repeat(64)})
+  let value:any={formatVersion:2,basis:{},controllerId:id,taskReferenceJSON,plans:[],integrationStates:[],notices:[]}
+  const client=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,
+    async()=>new Response(JSON.stringify(value)))
+  assert.deepEqual((await client.plannerTaskProgress(token,taskReferenceJSON,new AbortController().signal)).notices,[])
+  await assert.rejects(client.identity(token),"v2 is not a blanket relaxation for identity responses")
+  value={...value,unexpected:true}
+  await assert.rejects(client.plannerTaskProgress(token,taskReferenceJSON,new AbortController().signal))
+  delete value.unexpected;value.notices=[{kind:"worker-memory-available",reference:{family:"memory",
+    key:{projectId:id,id,revision:0},digest:"b".repeat(64)}}]
+  assert.equal((await client.plannerTaskProgress(token,taskReferenceJSON,new AbortController().signal)).notices.length,1)
+})
+
+test("explicit ingress refusal retries identical read bytes, while cancellation and unavailable never imply an effect",async()=>{
+  const requests:string[]=[]
+  const client=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async(_url,init)=>{
+    requests.push(String(init!.body))
+    return requests.length===1?new Response("",{status:429}):
+      new Response(JSON.stringify({formatVersion:1,kind:"passive-preparation-connected"}))
+  })
+  await client.connectWorkerPreparation(token)
+  assert.equal(requests.length,2);assert.equal(requests[0],requests[1])
+  const abort=new AbortController();let calls=0
+  const cancelled=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async()=>{
+    calls++;abort.abort();return new Response("",{status:429})
+  })
+  await assert.rejects(cancelled.connectWorkerPreparation(token,abort.signal))
+  assert.equal(calls,1)
+  const unavailable=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async()=>{
+    calls++;return new Response("",{status:503})
+  })
+  await assert.rejects(unavailable.connectWorkerPreparation(token),NativeRuntimeReadHold)
+  assert.equal(calls,2)
+})
+
+test("passive worker connection cannot be mistaken for a full execution runtime",async()=>{
+  let kind="runtime-connected"
+  const requests:string[]=[]
+  const client=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async(_url,init)=>{
+    requests.push(init!.body as string)
+    return new Response(JSON.stringify({formatVersion:1,kind}),{status:200})
+  })
+  await assert.rejects(client.connectWorkerPreparation(token))
+  kind="passive-preparation-connected"
+  await client.connectWorkerPreparation(token)
+  assert.equal(new Set(requests).size,1)
+  assert.equal(JSON.parse(requests[0]!).operation,"connect-worker-preparation")
+})
+
+test("private worker profile binds the originating chat and a distinct protected host without choosing launch authority",async()=>{
+  const work=path.resolve("original-source"),root=path.resolve("separate-worker")
+  const profile={formatVersion:1,kind:"worker-host-profile-v1",storeId:id,projectId:id,controllerId:id,
+    originHostId:id,originSessionID:"ses_original",originEpoch:"a".repeat(64),workRoot:work,root,
+    hostId:"00000000-0000-0000-0000-000000000002",transportOrigin:"http://127.0.0.1:12346",
+    serviceProof:Buffer.alloc(32,3).toString("base64url"),transportProof:Buffer.alloc(32,4).toString("base64url")}
+  let reply:Record<string,unknown>=profile,calls=0
+  const client=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async(url,init)=>{
+    calls++
+    assert.equal(url,"http://127.0.0.1:12345/internal/native/v1")
+    assert.equal(new Headers(init?.headers).get("authorization"),"Bearer "+token)
+    assert.equal(new Headers(init?.headers).get("x-writhelm-native-proof"),proof)
+    assert.deepEqual(JSON.parse(init!.body as string),{formatVersion:1,projectId:id,operation:"worker-host-profile"},
+      "Model/caller fields cannot select another host, chat, root or credential")
+    return new Response(JSON.stringify(reply),{status:200})
+  })
+  const selected=await client.workerHostProfile(token,"ses_original",work)
+  assert.equal(selected.hostId,profile.hostId);assert.ok(Object.isFrozen(selected))
+  for(const change of [
+    {originSessionID:"ses_other"},{originHostId:profile.hostId},{hostId:id},{projectId:profile.hostId},
+    {workRoot:path.resolve("foreign-source")},{root:work},{root:path.join(work,"overlap")},
+    {transportOrigin:"http://example.invalid:12346"},{serviceProof:proof},
+    {transportProof:profile.serviceProof},{extra:"unaccepted"},
+  ]){
+    reply={...profile,...change}
+    await assert.rejects(client.workerHostProfile(token,"ses_original",work))
+  }
+  assert.equal(calls,12)
+})
+
+test("composed-review hold exposes only the allowlisted reason, without effect retry or server prose",async()=>{
+  let mode="required",requests=0
+  const server=createServer(async(request,response)=>{
+    requests++;for await(const _part of request){}
+    response.writeHead(409,{"Content-Type":"application/json"})
+    response.end(mode==="oversized"?"x".repeat(5000):JSON.stringify({formatVersion:1,kind:"error",
+      code:mode==="required"?"REVIEW_COMPATIBILITY_ASSESSMENT_REQUIRED":"PRIVATE_SERVER_SENTINEL"}))
+  })
+  await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve))
+  try{
+    const address=server.address();assert.ok(address&&typeof address!=="string")
+    const client=new NativeRuntimeClient(`http://127.0.0.1:${address.port}`,proof,id,id,id,id)
+    await assert.rejects(client.candidateReviewPreparation(token,"{}",id,id),error=>
+      error instanceof ReviewCompatibilityAssessmentRequired&&error.message==="REVIEW_COMPATIBILITY_ASSESSMENT_REQUIRED")
+    assert.equal(requests,1)
+    for(mode of ["private","oversized"]){
+      await assert.rejects(client.candidateReviewPreparation(token,"{}",id,id),error=>{
+        assert.ok(error instanceof Error);assert.equal(error.message.includes("PRIVATE_SERVER_SENTINEL"),false)
+        assert.equal(error instanceof ReviewCompatibilityAssessmentRequired,false);return true
+      })
+    }
+    assert.equal(requests,3)
+  }finally{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()))}
+})
 
 test("review ticket transport uses authenticated candidate route and rejects changed subject or digest",async()=>{
   const ticketJSON=JSON.stringify({formatVersion:1,reviewId:id,contextId:id}) // Explicit MOCK service ticket, protocol test only.

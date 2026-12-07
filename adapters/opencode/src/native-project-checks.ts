@@ -17,6 +17,7 @@ export type ProjectCheckProfile=Readonly<{formatVersion:1|2;platform:"linux";nat
   envExecutable:CheckExecutable;checks:readonly Readonly<{id:string;executable:CheckExecutable;
     args:readonly string[];environment:Readonly<Record<string,string>>;timeoutMillis:number;outputBytes:number}>[]}>
 const hash=(raw:string|Buffer)=>createHash("sha256").update(raw).digest("hex")
+export const maximumProjectCheckTimeoutMillis=120000
 const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'"
 export function decodeProjectCheckProfile(raw:string):ProjectCheckProfile {
   const value=closedObject(exactJSON(raw,nativeUnavailable),["formatVersion","platform","nativeProjectId","sourceRoot","worktreeParent","envExecutable","checks"])
@@ -51,8 +52,11 @@ export function decodeProjectCheckProfile(raw:string):ProjectCheckProfile {
   for(const item of value.checks){
     const check=closedObject(item,["id","executable","args","environment","timeoutMillis","outputBytes"])
     executable(check.executable)
+    const bounded=(value:any,maximum:number)=>typeof value?.value==="string"&&/^[1-9][0-9]*$/.test(value.value)&&
+      BigInt(value.value)<=BigInt(maximum)
     if(typeof check.id!=="string"||!check.id.length||check.id.length>128||!Array.isArray(check.args)||check.args.some(arg=>typeof arg!=="string")||
-      !check.environment||typeof check.environment!=="object"||Array.isArray(check.environment)||Object.values(check.environment).some(v=>typeof v!=="string"))nativeUnavailable()
+      !check.environment||typeof check.environment!=="object"||Array.isArray(check.environment)||Object.values(check.environment).some(v=>typeof v!=="string")||
+      !bounded(check.timeoutMillis,maximumProjectCheckTimeoutMillis)||!bounded(check.outputBytes,512*1024))nativeUnavailable()
   }
   return JSON.parse(raw) as ProjectCheckProfile
 }
@@ -93,6 +97,18 @@ export class NativeProjectChecks {
     return await this.custody.read("candidate-test-result",request.runId)===undefined
   }
   async run(request:CandidateTestRequest,base:GitSnapshot,signal:AbortSignal):Promise<CandidateTestOutcome>{
+    let stage="admission"
+    try{return await this.runObserved(request,base,signal,value=>{stage=value})}
+    catch{
+      // Diagnostics are not a proof of non-execution. Preserve UNKNOWN and the original run ID;
+      // never retry a native effect merely because its response/observation failed.
+      if(stage!=="admission"&&uuidPattern.test(request.runId))await this.custody.retain("project-check-hold",request.runId,
+        JSON.stringify({formatVersion:1,stage,outcome:"unknown",dispatchRetried:false}))
+      throw new Error("Project-check observation held at stage: "+stage+"; original dispatch is not retried")
+    }
+  }
+  private async runObserved(request:CandidateTestRequest,base:GitSnapshot,signal:AbortSignal,
+    phase:(stage:string)=>void):Promise<CandidateTestOutcome>{
     const unavailable=(output:string):CandidateTestOutcome=>({outcome:"unavailable",output})
     const unknown=(output:string):CandidateTestOutcome=>({outcome:"unknown",output})
     const p=this.profile
@@ -101,16 +117,17 @@ export class NativeProjectChecks {
     if(!uuidPattern.test(request.runId)||!Array.isArray(p.checks)||p.checks.length>128||new Set(p.checks.map(c=>c.id)).size!==p.checks.length)nativeUnavailable()
     const check=p.checks.find(c=>c.id===request.command[1])
     if(!check)return unavailable("Selected check is not in the protected execution profile")
-    if(!Number.isSafeInteger(check.timeoutMillis)||check.timeoutMillis<1||check.timeoutMillis>120000||
+    if(!Number.isSafeInteger(check.timeoutMillis)||check.timeoutMillis<1||check.timeoutMillis>maximumProjectCheckTimeoutMillis||
       !Number.isSafeInteger(check.outputBytes)||check.outputBytes<1||check.outputBytes>512*1024||check.args.length>128)nativeUnavailable()
     if(Object.keys(check.environment).some(key=>!/^[A-Z][A-Z0-9_]*$/.test(key)||/TOKEN|SECRET|AUTH|PASSWORD|CREDENTIAL|API_KEY|^LD_|^DYLD_|BASH_ENV|ENV$/.test(key)))nativeUnavailable()
     const authority=async()=>{if(signal.aborted||!await this.authorize(request,signal))nativeUnavailable()}
-    await authority();await this.custody.initialize()
+    phase("current-authority");await authority();await this.custody.initialize()
+    phase("protected-layout")
     if(await fs.realpath(p.sourceRoot)!==p.sourceRoot||await fs.realpath(p.worktreeParent)!==p.worktreeParent)nativeUnavailable()
     await this.custody.requireOutside(p.sourceRoot);await this.custody.requireOutside(p.worktreeParent)
     const parent=await fs.lstat(p.worktreeParent)
     if(!parent.isDirectory()||parent.uid!==process.getuid!()||parent.mode&0o022)nativeUnavailable()
-    await this.pin(p.envExecutable,signal);await this.pin(check.executable,signal)
+    phase("executable-pins");await this.pin(p.envExecutable,signal);await this.pin(check.executable,signal)
     const retainToolchain=async()=>{if(p.formatVersion===2){
       // Actual invocation provenance is distinct from a policy's historical discovery digests.
       // A replay cannot relabel a different toolchain as the original native job.
@@ -119,17 +136,17 @@ export class NativeProjectChecks {
       })))
       await this.custody.retain("project-check-toolchain",request.runId,JSON.stringify(toolchain))
     }}
-    await retainToolchain()
+    phase("toolchain");await retainToolchain()
     const snapshot={...base,...request.candidate,retainedLocatorId:request.runId}
     const directory=path.join(p.worktreeParent,`check-${request.runId}`),outputRoot=path.join(p.worktreeParent,`output-${request.runId}`)
     const original=JSON.stringify({request,base,profile:p}),digest=hash(original)
     const old=await this.custody.read("project-check-original",request.runId)
     if(old!==undefined&&old!==original)nativeUnavailable()
     if(old===undefined&&!await this.custody.retain("project-check-original",request.runId,original))nativeUnavailable()
-    const projects=await this.native.project.list({},{signal})
+    phase("project-inventory");const projects=await this.native.project.list({},{signal})
     if(!projects.some(project=>project.id===p.nativeProjectId&&project.canonical===p.sourceRoot&&project.vcs==="git"&&!project.commands?.start))nativeUnavailable()
     const inventory=()=>this.native.worktree.list({projectID:p.nativeProjectId},{signal})
-    if(await this.custody.read("project-check-area",request.runId)===undefined){
+    phase("worktree");if(await this.custody.read("project-check-area",request.runId)===undefined){
       if((await inventory()).some(area=>area.directory.startsWith(directory)))nativeUnavailable()
       try{await fs.lstat(directory);nativeUnavailable()}catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}
       await authority()
@@ -140,10 +157,10 @@ export class NativeProjectChecks {
       }
     }
     if((await inventory()).filter(area=>area.directory===directory&&area.strategy==="git").length!==1)return unknown("Original check worktree outcome unavailable")
-    await this.git.verify(directory,p.sourceRoot,snapshot,signal)
+    phase("snapshot-verification");await this.git.verify(directory,p.sourceRoot,snapshot,signal)
     const areaStat=await fs.lstat(directory)
     if(!areaStat.isDirectory()||areaStat.isSymbolicLink())nativeUnavailable()
-    if(await this.custody.read("project-check-output-area",request.runId)===undefined){
+    phase("output-area");if(await this.custody.read("project-check-output-area",request.runId)===undefined){
       await fs.mkdir(outputRoot,{mode:0o700})
       await this.custody.retain("project-check-output-area",request.runId,original)
     }
@@ -161,7 +178,7 @@ export class NativeProjectChecks {
     let jobId:string|undefined
     const dispatched=await this.custody.read("project-check-dispatch",request.runId)
     if(dispatched!==undefined&&dispatched!==original)nativeUnavailable()
-    if(dispatched===undefined){
+    phase("shell-dispatch");if(dispatched===undefined){
       await authority();await this.pin(p.envExecutable,signal);await this.pin(check.executable,signal)
       await retainToolchain()
       if(await this.custody.retain("project-check-dispatch",request.runId,original)){
@@ -171,7 +188,7 @@ export class NativeProjectChecks {
         }catch{/* A lost response never authorizes another create. Observe only. */}
       }
     }
-    const jobs=(await this.native.shell.list({location:{directory:p.sourceRoot}},{signal})).data
+    phase("job-inventory");const jobs=(await this.native.shell.list({location:{directory:p.sourceRoot}},{signal})).data
     const matches=jobs.filter(job=>job.metadata?.writhelmProjectCheck&&contextJSON(job.metadata.writhelmProjectCheck)===contextJSON(metadata.writhelmProjectCheck))
     if(matches.length!==1||jobId!==undefined&&matches[0]!.id!==jobId)return unknown("Original native check job is missing or ambiguous; no second dispatch")
     const job=matches[0]!

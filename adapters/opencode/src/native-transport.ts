@@ -17,44 +17,17 @@ import type { NativeResultRetention, RetentionRequest } from "./native-result-re
  * This transport installs no plugin/profile and starts no model or native host. */
 export async function listenNativeTransport(origin: string, proof: Uint8Array, bridge: ProtectedNativeBridge,
   adapter: ConnectedNativeAdapter, sources?: NativeContextSources, workers?: NativePassiveWorkers,initial?:NativeInitialAdapter,
-  _legacySelector?:unknown,retention?:NativeResultRetention): Promise<Readonly<{ close(): Promise<void> }>> {
-  exactLoopback(origin, nativeUnavailable)
-  if (process.platform !== "linux" || proof.length !== 32) nativeUnavailable()
-  const secret = Buffer.from(proof), url = new URL(origin)
-  let active = 0, closed = false
-  const server: Server = createServer({ maxHeaderSize: 16384, requestTimeout: 10000, headersTimeout: 10000 }, async (request, response) => {
-    const respond = (status: number, value: unknown) => {
-      response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" })
-      response.end(JSON.stringify(value))
-    }
-    if (closed || active >= 32) { respond(503, { formatVersion: 1, kind: "unavailable" }); return }
-    active++
-    try {
-      const header = (name: string) => request.headersDistinct[name]
-      const supplied = header("x-writhelm-native-proof")
-      if (request.method !== "POST" || request.url !== "/native/v1" || header("host")?.length !== 1
-        || header("host")![0] !== url.host || supplied?.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(supplied[0]!)
-        || request.headers.origin || request.headers.cookie || request.headers.authorization
-        || Object.keys(request.headers).some(k => k === "forwarded" || k.startsWith("x-forwarded-"))) nativeUnavailable()
-      const decoded = Buffer.from(supplied[0]!, "base64url")
-      try {
-        if (decoded.length !== 32 || decoded.toString("base64url") !== supplied[0] || !timingSafeEqual(secret, decoded)) nativeUnavailable()
-      } finally { decoded.fill(0) }
-      if (header("content-type")?.length !== 1 || header("content-type")![0] !== "application/json"
-        || request.headers["content-encoding"]) nativeUnavailable()
-      let bytes = 0
-      const chunks: Buffer[] = []
-      for await (const chunk of request) {
-        bytes += chunk.length
-        if (bytes > 4 * 1024 * 1024) nativeUnavailable()
-        chunks.push(Buffer.from(chunk))
-      }
-      const input = exactJSON(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)), nativeUnavailable)
-      if (!isLosslessNumber(input.formatVersion) || input.formatVersion.value !== "1") nativeUnavailable()
+  _legacySelector?:unknown,retention?:NativeResultRetention,
+  preparedSourceProof?:(requestJSON:string,signal:AbortSignal)=>Promise<unknown>): Promise<Readonly<{ close(): Promise<void> }>> {
+  return listenPrivateNativeTransport(origin,proof,async input=>{
       let result: unknown = null
       if(input.operation==="host-capabilities"){
         closedObject(input,["formatVersion","operation"])
         result={version:"2.2.5",protocol:"native-logical-host-v2"}
+      } else if(input.operation==="prepared-source-proof"){
+        closedObject(input,["formatVersion","operation","requestJSON"])
+        if(!preparedSourceProof||typeof input.requestJSON!=="string"||Buffer.byteLength(input.requestJSON)>32768)nativeUnavailable()
+        result=await preparedSourceProof(input.requestJSON,AbortSignal.timeout(9000))
       } else if(input.operation==="execution-admission"){
         closedObject(input,["formatVersion","operation","requestJSON"])
         if(!initial||typeof input.requestJSON!=="string")nativeUnavailable()
@@ -126,6 +99,48 @@ export async function listenNativeTransport(origin: string, proof: Uint8Array, b
           }
         }
       }
+      return result
+  })
+}
+
+/** Shared authenticated envelope only. Each host supplies its own strict operation allowlist;
+ * the envelope does not confer controller identity, service rights, or execution readiness. */
+export async function listenPrivateNativeTransport(origin:string,proof:Uint8Array,
+  dispatch:(input:Record<string,any>)=>Promise<unknown>):Promise<Readonly<{close():Promise<void>}>> {
+  exactLoopback(origin, nativeUnavailable)
+  if (process.platform !== "linux" || proof.length !== 32) nativeUnavailable()
+  const secret = Buffer.from(proof), url = new URL(origin)
+  let active = 0, closed = false
+  const server: Server = createServer({ maxHeaderSize: 16384, requestTimeout: 10000, headersTimeout: 10000 }, async (request, response) => {
+    const respond = (status: number, value: unknown) => {
+      response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" })
+      response.end(JSON.stringify(value))
+    }
+    if (closed || active >= 32) { respond(503, { formatVersion: 1, kind: "unavailable" }); return }
+    active++
+    try {
+      const header = (name: string) => request.headersDistinct[name]
+      const supplied = header("x-writhelm-native-proof")
+      if (request.method !== "POST" || request.url !== "/native/v1" || header("host")?.length !== 1
+        || header("host")![0] !== url.host || supplied?.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(supplied[0]!)
+        || request.headers.origin || request.headers.cookie || request.headers.authorization
+        || Object.keys(request.headers).some(k => k === "forwarded" || k.startsWith("x-forwarded-"))) nativeUnavailable()
+      const decoded = Buffer.from(supplied[0]!, "base64url")
+      try {
+        if (decoded.length !== 32 || decoded.toString("base64url") !== supplied[0] || !timingSafeEqual(secret, decoded)) nativeUnavailable()
+      } finally { decoded.fill(0) }
+      if (header("content-type")?.length !== 1 || header("content-type")![0] !== "application/json"
+        || request.headers["content-encoding"]) nativeUnavailable()
+      let bytes = 0
+      const chunks: Buffer[] = []
+      for await (const chunk of request) {
+        bytes += chunk.length
+        if (bytes > 4 * 1024 * 1024) nativeUnavailable()
+        chunks.push(Buffer.from(chunk))
+      }
+      const input = exactJSON(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)), nativeUnavailable)
+      if (!isLosslessNumber(input.formatVersion) || input.formatVersion.value !== "1") nativeUnavailable()
+      const result=await dispatch(input)
       respond(200, { formatVersion: 1, kind: "native-result", result })
     } catch { respond(403, { formatVersion: 1, kind: "unavailable" }) }
     finally { active-- }

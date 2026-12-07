@@ -41,6 +41,7 @@ def outcome(child):
 first = subprocess.Popen(command + ["--minimum-lifetime", "15"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 second = subprocess.Popen(command + ["--minimum-lifetime", "25"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 result = {"passed": False, "submitted_prompts": 0}
+step = "shared-startup"
 try:
     deadline = time.monotonic() + 30
     while (not registration.exists() or not ready_marker.exists()) and time.monotonic() < deadline:
@@ -50,11 +51,14 @@ try:
     assert registration.exists() and marker.exists() and ready_marker.exists(), "Shared service startup did not become ready"
     original_owner = read(marker)
     original_native = read(registration)
+    step = "first-view"
     a = outcome(first)
     assert second.poll() is None, "Second view must still be running when the first exits"
     assert read(marker) == original_owner and read(registration) == original_native
+    step = "second-view"
     b = outcome(second)
     assert read(marker) == original_owner and read(registration) == original_native
+    step = "distinct-chat-controllers"
     requests = list((root / "client/private/session-creations").glob("session-creation-*.json"))
     assert len(requests) <= 1024
     chats = {record["sessionID"] for record in map(read, requests) if record["directory"] == str(work)}
@@ -69,7 +73,10 @@ try:
     result.update(first_view_exit=0, second_view_exit=0, second_view_survived_first=True,
                   same_service_owner=True, same_native_process=True, distinct_chats=len(chats),
                   distinct_controllers=len(controllers), history_message_counts=a["history_message_counts"],
-                  second_history_message_counts=b["history_message_counts"])
+                   second_history_message_counts=b["history_message_counts"])
+except Exception as error:
+    result.update(failure_step=step, failure_type=type(error).__name__)
+    raise
 finally:
     # Normal stop of only the known disposable instance. This does not clear any unknown marker.
     stopped = subprocess.run([str(wrapper), "--stop-service"], env=environment,

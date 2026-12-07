@@ -44,7 +44,8 @@ internal class NativeContextFacts(private val delegate: H1RuntimeFacts,private v
         val model=StrictJson.decode(p.getValue("modelJSON").string().toByteArray(Charsets.UTF_8)) as? JObject ?: return null
         val m=model.fields(*(if("variant" in model.entries)arrayOf("providerID","id","variant")else arrayOf("providerID","id")))
         workRequire(m.getValue("providerID").string()==profile.model.providerId && m.getValue("id").string()==profile.model.modelId &&
-            m["variant"]?.string()==profile.model.variant && digest(p.getValue("packetDigest"))==Digest.of(basis.packet.toByteArray(Charsets.UTF_8)),WorkProblem.DIGEST_MISMATCH)
+            (m["variant"]?.string()?:"default")==(profile.model.variant?:"default") &&
+            digest(p.getValue("packetDigest"))==Digest.of(basis.packet.toByteArray(Charsets.UTF_8)),WorkProblem.DIGEST_MISMATCH)
         return WorkRetainedCut(execution.nativeHostId,execution.nativeSessionId,digest(p.getValue("renderedRequestDigest")),digest(p.getValue("packetDigest")),
             p.getValue("nativeMessages").list().map { item ->val value=item.fields("messageId","digest");value.getValue("messageId").string() to digest(value.getValue("digest")) })
     }
@@ -68,7 +69,7 @@ internal class NativeContextFacts(private val delegate: H1RuntimeFacts,private v
         val model=StrictJson.decode(proof.getValue("modelJSON").string().toByteArray(Charsets.UTF_8)) as? JObject ?: return null
         val mf=model.fields(*(if("variant" in model.entries)arrayOf("providerID","id","variant")else arrayOf("providerID","id")))
         workRequire(mf.getValue("providerID").string()==profile.model.providerId && mf.getValue("id").string()==profile.model.modelId &&
-            mf["variant"]?.string()==profile.model.variant,WorkProblem.INVALID_SUBJECT)
+            (mf["variant"]?.string()?:"default")==(profile.model.variant?:"default"),WorkProblem.INVALID_SUBJECT)
         val packet=StrictJson.encode(JArray(NativeAssignmentPacket.render(state,command.projectId,cut.assignment,reviewTickets).map {
             obj("key" to str(it.first),"value" to str(it.second)) }),2*1024*1024).decodeToString()
         workRequire(digest(proof.getValue("packetDigest"))==Digest.of(packet.toByteArray(Charsets.UTF_8)),WorkProblem.DIGEST_MISMATCH)

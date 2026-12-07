@@ -86,7 +86,10 @@ internal fun encodeWResults(v: WResults): JsonValue = obj("task" to StrictJson.d
 
 internal fun encodeWGate(v: WGate): JsonValue = obj("id" to uuid(v.`id`),"criterionIds" to workArray(v.`criterionIds`, 1, 256, true) { element -> uuid(element) },"boundary" to str(v.`boundary`),"independent" to JBoolean(v.`independent`),"stage" to str(v.`stage`),"groupId" to (v.`groupId`?.let { uuid(it) } ?: JNull),"deferred" to JBoolean(v.`deferred`),"reason" to str(v.`reason`))
 
-internal fun encodeWVerificationPlans(v: WVerificationPlans): JsonValue = obj("task" to StrictJson.decode(identityCodec.encodeKey(v.`task`)),"previous" to (v.`previous`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull),"criteria" to workArray(v.`criteria`, 1, 256, false) { element -> encodeWCriterion(element) },"gates" to workArray(v.`gates`, 1, 256, false) { element -> encodeWGate(element) },"reason" to str(v.`reason`),"authorizedChanges" to workArray(v.`authorizedChanges`, 0, 256, false) { element -> reference(element) })
+internal fun encodeWVerificationPlans(v: WVerificationPlans): JsonValue {
+    val legacy=obj("task" to StrictJson.decode(identityCodec.encodeKey(v.`task`)),"previous" to (v.`previous`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull),"criteria" to workArray(v.`criteria`, 1, 256, false) { element -> encodeWCriterion(element) },"gates" to workArray(v.`gates`, 1, 256, false) { element -> encodeWGate(element) },"reason" to str(v.`reason`),"authorizedChanges" to workArray(v.`authorizedChanges`, 0, 256, false) { element -> reference(element) })
+    return v.lineage?.let { JObject((legacy as JObject).entries+("lineage" to encodeReviewGateLineage(it))) } ?: legacy
+}
 
 internal fun encodeWFinding(v: WFinding): JsonValue = obj("id" to uuid(v.`id`),"category" to str(v.`category`),"requirement" to (v.`requirement`?.let { encodeWSource(it) } ?: JNull),"scenario" to str(v.`scenario`),"expected" to str(v.`expected`),"actual" to str(v.`actual`),"evidence" to workArray(v.`evidence`, 0, 256, false) { element -> StrictJson.decode(identityCodec.encodeReference(element)) },"affectedGateIds" to workArray(v.`affectedGateIds`, 0, 256, true) { element -> uuid(element) },"affectedResultIds" to workArray(v.`affectedResultIds`, 0, 256, true) { element -> uuid(element) },"blocking" to JBoolean(v.`blocking`))
 

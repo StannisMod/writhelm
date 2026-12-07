@@ -4,7 +4,7 @@ import path from "node:path"
 import {createHash} from "node:crypto"
 import {LinuxNativeCustody} from "./native-runtime-custody.js"
 import {contextJSON} from "./native-context-codec.js"
-import {decodeProjectCheckProfile} from "./native-project-checks.js"
+import {decodeProjectCheckProfile,maximumProjectCheckTimeoutMillis} from "./native-project-checks.js"
 import {ProjectPreparationHold,type PreparationScope,preparationIdentity} from "./project-preparation.js"
 import {observeCheckExecutable,type CheckCompatibility} from "./project-check-executable.js"
 
@@ -54,14 +54,26 @@ export async function prepareProjectChecks(scope:PreparationScope,deployment:Lin
   const checks=[]
   for(const recipe of recipes){
     let executable:string,args:string[],compatibility:CheckCompatibility
-    if(recipe==="node-test"){executable=process.execPath;args=["--test"];compatibility="linux-node-test-v1"}
+    if(recipe==="node-test"){
+      // A packaged native host may be Bun/OpenCode, not Node. Probe the selected host's
+      // explicit Linux PATH rather than treating its own executable as a Node capability.
+      const candidates=[process.execPath,...(process.env.PATH??"").split(path.delimiter)
+        .filter(directory=>path.isAbsolute(directory)).map(directory=>path.join(directory,"node"))]
+      let selected:string|undefined
+      for(const candidate of new Set(candidates)){
+        try{await pin(candidate,"linux-node-test-v1");selected=candidate;break}
+        catch{if(signal.aborted)throw new ProjectPreparationHold("PROJECT_PREPARATION_CANCELLED")}
+      }
+      if(selected===undefined)throw new ProjectPreparationHold("PROJECT_CHECK_EXECUTABLE_UNAVAILABLE")
+      executable=selected;args=["--test"];compatibility="linux-node-test-v1"
+    }
     else if(recipe==="python-unittest"){executable="/usr/bin/python3";args=["-m","unittest","discover","-s","tests"];compatibility="linux-python-unittest-v1"}
     else {
       executable="/usr/bin/npm";args=recipe==="npm-test"?["test","--offline"]:["run","build","--offline"]
       compatibility="linux-npm-v1"
     }
     try{checks.push({id:recipe,executable:await pin(executable,compatibility),args,environment:{PATH:`${path.dirname(process.execPath)}:/usr/bin:/bin`},
-      timeoutMillis:120000,outputBytes:262144})}
+      timeoutMillis:maximumProjectCheckTimeoutMillis,outputBytes:262144})}
     catch{throw new ProjectPreparationHold("PROJECT_CHECK_EXECUTABLE_UNAVAILABLE")}
   }
   const profile={formatVersion:2,platform:"linux",nativeProjectId,sourceRoot:scope.workRoot,worktreeParent:scope.worktreeParent,

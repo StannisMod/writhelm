@@ -71,6 +71,15 @@ class ApprovalWorkflow private constructor(
         return success(next(requests = requests + (id to request)), request)
     }
 
+    /** Fresh ready-review admission; the candidate request is never published on a readiness
+     * refusal. Legacy request construction remains available for exact historical replay. */
+    internal fun requestReady(actor:Actor,project:UUID,id:UUID,packet:ReviewPacket):WorkflowResult<Transition<ApprovalRequest>> {
+        return when(val prepared=request(actor,project,id,packet)){
+            is WorkflowResult.Failure -> prepared
+            is WorkflowResult.Success -> prepared.value.state.approvalProblem(id)?.let { failure(it) } ?: prepared
+        }
+    }
+
     fun resolve(
         actor: Actor,
         project: UUID,

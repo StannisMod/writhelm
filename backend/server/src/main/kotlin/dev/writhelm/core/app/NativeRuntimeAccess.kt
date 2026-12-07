@@ -86,14 +86,52 @@ internal class NativeRuntimeAccess(private val controller: UUID,private val host
         val intents=work.records.values.filter {row->(row.payload as? WIntegrationIntentsPayload)?.value?.let {it.result in results}==true}
         workRequire(plans.size<=256&&intents.size<=256,WorkProblem.INCOMPLETE_HANDOFF)
         plans.forEach(::disclose);intents.forEach(::disclose)
-        return obj("formatVersion" to num(1),"basis" to state.basis.json(),"controllerId" to uuid(controller),
+        // Result publication can precede finished checkpoint: the latter may require the
+        // controller's delivery acknowledgement. Observe retained memory now, not a circular
+        // "finished checkpoint required before notifying its destination" condition.
+        val subjects=work.records.values.mapNotNull {row->
+            val a=(row.payload as? WAssignmentsPayload)?.value ?: return@mapNotNull null
+            if(a.task==task && a.intendedExecution.controllerId==controller)
+                WAssignmentSubject((row.identity.key as WorkKey.Id).id,a.executionGeneration)else null
+        }.toSet()
+        val produced=work.records.values.filter {(it.payload as? WResultsPayload)?.value?.let {r->r.task==task&&r.assignment in subjects}==true}
+        val producedSubjects=produced.map {(it.payload as WResultsPayload).value.assignment}.toSet()
+        val producedRefs=produced.map {work.reference(WorkFamily.RESULTS,it.identity.key)}.toSet()
+        // Mandatory derived review descendants stay in this exact originating controller's
+        // frontier through their canonical selected-result edges, not project-wide task discovery.
+        val reviewerSubjects=work.records.values.mapNotNull {row->
+            val a=(row.payload as? WAssignmentsPayload)?.value ?: return@mapNotNull null
+            if(a.intendedExecution.controllerId==controller && a.intendedExecution.template=="reviewer-v1" &&
+                a.reviewSubjects.any {it in producedRefs})
+                WAssignmentSubject((row.identity.key as WorkKey.Id).id,a.executionGeneration)else null
+        }.toSet()
+        val reportedSubjects=work.records.values.mapNotNull {(it.payload as? WVerificationReportsPayload)?.value?.assignment}
+            .filter {it in reviewerSubjects}.toSet()
+        val outcomeSubjects=producedSubjects+reportedSubjects
+        val memories=work.records.values.filter {(it.payload as? WMemoryPayload)?.value?.assignment in outcomeSubjects}
+        val predecessors=memories.mapNotNull {(it.payload as WMemoryPayload).value.previous}.toSet()
+        val tips=memories.filter {it.identity.key !in predecessors}
+        workRequire(tips.groupBy {(it.payload as WMemoryPayload).value.assignment}.values.all {it.size==1},WorkProblem.INCOMPLETE_HANDOFF)
+        val deliveries=work.records.values.mapNotNull {(it.payload as? WDeliveriesPayload)?.value}
+        val notices=tips.filter {row->
+            val memory=(row.payload as WMemoryPayload).value
+            memory.entries.isNotEmpty() && memory.entries.any {entry->deliveries.none {
+                it.assignment==memory.assignment && it.sourceCutId==memory.sourceCutId &&
+                    it.destinationTask==memory.task && it.content==entry.content && it.state=="durable-delivered"
+            }}
+        }
+        workRequire(notices.size<=256,WorkProblem.INCOMPLETE_HANDOFF)
+        notices.forEach(::disclose)
+        return obj("formatVersion" to num(2),"basis" to state.basis.json(),"controllerId" to uuid(controller),
             "taskReferenceJSON" to str(identityCodec.encodeReference(ref).decodeToString()),
             "plans" to JArray(plans.map {row->val plan=(row.payload as WPlansPayload).value
                 obj("keyJSON" to str(identityCodec.encodeKey(row.identity.key).decodeToString()),
                     "steps" to JArray(plan.steps.map {step->obj("id" to uuid(step.id),"state" to str(step.state),
                         "blockers" to JArray(step.blockers.map(::encodeWSource)))}))}),
             "integrationStates" to JArray(intents.map {row->obj("id" to uuid((row.identity.key as WorkKey.Id).id),
-                "state" to str((row.payload as WIntegrationIntentsPayload).value.state))}))
+                "state" to str((row.payload as WIntegrationIntentsPayload).value.state))}),
+            "notices" to JArray(notices.map {row->obj("kind" to str("worker-memory-available"),
+                "reference" to StrictJson.decode(identityCodec.encodeReference(work.reference(WorkFamily.MEMORY,row.identity.key))))}))
     }
     /** Current scoped admission only, not a receipt or an authorization to repeat an uncertain
      * filesystem effect. The canonical submit-result transition still performs its own checks. */

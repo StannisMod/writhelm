@@ -11,6 +11,8 @@ import { OwnerOrderHold } from "./native-owner-order.js"
 import {WorkModelContracts,prepareTypedWork} from "./model-work.js"
 import {ModelContractFault} from "./model-contracts.js"
 import {setTimeout as delay} from "node:timers/promises"
+import {contextJSON} from "./native-context-codec.js"
+import {NativeRuntimeReadHold} from "./native-runtime-client.js"
 const invalid = (): never => { throw new Error("invalid exact work JSON/origin") }
 const exact = (raw: string) => exactJSON(raw, invalid)
 
@@ -150,9 +152,20 @@ function boundedChannel(projectID: string, scope: "controller" | "assignment", o
       }else rawJSON = await custody.retain(bindingIdentity + ":" + parsed.operation, parsed.requestKey, rawJSON)
     }
     for(let attempt=0;;attempt++){
-    const response = await fetcher(origin + "/api/v1/" + route, { method: "POST", redirect: "error", credentials: "omit",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: rawJSON,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) })
+    // Connection refusal is explicit non-execution (the request never reached the service), a
+    // stronger fact than an ingress 429. An ordinary service restart is ridden out with the SAME
+    // retained bytes under a separate finite ~40s budget; the 429 budget below is unchanged.
+    let response:Response
+    for(let down=0;;down++){
+      try{ response=await fetcher(origin + "/api/v1/" + route, { method: "POST", redirect: "error", credentials: "omit",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: rawJSON,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) })
+        break
+      }catch(error){
+        if(signal.aborted||!(error instanceof TypeError)||down>=40)throw error
+        await delay(Math.min(250*(down+1),1000),undefined,{signal})
+      }
+    }
     if (!response.body) throw new Error("work service unavailable")
     const reader = response.body.getReader(), parts: Uint8Array[] = []; let bytes = 0
     try {
@@ -165,6 +178,10 @@ function boundedChannel(projectID: string, scope: "controller" | "assignment", o
     } finally { reader.releaseLock() }
     const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts))
     const result=exact(raw) // return ORIGINAL bytes, not parsed numbers
+    // Optional non-secret per-attempt diagnostics (test qualification only; unset in production).
+    const diagnostics=process.env.WRITHELM_WORK_CHANNEL_DIAGNOSTICS
+    if(diagnostics)await fs.appendFile(diagnostics,JSON.stringify({route,operation:parsed.operation,
+      credential:token.split(".")[2],status:response.status,time:Date.now()})+"\n")
     // Admission's explicit RATE_LIMIT establishes non-execution. Retry only the same retained
     // bytes, never native/result preflight, an unknown effect, another key or another credential.
     if(response.status===429&&result.kind==="error"&&result.code==="RATE_LIMIT"&&attempt<3){
@@ -181,13 +198,16 @@ function boundedChannel(projectID: string, scope: "controller" | "assignment", o
 export async function registerConnectedWorkTools(ctx: Plugin.Context, resolver: NativeWorkCredentialResolver,
   beforeResult?:(raw:string,fresh:boolean,actual:ToolContext)=>Promise<void>,modelReads?:ModelReads,
   beforeLaunch?:(raw:string,actual:ToolContext)=>Promise<void>,
-  afterCommand?:(raw:string,reply:string,actual:ToolContext)=>Promise<void>) {
+  afterCommand?:(raw:string,reply:string,actual:ToolContext)=>Promise<void>,
+  nativeContextObservation?:(actual:ToolContext)=>Promise<unknown>) {
   const contracts=new WorkModelContracts()
   const readSchema=(sessionID?:string)=>{
     const {$defs,...shape}=contracts.input("reads",sessionID)
     return {type:"object",...($defs?{$defs}:{}),anyOf:[shape,
-      {type:"object",additionalProperties:false,required:["reference"],properties:{
-        reference:{type:"string",pattern:"^wr1_[A-Za-z0-9_-]{24}$"},format:{type:"string",enum:["readable","canonical"]}}}]}
+       {type:"object",additionalProperties:false,required:["reference"],properties:{
+         reference:{type:"string",pattern:"^wr1_[A-Za-z0-9_-]{24}$"},format:{type:"string",enum:["readable","canonical"]}}},
+       ...(nativeContextObservation?[{type:"object",additionalProperties:false,required:["nativeContext"],
+         properties:{nativeContext:{const:"current"}}}]:[])]}
   }
   const registration = await ctx.tool.transform(editor => {
     editor.add({name:"writhelm_work_contract",
@@ -202,11 +222,19 @@ export async function registerConnectedWorkTools(ctx: Plugin.Context, resolver: 
       ["writhelm_work_command", "commands", connectedCommands, "3", 2 * 1024 * 1024],
       ["writhelm_work_read", "reads", connectedReads, "2", 16384],
     ] as const) editor.add({ name, description: route==="reads"
-       ?"Scoped typed work read: operation/subject, or exact wr1_ reference. Load the operation's typed input with writhelm_work_contract(kind='reads',operation=...). Readable result by default; never refresh stale references or copy Int64 counters through JavaScript numbers. work-read2 remains the wire version."
+       ?"Scoped typed work read: operation/subject, or exact wr1_ reference. Load the operation's typed input with writhelm_work_contract(kind='reads',operation=...). Readable result by default; never refresh stale references or copy Int64 counters through JavaScript numbers. work-read2 remains the wire version."+
+         (nativeContextObservation?" Input {nativeContext:'current'} instead reads this actual receiver's retained native context-observation descriptor for a source-cut command; no transcript, launch authority or canonical write.":"")
        :"Scoped typed work command: operation/requestKey/payload. First select the operation with writhelm_work_contract(kind='commands',operation=...) to load its exact typed fields. Int64 values are decimal strings; adapter injects project/version and preserves original request bytes. No source-code reading required.",
        input: route==="reads"?readSchema():contracts.input("commands"),
-      execute: async (input: unknown, actual: ToolContext) => {
-        try {
+       execute: async (input: unknown, actual: ToolContext) => {
+         try {
+           if(route==="reads"&&input&&typeof input==="object"&&Object.hasOwn(input,"nativeContext")){
+             if(!nativeContextObservation||Object.keys(input).join(",")!=="nativeContext"||
+               (input as {nativeContext:unknown}).nativeContext!=="current")throw new Error("closed native context selector required")
+             const channel=await resolver.resolve(actual)
+             if(channel?.scope!=="assignment")throw new Error("Unbound native context observation")
+             return {content:contextJSON(await nativeContextObservation(actual))}
+           }
           if(route==="reads"&&modelReads){
             const channel=await resolver.resolve(actual)
             if(!channel||!["controller","assignment"].includes(channel.scope))throw new Error("unbound work read")
@@ -249,6 +277,9 @@ export async function registerConnectedWorkTools(ctx: Plugin.Context, resolver: 
           channel??=await resolver.resolve(actual)
           if (!channel || !["controller","assignment"].includes(channel.scope)||parsed.projectId !== channel.projectID)
             throw new Error("unbound/stale native work scope")
+          if(route==="commands"&&parsed.operation==="create_task_revision"&&parsed.payload?.data?.state==="executable")
+            return {content:JSON.stringify({kind:"error",code:"TASK_PREPARATION_REQUIRED",
+              hint:"Use writhelm_prepare_task with contract-coverage-v1 for fresh executable tasks; writhelm_resume_task recovers retained original preparations. Draft authoring and trusted historical service replay retain their existing semantics."})}
            let original=raw
            const before=route==="commands"&&(beforeResult&&parsed.operation==="submit_result"||beforeLaunch)
              ? async(retained:string,fresh:boolean)=>{
@@ -259,7 +290,9 @@ export async function registerConnectedWorkTools(ctx: Plugin.Context, resolver: 
            const reply = await channel.send(route, raw, actual.signal,before)
            if(route==="commands")await afterCommand?.(original,reply,actual)
           return { content: reply }
-         } catch(error) {
+          } catch(error) {
+            if(error instanceof NativeRuntimeReadHold)return {content:contextJSON({kind:"error",code:"NATIVE_SERVICE_READ_HELD",
+              phase:"native-service-read-held",httpStatus:error.status,effectsAsserted:false,originalRequestRequired:true})}
            if(error instanceof OwnerOrderHold)return {content:JSON.stringify({kind:"error",code:error.code,
              hint:"Launch is held for the exact native owner order. Do not bypass with another command, key, chat or latest version."})}
            if(error instanceof ModelReadFault)return {content:`Writhelm read held: ${error.code}\nNo source content returned; no reference was refreshed.`}

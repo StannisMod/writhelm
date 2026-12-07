@@ -210,9 +210,9 @@ internal class Model2Inspector(private val h: WorkState) {
         c.requiredGateIds.forEach { gateId ->
             val gate=plan.gates.single { it.id==gateId }
             val clauses=plan.criteria.filter { it.id in gate.criterionIds }.flatMap { it.clauses }.distinct()
-            workRequire(clauses.isNotEmpty() && checks.any { e -> e.outcome=="passed" && e.boundary==gate.boundary &&
-                e.subjects.any { s -> s is WSourceVariant2Value && s.value.reference==f.result || s is WSourceVariant1Value && s.value.artifact in result.artifacts } &&
-                clauses.all { clause -> e.clauseCases.any { it.clause==clause } } },WorkProblem.NOT_READY)
+            workRequire(clauses.isNotEmpty() && checks.any { e -> e.outcome=="passed" &&
+                 e.subjects.any { s -> s is WSourceVariant2Value && s.value.reference==f.result || s is WSourceVariant1Value && s.value.artifact in result.artifacts } &&
+                 evidenceCoversContractGate(e,clauses,gate,ContractVerificationProcedure.marker in h.task(plan.task).constraints) },WorkProblem.NOT_READY)
             if(gate.independent)workRequire(conditionAssessorExecution(f.assessedBy)!=result.producer.executionId,WorkProblem.INVALID_SUBJECT)
         }
     }

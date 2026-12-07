@@ -87,6 +87,8 @@ tasks.test {
     maxParallelForks = 1
     maxHeapSize = "128m"
     jvmArgs("-XX:ActiveProcessorCount=2")
+    // Real child-JVM ownership tests need the application classpath, not Gradle's worker bootstrap.
+    doFirst { systemProperty("writhelm.test.childClasspath", classpath.asPath) }
     // Native Node/DOM components have explicit prerequisites and a separate task, not a hidden
     // dependency on a developer's temporary build directory in the portable test selection.
     exclude("**/NativeControllerJourneyTest.class")

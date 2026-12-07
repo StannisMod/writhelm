@@ -22,7 +22,8 @@ import java.net.http.HttpResponse
 
 /** Actual portable CORE/AUTH composition. All external/native observations are explicitly synthetic;
  * no qualified native runtime, source custody, model or physical completion is implied. */
-internal class JointFixture(val snapshot:WSnapshot=WSnapshot(id(80),WorkGitOid("sha1","2".repeat(40)),WorkGitOid("sha1","3".repeat(40)),null,id(81)),includeKnowledgeInput:Boolean=false) {
+internal class JointFixture(val snapshot:WSnapshot=WSnapshot(id(80),WorkGitOid("sha1","2".repeat(40)),WorkGitOid("sha1","3".repeat(40)),null,id(81)),includeKnowledgeInput:Boolean=false,
+    verificationProcedure:Boolean=false,explicitApplicability:Boolean=false,contextTokens:Long=8192) {
     val head=GitOid("sha1","1".repeat(40));val controller=id(60);val assignment=id(61);val delegation=id(62)
     val worker=id(63);val workerKey=id(64);val workspace=id(65);val resource=WorkKey.Resource(project,id(66))
     val intent=id(67);val correlation=id(68);val task=WorkKey.TaskRevision(project,id(69),0)
@@ -47,16 +48,28 @@ internal class JointFixture(val snapshot:WSnapshot=WSnapshot(id(80),WorkGitOid("
         val ks=core.snapshot();val kr=CoreRecordCodec.records(ks).single { it.family=="manifests" }
         val pinned=WBase(listOf(snapshot),id(94),Digest.of(StrictJson.encode(CoreRecordCodec.envelope(kr.family,kr.key,kr.payload()))))
         val knowledgeInput=WSourceVariant0Value(WSourceVariant0("knowledge",revision.x()))
-        val criterion=WCriterion(id(96),"bounded output",if(includeKnowledgeInput)listOf(knowledgeInput) else emptyList())
+        val planned=obj("id" to str("bounded-case"),"scenario" to str("Bounded input"),"expected" to str("Contract-defined bounded output"),
+            "testId" to str("synthetic:test:bounded"),"method" to str("automated"),"boundary" to str("pure"),
+            "stage" to str("acceptance"),"laterStageReason" to JNull)
+        val criterion=WCriterion(id(96),"bounded output"+if(verificationProcedure)contractCriteriaPrefix+
+            StrictJson.encode(obj("verificationProfile" to str("contract-coverage-v1"),"cases" to JArray(listOf(planned)))).toString(Charsets.UTF_8) else "",
+            if(includeKnowledgeInput)listOf(knowledgeInput) else emptyList())
         fun record(key: WorkKey,payload: WorkPayload)=WorkRecord(WorkRecordIdentity(payloadFamily(payload),key),payload)
         val m=record(manifestKey,WInputManifestsPayload(WInputManifests(task,pinned,applicability,listOf(WManifestItem(source,true,"exact input",emptyList()))+
             if(includeKnowledgeInput)listOf(WManifestItem(knowledgeInput,true,"exact pinned canonical knowledge",emptyList())) else emptyList(),source,emptyList())))
         manifest=WorkReference(m.identity,codec.digest(m))
         val work=WorkState.restore(project,listOf(
-            record(task,WTaskRevisionsPayload(WTaskRevisions("research","executable","bounded research",pinned,WScope("pinned inputs","workspace","routine",emptyList()),emptyList(),emptyList(),listOf(criterion),listOf("changed meaning"),"result",profile,plan,emptyList(),emptyList()))),
-            record(profile,WProfilesPayload(WProfile("fixture-not-a-real-native-profile",listOf(source),WorkModelReference("synthetic","no-call",null),"no-call","bounded",8192,512,512,512,"native","synthetic","E-COOP-1",emptyList(),"linux","qualified"))),
-            record(plan,WVerificationPlansPayload(WVerificationPlans(task,null,listOf(criterion),listOf(WGate(id(97),listOf(criterion.id),"pure",false,"acceptance",null,false,"bounded")),"initial",emptyList()))),
-            record(applicability,WApplicabilityPayload(WApplicability(null,emptyList(),listOf(source)))),m),emptyList())
+            record(task,WTaskRevisionsPayload(WTaskRevisions("research","executable","bounded research",pinned,WScope("pinned inputs","workspace","routine",emptyList()),
+                if(verificationProcedure)listOf(ContractVerificationProcedure.marker) else emptyList(),emptyList(),listOf(criterion),listOf("changed meaning"),"result",profile,plan,emptyList(),emptyList()))),
+            record(profile,WProfilesPayload(WProfile("fixture-not-a-real-native-profile",listOf(source),WorkModelReference("synthetic","no-call",null),"no-call","bounded",contextTokens,512,512,512,"native","synthetic","E-COOP-1",emptyList(),"linux","qualified"))),
+            record(plan,WVerificationPlansPayload(WVerificationPlans(task,null,listOf(criterion),listOf(WGate(id(97),listOf(criterion.id),"pure",false,"acceptance",null,false,
+                if(verificationProcedure)contractCasePrefix+StrictJson.encode(obj("verificationProfile" to str("contract-coverage-v1"),
+                    "criterionId" to uuid(criterion.id),"case" to planned)).toString(Charsets.UTF_8) else "bounded"))+
+                if(verificationProcedure)listOf(WGate(id(199),listOf(criterion.id),"native",true,"acceptance",null,false,ContractVerificationProcedure.testAdequacy)) else emptyList(),"initial",emptyList()))),
+            record(applicability,WApplicabilityPayload(WApplicability(null,if(explicitApplicability)
+                (m.payload as WInputManifestsPayload).value.items.map {
+                    WApplicabilityEntry(it.source,listOf("Exact producer scope"),emptyList(),"applicable","Explicit fixture applicability")
+                }else emptyList(),listOf(source)))),m),emptyList())
         val auth=ArrayList<Auth2Record>()
         g.authority.principals.forEach { auth+=Auth2Record.Principal(it) }
         g.authority.projects.values.forEach { auth+=Auth2Record.Project(it) }
@@ -142,19 +155,31 @@ class H1JointBindingTest {
                 CredentialVerifier.digest(storeId,project,principal,credential,secret(73003))))
             assertIs<LogicalOutcome.Success>(assertIs<CommandResult.Settled>(app.execute(ownerToken,codec.encode(enrollment))).receipt.outcome)
             val router=NativeRuntimeEndpointRouter();val proof1=ByteArray(32){1};val proof2=ByteArray(32){2}
-            val endpoint1=WrithelmService(app).nativeEndpoint(project,f.controller,f.intended.nativeHostId,proof1)
+            var profileCalls=0;var profileCaller:String?=null
+            val endpoint1=WrithelmService(app).nativeEndpointWithWorkerHostProfile(project,f.controller,f.intended.nativeHostId,proof1,
+                workerHostProfile={actual->profileCalls++;profileCaller=actual;obj("kind" to str("test-profile-observation"))})
             val endpoint2=WrithelmService(app).nativeEndpoint(project,controller,id(73005),proof2)
             router.register(f.controller,endpoint1);router.register(controller,endpoint2)
+            val workerHost=id(73006);val workerProof=ByteArray(32){3}
+            var preparationCalls=0;var preparationCaller:String?=null
+            val workerEndpoint=WrithelmService(app).nativeWorkerEndpoint(project,f.controller,workerHost,workerProof) {actual->
+                preparationCalls++;preparationCaller=actual
+            }
+            router.registerWorkerHost(f.controller,workerHost,workerEndpoint)
+            router.registerWorkerHost(f.controller,workerHost,workerEndpoint)
+            assertFailsWith<IllegalArgumentException> {router.registerWorkerHost(controller,workerHost,workerEndpoint)}
+            assertFailsWith<IllegalArgumentException> {router.registerWorkerHost(f.controller,f.intended.nativeHostId,endpoint1)}
+            assertFailsWith<IllegalArgumentException> {router.registerWorkerHost(f.controller,id(73007),workerEndpoint)}
             assertFailsWith<IllegalArgumentException> {router.register(controller,endpoint1)}
             val port=java.net.ServerSocket(0,1,InetAddress.getByName("127.0.0.1")).use {it.localPort}
             val origin="http://127.0.0.1:$port";val adapter=HttpAdapter(WrithelmService(app),HttpProfile(origin),nativeEndpoints=router)
             val server=embeddedServer(CIO,host="127.0.0.1",port=port){adapter.install(this)}.start(wait=false)
             val client=HttpClient.newHttpClient()
-            fun query(key:String,proof:ByteArray):HttpResponse<String> {
+            fun query(key:String,proof:ByteArray,operation:String="identity"):HttpResponse<String> {
                 val request=HttpRequest.newBuilder(URI("$origin/internal/native/v1"))
                     .header("Content-Type","application/json").header("Authorization","Bearer $key")
                     .header("X-Writhelm-Native-Proof",java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(proof))
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(StrictJson.encode(obj("formatVersion" to num(1),"operation" to str("identity"),"projectId" to uuid(project))))).build()
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(StrictJson.encode(obj("formatVersion" to num(1),"operation" to str(operation),"projectId" to uuid(project))))).build()
                 return client.send(request,HttpResponse.BodyHandlers.ofString())
             }
             try {
@@ -163,6 +188,35 @@ class H1JointBindingTest {
                 assertTrue(first.body().contains(planner.toString()));assertTrue(second.body().contains(principal.toString()))
                 assertEquals(403,query(plannerToken,proof2).statusCode())
                 assertEquals(403,query(token(credential),proof1).statusCode())
+                assertEquals(200,query(plannerToken,proof1,"worker-host-profile").statusCode())
+                assertEquals(1,profileCalls);assertEquals(plannerToken,profileCaller,"Private preparation must forward the actual caller key")
+                assertEquals(403,query(token(f.workerKey),proof1,"worker-host-profile").statusCode())
+                assertEquals(403,query(token(credential),proof1,"worker-host-profile").statusCode())
+                assertEquals(503,query(plannerToken,workerProof,"worker-host-profile").statusCode(),
+                    "A worker endpoint cannot recursively bootstrap another host")
+                assertEquals(1,profileCalls,"Assignment/wrong-controller calls cannot reach the bootstrap callback")
+                val passive=query(plannerToken,workerProof,"connect-worker-preparation")
+                assertEquals(200,passive.statusCode());assertTrue(passive.body().contains("passive-preparation-connected"))
+                assertEquals(1,preparationCalls);assertEquals(plannerToken,preparationCaller)
+                assertEquals(403,query(token(f.workerKey),workerProof,"connect-worker-preparation").statusCode())
+                assertEquals(403,query(token(credential),workerProof,"connect-worker-preparation").statusCode())
+                assertEquals(503,query(plannerToken,proof1,"connect-worker-preparation").statusCode())
+                assertEquals(503,query(plannerToken,workerProof,"connect").statusCode(),
+                    "Passive preparation cannot masquerade as a full runtime")
+                assertEquals(1,preparationCalls)
+                val worker=query(plannerToken,workerProof);assertEquals(200,worker.statusCode())
+                assertTrue(worker.body().contains(workerHost.toString()))
+                assertTrue(worker.body().contains(f.controller.toString()))
+                assertEquals(403,query(token(credential),workerProof).statusCode())
+                val ambiguousHost=id(73008)
+                val ambiguous=WrithelmService(app).nativeEndpoint(project,f.controller,ambiguousHost,workerProof)
+                router.registerWorkerHost(f.controller,ambiguousHost,ambiguous)
+                assertEquals(403,query(plannerToken,workerProof).statusCode(),"Ambiguous host proofs never pick the last registration")
+                ambiguous.close()
+                assertEquals(200,query(plannerToken,workerProof).statusCode())
+                workerEndpoint.close()
+                assertEquals(403,query(plannerToken,workerProof).statusCode())
+                assertEquals(200,query(plannerToken,proof1).statusCode())
                 endpoint2.close();assertEquals(403,query(token(credential),proof2).statusCode())
                 assertEquals(200,query(plannerToken,proof1).statusCode())
             } finally {server.stop(0,5000);runBlocking {adapter.mcp.close()};router.close()}

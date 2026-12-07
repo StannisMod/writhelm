@@ -72,6 +72,16 @@ internal class WrithelmService private constructor(val app: MechanismApp?,val li
     /** Controller-owned startup composition only; never selected by renderer/model arguments. */
     internal fun nativeEndpoint(project: UUID,controller: UUID,host: UUID,proof: ByteArray,onConnect: (()->Unit)?=null)=
         NativeRuntimeEndpoint(checkNotNull(h1) { "native work requires explicit H1 service" },project,controller,host,proof,onConnect)
+    internal fun nativeEndpointWithWorkerHostProfile(project: UUID,controller: UUID,host: UUID,proof: ByteArray,
+        onConnect: (()->Unit)?=null,workerHostProfile:(String)->JsonValue)=
+        NativeRuntimeEndpoint(checkNotNull(h1) { "native work requires explicit H1 service" },project,controller,host,proof,onConnect,workerHostProfile)
+    internal fun nativeWorkerEndpoint(project:UUID,controller:UUID,host:UUID,proof:ByteArray,onConnect:(String)->Unit)=
+        NativeRuntimeEndpoint(checkNotNull(h1) { "native work requires explicit H1 service" },project,controller,host,proof,
+            onWorkerPreparationConnect=onConnect)
+    internal fun nativeWorkerExecutionEndpoint(project:UUID,controller:UUID,host:UUID,proof:ByteArray,
+        onPreparation:(String)->Unit,onExecution:(String)->Unit)=
+        NativeRuntimeEndpoint(checkNotNull(h1) { "native work requires explicit H1 service" },project,controller,host,proof,
+            onWorkerPreparationConnect=onPreparation,onWorkerExecutionConnect=onExecution)
     fun <T> guarded(block: ()->T,onError: (ServiceReply)->T): T = try { block() }
         catch(e: ServiceFault) { onError(error(e.code,e.status)) }
         catch(e: AppAccessFault) { onError(error(e.problem.name,if(e.problem==AppAccessProblem.UNAUTHENTICATED)401 else 403)) }

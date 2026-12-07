@@ -1,6 +1,7 @@
 # Connected project preparation
 
-Contract K-PREPARE, revision 1. Status: all eight disclosed clauses approved on 2026-11-20.
+Contract K-PREPARE, revision 2. Status: all eight disclosed clauses approved on 2026-11-20;
+criterion-specific verification materialization approved on 2026-11-22.
 Implementation and verification are separate.
 Governing K-HARNESS, K-TASK, K-EXECUTION EX-09, K-CONTEXT and K-RUN remain unchanged.
 
@@ -15,6 +16,16 @@ The exact-base obligation already exists; ordinary planner acquisition was unspe
 a verified snapshot reference. Never silently omit, commit or destroy dirty/untracked owner input.
 Unsupported input produces a concrete hold, not an invented clean base.
 
+Owner-approved C3 completion (2026-11-23): producer reservation may obtain a bounded read-only
+observation of the exact originally prepared source through the authenticated private native
+transport. The observation binds current H, exact canonical command bytes, task and trusted
+store/project/controller/host/chat/epoch to the original scoped custody and retained Git input ref.
+It verifies actual commit/tree/repository/locator and clean source without creating/repairing a
+ref, changing owner files, retargeting the selected base or accepting a model-supplied source path.
+Only the exact retained-snapshot fact follows; packet verification, semantic closure, profile
+qualification, launch choice, native effects and writer fencing remain distinct gates.
+Implementation order is Linux first; unsupported adapters and other-OS qualification remain held.
+
 ## PP-03 — Available execution settings (completed contract)
 
 Expose available model/route/budget/restriction settings and bind the chosen immutable version to
@@ -25,6 +36,13 @@ executor/reviewer role restrictions are checked even when they share a canonical
 
 Pin approved requirements, applicable norms, criteria, dependencies and verification plan.
 Every retained task is navigable in the catalogue; a draft is not executable.
+
+Fresh executable preparation uses the EV-02/TASK-03 finite verification procedure, not automatic
+all-inputs-to-all-criteria association. Full mandatory reading remains pinned separately. Retain each
+criterion's exact selected clauses/cases/oracles/checks/boundaries/stages, contextual dispositions,
+test-adequacy review scope and planner acceptance rationale. Missing or inconsistent planned coverage
+holds task publication; future unexecuted checks remain obligations rather than fabricated results.
+Original legacy preparations resume by retained intent only without adopting this profile retroactively.
 
 ## PP-05 — Project-check preparation (new process contract)
 

@@ -306,6 +306,46 @@ internal class ConnectedFixture(private val reviewerGap: Boolean=false,private v
 }
 
 class ConnectedWorkTest {
+    @Test fun mockDistinctNativeHostsRouteExactOriginalsWithoutPrimaryFallbackOrSecondEngine() {
+        ConnectedFixture().use { f ->
+            val primary=ConnectedFixture.MockNative();val worker=ConnectedFixture.MockNative()
+            val hosts=ConnectedNativeHostRouter()
+            val primaryHost=f.consumerIntended.nativeHostId;val workerHost=id(98901)
+            // Explicit MOCK routing envelope, NOT a canonical cross-host binding/qualification.
+            val e=ConnectedEnvelope(WorkKey.Id(project,id(98902)),f.consumerSubject,
+                requireNotNull(f.state().assignment(f.consumerId).binding),workerHost,"ses_worker_host","msg_host_route","bounded notice")
+            val target=ConnectedBindingTarget(e.assignment,e.binding,e.nativeHostId,e.nativeSessionId)
+            val pause=WorkKey.Id(project,id(98903))
+            hosts.register(primaryHost,primary)
+            assertFalse(hosts.hold(e));assertEquals(NativeConnectedOutcome.Unknown,hosts.deliver(e))
+            assertEquals(NativeConnectedOutcome.Unknown,hosts.reconcile(e))
+            assertNull(hosts.reconcilePause(target,pause));assertFalse(hosts.cooperativePauseHeld(target,pause))
+            assertFailsWith<WorkFault> {hosts.rehold(target)}
+            assertFailsWith<WorkFault> {hosts.pause(target,pause)}
+            assertFailsWith<WorkFault> {hosts.release(e)}
+            assertEquals(0,primary.sends);assertEquals(0,primary.releases)
+            hosts.register(workerHost,worker);hosts.register(workerHost,worker)
+            assertFailsWith<IllegalArgumentException> {hosts.register(workerHost,primary)}
+            assertTrue(hosts.hold(e));assertEquals(NativeConnectedOutcome.MatchedWake,hosts.deliver(e))
+            assertEquals(NativeConnectedOutcome.MatchedWake,hosts.reconcile(e))
+            hosts.release(e)
+            assertEquals(1,worker.sends);assertEquals(1,worker.releases)
+            hosts.remove(workerHost)
+            assertEquals(NativeConnectedOutcome.Unknown,hosts.deliver(e))
+            assertEquals(1,worker.sends);assertEquals(0,primary.sends)
+            val reconnecting=ConnectedFixture.MockNative()
+            hosts.register(workerHost,reconnecting)
+            reconnecting.allowHold={hosts.remove(workerHost);hosts.register(workerHost,reconnecting);true}
+            assertFalse(hosts.hold(e),"Reattaching even the same object cannot validate an old host observation")
+            reconnecting.afterWake={hosts.remove(workerHost);hosts.register(workerHost,reconnecting)}
+            assertEquals(NativeConnectedOutcome.Unknown,hosts.deliver(e),
+                "A native effect that loses its original route remains unknown, never false success or another dispatch")
+            assertEquals(1,reconnecting.sends)
+            hosts.close()
+            assertFalse(hosts.hold(e));assertEquals(NativeConnectedOutcome.Unknown,hosts.reconcile(e))
+            assertFailsWith<IllegalStateException> {hosts.register(workerHost,reconnecting)}
+        }
+    }
     @Test fun provisionalNativeEnvelopeAndExactPacketAreCurrentReadProjectionsNotSyntheticCanonicalWork() {
         ConnectedFixture().use { f ->
             val (r,e)=f.repairAndEvidence();f.confirm(r,e)

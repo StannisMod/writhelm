@@ -46,6 +46,8 @@ internal object NativeWorkerContext {
         val memory=memoryTips.singleOrNull()
         memory?.let { workRequire((it.payload as WMemoryPayload).value.gaps.isEmpty(),WorkProblem.INCOMPLETE_HANDOFF) }
         val task=work.task(a.task)
+        // Bounded acknowledgement metadata for this assignment's latest retained memory.
+        // This does not disclose delivery bodies or authorize their work-read selectors.
         val finishedHandoff=checkpoint?.let { cp ->
             cp.handoff=="finished" && cp.result!=null && cp.retrospective!=null && cp.notification!=null && cp.pending.isEmpty() &&
                 (work.record(WorkFamily.MEMORY,cp.memory).payload as WMemoryPayload).value.let { it.gaps.isEmpty() && it.pending.isEmpty() } &&
@@ -69,7 +71,7 @@ internal object NativeWorkerContext {
         }
         workRequire(reusable.size<=4096,WorkProblem.INCOMPLETE_HANDOFF)
         val instructions=NativeAssignmentPacket.render(state,project,subject,reviewTickets).map { obj("key" to str(it.first),"value" to str(it.second)) }
-        return obj("formatVersion" to num(1),"basis" to state.basis.json(),"nativeReady" to JBoolean(nativeReady),"finishedHandoff" to JBoolean(finishedHandoff),"assignmentId" to uuid(subject.assignmentId),
+        return obj("formatVersion" to num(2),"basis" to state.basis.json(),"nativeReady" to JBoolean(nativeReady),"finishedHandoff" to JBoolean(finishedHandoff),"assignmentId" to uuid(subject.assignmentId),
             "executionGeneration" to str(subject.generation.toString()),"recordGeneration" to str(a.generation.toString()),
             "bindingJSON" to str(identityCodec.encodeReference(requireNotNull(a.binding)).decodeToString()),
             "taskJSON" to str(identityCodec.encodeKey(a.task).decodeToString()),"manifestJSON" to str(identityCodec.encodeReference(a.manifest).decodeToString()),
@@ -81,6 +83,26 @@ internal object NativeWorkerContext {
             "checkpointSourceJSON" to (checkpoint?.let { record(work.record(WorkFamily.SOURCE_CUTS,WorkKey.Id(project,it.sourceCutId))) } ?: JNull),
             "safeContextAccess" to JBoolean(safety.safeAccess(state,subject)),
             "reusableBodies" to JArray(reusable.values.sortedBy { it.digest.hex }.map { StrictJson.decode(identityCodec.encodeBodyReference(it)) }),
-            "obligationIds" to JArray(obligations.map(::uuid)),"packet" to str(StrictJson.encode(JArray(instructions),2*1024*1024).decodeToString()))
+            "obligationIds" to JArray(obligations.map(::uuid)),"packet" to str(StrictJson.encode(JArray(instructions),2*1024*1024).decodeToString()),
+            "handoffDeliveries" to nativeHandoffDeliveries(work,subject))
     }
+}
+
+/** Assignment-scoped acknowledgement metadata, independent of plan/view/checkpoint initialization. */
+internal fun nativeHandoffDeliveries(work:WorkState,subject:WAssignmentSubject):JsonValue {
+    val memories=work.records.values.filter {(it.payload as? WMemoryPayload)?.value?.assignment==subject}
+    val previous=memories.mapNotNull {(it.payload as WMemoryPayload).value.previous}.toSet()
+    val tips=memories.filter {it.identity.key !in previous}
+    workRequire(tips.size<=1,WorkProblem.INCOMPLETE_HANDOFF)
+    val memory=tips.singleOrNull()?.let {(it.payload as WMemoryPayload).value} ?: return JArray(emptyList())
+    val rows=work.records.values.filter {(it.payload as? WDeliveriesPayload)?.value?.let {d->
+        d.assignment==subject && d.sourceCutId==memory.sourceCutId && d.destinationTask==memory.task &&
+            d.state=="durable-delivered" && memory.entries.any {it.content==d.content}
+    }==true}
+    workRequire(rows.size<=256,WorkProblem.INCOMPLETE_HANDOFF)
+    return JArray(rows.map {row->
+        val d=(row.payload as WDeliveriesPayload).value
+        obj("keyJSON" to str(identityCodec.encodeKey(row.identity.key).decodeToString()),
+            "sourceCutId" to uuid(d.sourceCutId),"contentDigest" to digest(d.content.digest))
+    })
 }

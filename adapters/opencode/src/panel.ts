@@ -9,7 +9,8 @@ import type { ExactLink } from "./link.js"
 export { exactLink, type ExactLink } from "./link.js"
 export function nativePanel(session: () => Session, bridge: IpcClient<typeof Review.spec>, linked: () => ExactLink | undefined,
   onLoaded?:(session:Session,ref:ExactLink)=>Promise<void>, drafts?:IpcClient<typeof ReviewDrafts.spec>,
-  language?:()=>string,onResolved?:(session:Session,ref:ExactLink,message:string)=>Promise<void>|void): HTMLElement {
+  language?:()=>string,onResolved?:(session:Session,ref:ExactLink,message:string)=>Promise<void>|void,
+  onFault?:(session:Session,code:string)=>Promise<void>): HTMLElement {
   const root = document.createElement("section"); root.setAttribute("aria-label", "Writhelm exact native review")
   const fit = (element: HTMLElement) => Object.assign(element.style, { minWidth: "0", maxWidth: "100%", boxSizing: "border-box", overflowWrap: "anywhere" })
   // The host clips its definite panel viewport. Own the scroll surface, not the host's CSS.
@@ -20,6 +21,12 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
   visibility.textContent='section[aria-label="Writhelm exact native review"] [hidden]{display:none!important}'
   root.append(visibility)
   let epoch = 0, current = session(), handle = "", bundle: Json, project = "", cursor = "",activeRef:ExactLink|undefined
+  const fault=(bound:Session,code:string)=>{
+    void onFault?.(bound,code).catch(()=>{
+      status.setAttribute("role","alert")
+      status.textContent+=" Доставка ошибки планировщику пока не подтверждена."
+    })
+  }
   const status = document.createElement("p"); status.setAttribute("role", "status")
   const decisionStatus=document.createElement("p")
   decisionStatus.setAttribute("role","status");decisionStatus.setAttribute("aria-live","polite")
@@ -39,7 +46,7 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
   const button = (label: string, action: () => Promise<void> | void) => {
     const b = document.createElement("button"); b.type = "button"; b.textContent = label
     fit(b); Object.assign(b.style, { display: "block", whiteSpace: "normal", marginBlock: "0.5rem",padding:"10px 16px",border:"1px solid #7776",borderRadius:"8px",font:"inherit",cursor:"pointer" })
-    b.onclick = () => { Promise.resolve().then(action).catch(() => { choices.disabled = true;status.setAttribute("role","alert"); status.textContent = "Ошибка Writhelm: UNAVAILABLE. Исходная команда сохранена; её откат не подтверждён. Повторно отправлять решение нельзя до проверки результата." }) }
+    b.onclick = () => { const bound=session();Promise.resolve().then(action).catch(() => { choices.disabled = true;status.setAttribute("role","alert"); status.textContent = "Ошибка Writhelm: UNAVAILABLE. Исходная команда сохранена; её откат не подтверждён. Повторно отправлять решение нельзя до проверки результата.";fault(bound,"UNAVAILABLE") }) }
     return b
   }
   function paragraph(label: string, value: string, target:HTMLElement = content, prose=false) {
@@ -74,6 +81,7 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
     try{await onResolved?.(bound,ref,message)}catch{decisionMessage(message+" Не удалось закрыть панель; повторно отправлять решение не нужно.")}
   }
   function outcome(r: Reply) {
+    if(!r.ok)fault(current,r.code)
     retry.hidden=!r.pending
     status.setAttribute("role",r.ok?"status":"alert")
     status.textContent = (r.code==="OK"?"":"Ошибка Writhelm: "+r.code) + (r.pending ? " — исходная команда сохранена; проверь её результат, не создавай новую." : "")
@@ -400,9 +408,11 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
         setEditable()
       }catch{
         draftFailed=true;note.setAttribute("role","alert");note.textContent="Ошибка загрузки сохранённого черновика. Решение не отправлено; отправка заблокирована, чтобы не потерять замечания.";setEditable()
+        fault(bound,"DRAFT_LOAD_FAILED")
       }
     }
     try{await onLoaded?.(bound,ref)}catch{
+      fault(bound,"DISPLAY_ACK_FAILED")
       // Notification loss cannot rewrite the canonical view or turn a complete panel into assent.
       if(mine===epoch){status.setAttribute("role","alert");status.textContent="Ошибка подтверждения показа запроса. Документ загружен, но показ не подтверждён. Решение не отправлено."}
     }

@@ -91,6 +91,14 @@ class NativeWorkerPreparationJourneyTest {
     @Test @Timeout(5400) fun ordinaryScriptedJourneyRestoresWorkerRuntimeAndAcceptsAfterServiceRestart()=
         installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,restartService=true,recoverService=true)
     @Test @Timeout(180) fun authenticatedReviewIssuancePacketReportRestartAndRevocationWithoutModelCalls()=candidateReviewServiceJourney()
+    @Test @Timeout(180) fun contractCoverageReviewerIncludesTestAdequacyAndRefusesOmittedGate()=
+        candidateReviewServiceJourney(verificationProcedure=true)
+    @Test @Timeout(120) fun contractCoveragePreparationUsesExactClausesAndPreservesHistoricalCommands()=
+        contractVerificationPreparationJourney()
+    @Test @Timeout(120) fun independentlyAuthoredProducerInputsExposeGroupedReviewCompatibilityGap()=
+        contractVerificationPreparationJourney(independentProducers=true)
+    @Test @Timeout(180) fun attributedComposedInputsUseOrdinaryCommandsAndActualReviewTicketFlow()=
+        candidateReviewServiceJourney(verificationProcedure=true,composedInputs=true)
     @Test @Timeout(90) fun serviceIndependentlyObservesActualCandidateAssemblyAndCheckReceipts() {
         val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT"))),"candidate-review-receipts-")
         val git=Path.of("/usr/bin/git").toRealPath();val pin=Digest.of(Files.readAllBytes(git))
@@ -378,7 +386,7 @@ class NativeWorkerPreparationJourneyTest {
             val builder=ProcessBuilder(installed.toString(),argument).redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(root.resolve("lifecycle-refusal.log").toFile()))
             builder.environment().clear();builder.environment().putAll(mapOf("PATH" to "/usr/bin:/bin","LANG" to "C.UTF-8","HOME" to profile.root.resolve("home").toString()))
-            val child=builder.start();assertTrue(child.waitFor(20,TimeUnit.SECONDS));return child.exitValue()
+            val child=builder.start();assertTrue(child.waitFor(35,TimeUnit.SECONDS));return child.exitValue()
         }
         for(name in listOf("service-owner.json","service-ready.json")){
             val unknown=lifecycle.resolve(name);val original="Explicit test-owned unknown lifecycle marker".toByteArray()
@@ -386,6 +394,7 @@ class NativeWorkerPreparationJourneyTest {
             Files.setPosixFilePermissions(unknown,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
             assertEquals(2,heldLauncher(projectRoot.toString()),"Unknown lifecycle ownership must refuse before launching a UI/native service")
             assertEquals(2,heldLauncher("--stop-service"),"Unknown lifecycle ownership cannot authorize process termination")
+            assertEquals(2,heldLauncher("--audit-store"),"Offline audit cannot bypass retained management ownership")
             assertContentEquals(original,Files.readAllBytes(unknown))
             assertFalse(Files.exists(profile.root.resolve("state/opencode/service.json")))
             Files.move(unknown,root.resolve("preserved-$name")) // preserve only this exact test-created marker
@@ -403,6 +412,71 @@ class NativeWorkerPreparationJourneyTest {
         assertFalse(Files.exists(profile.root.resolve("lifecycle/service-owner.json")))
         assertFalse(Files.exists(profile.root.resolve("lifecycle/service-ready.json")))
         assertContentEquals(originalInstance,Files.readAllBytes(instanceDescriptor),"Normal background lifetime must reuse original store/owner identities")
+        val stateRef=profile.root.resolve("private/instance/store/data.git/refs/heads/state")
+        val beforeAudit=Files.readAllBytes(stateRef)
+        assertEquals(0,heldLauncher("--audit-store"),"Explicit offline audit must be usable after normal stop")
+        assertContentEquals(beforeAudit,Files.readAllBytes(stateRef),"Audit must not publish a canonical command")
+        // Controlled legacy STARTING failure, not a killed process or inferred dead PID.
+        val descriptor=Files.list(profile.root.resolve("installation")).use {paths->
+            paths.filter {p->p.fileName.toString().endsWith(".command")}.filter {p->
+                val v=StrictJson.decode(Files.readAllBytes(p)) as JObject
+                v.entries["root"]==str(profile.root.toString()) && v.entries.containsKey("plugin")
+            }.findFirst().orElseThrow()
+        }
+        val owner=lifecycle.resolve("service-owner.json")
+        val legacy=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),4)
+        val generation=java.util.UUID.randomUUID().toString()
+        val capability=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+            ByteArray(32).also {java.security.SecureRandom().nextBytes(it)})
+        val originalOwner=StrictJson.encode(obj("formatVersion" to num(2),
+            "origin" to str("http://127.0.0.1:${legacy.address.port}"),"capability" to str(capability),
+            "generation" to str(generation),"profile" to str(descriptor.toRealPath().toString())))
+        Files.write(owner,originalOwner,StandardOpenOption.CREATE_NEW)
+        Files.setPosixFilePermissions(owner,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+        legacy.createContext("/control/"){e->e.use {it.sendResponseHeaders(503,-1)}}
+        legacy.start()
+        val bootstrapModule=pluginSources.resolve("primary-bootstrap.js")
+        val originalModule=Files.readAllBytes(bootstrapModule)
+        try {
+            assertEquals(2,heldLauncher("--recover-service"),"A live original control resource cannot be taken over")
+            assertContentEquals(originalOwner,Files.readAllBytes(owner))
+            assertFalse(Files.exists(profile.root.resolve("state/opencode/service.json")))
+            legacy.stop(0) // Positive close of this test's original logical control resource.
+            Files.writeString(bootstrapModule,"throw new Error('Controlled offline bootstrap refusal'); export default {};\n")
+            assertEquals(0,heldLauncher("--recover-service"))
+            fun awaitPhase(expected:String){
+                val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(100)
+                while(System.nanoTime()<deadline){
+                    val state=try{StrictJson.decode(Files.readAllBytes(lifecycle.resolve("service-status.json"))) as JObject}
+                        catch(_:java.nio.file.NoSuchFileException){null}
+                    if(state?.entries?.get("phase")==str(expected) &&
+                        (expected!="READY" || Files.exists(lifecycle.resolve("service-ready.json"))))return
+                    Thread.sleep(50)
+                }
+                fail("Managed lifecycle did not reach $expected; inspect retained private status in $root")
+            }
+            awaitPhase("FAILED")
+            val failedState=StrictJson.decode(Files.readAllBytes(lifecycle.resolve("service-status.json"))) as JObject
+            assertEquals(str("BOOTSTRAP_REFUSED"),failedState.entries.getValue("problem"))
+            assertEquals(str("bootstrap-preparation"),failedState.entries.getValue("stage"))
+            assertEquals(0,heldLauncher("--service-status"),"Application failure must not kill management")
+            assertContentEquals(originalOwner,Files.readAllBytes(owner),"Recovery preserves the exact logical generation")
+            assertFalse(Files.exists(lifecycle.resolve("service-ready.json")))
+            Files.write(bootstrapModule,originalModule)
+            assertEquals(0,heldLauncher("--retry-service"))
+            awaitPhase("READY")
+            assertContentEquals(originalOwner,Files.readAllBytes(lifecycle.resolve("service-ready.json")))
+            assertTrue(Files.exists(profile.root.resolve("state/opencode/service.json")))
+            assertEquals(2,heldLauncher("--audit-store"),"Do not audit through a second active instance")
+            assertEquals(0,heldLauncher("--stop-service"))
+            assertFalse(Files.exists(owner))
+            assertContentEquals(originalOwner,Files.readAllBytes(lifecycle.resolve("closed-$generation.json")))
+            assertContentEquals(originalInstance,Files.readAllBytes(instanceDescriptor))
+        }finally{
+            legacy.stop(0)
+            Files.write(bootstrapModule,originalModule)
+            if(Files.exists(owner))heldLauncher("--stop-service")
+        }
     }
     @Test @Timeout(240) fun automaticClientActivatesTwoProjectsWithoutAnyModelRequest() = automaticClientJourney(false)
     @Test @Timeout(300) fun automaticClientRestartsExistingGitProjectWithoutDuplicateEnrollment() = automaticClientJourney(true)

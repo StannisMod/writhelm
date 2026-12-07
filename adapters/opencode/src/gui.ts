@@ -8,12 +8,55 @@ import { nativePanel } from "./panel.js"
 import { workPanel } from "./work-panel.js"
 import { approvalReference, exactLink, ownsReviewReference, type ExactLink } from "./link.js"
 import { main } from "./main.js"
+import {PlannerIncident} from "./contracts.js"
+import type {IncidentStage} from "./planner-incidents.js"
 
 export default Plugin.define({ main, stores:{
-  reviewLink:Store.session(Schema.Struct({reference:Schema.String}),{reference:""})
+  reviewLink:Store.session(Schema.Struct({reference:Schema.String}),{reference:""}),
+  incidents:Store.session(Schema.Struct({pending:Schema.Array(Schema.Struct({stage:Schema.String,code:Schema.String,
+    reference:Schema.optional(Schema.String)}))}),{pending:[]})
 },setup(ctx) {
   if (ctx.app.platform !== "desktop" || ctx.app.version !== "2.2.5") return
   const [links, setLinks] = createSignal<Record<string, ExactLink>>({})
+  const report=async(session:ReturnType<typeof ctx.sessions.current>,stage?:IncidentStage,code="UNAVAILABLE",reference?:string)=>{
+    if(!session)return
+    const saved=ctx.stores?.incidents(session)
+    if(!saved)throw Error("incident retention unavailable")
+    const pending=saved.value?.pending??[]
+    if(stage&&!pending.some(p=>p.stage===stage&&p.code===code&&p.reference===reference)){
+      if(pending.length>=64)throw Error("incident retention full")
+      saved.set({pending:[...pending,{stage,code,...(reference?{reference}:{})}]})
+    }
+    let held=false
+    for(const incident of saved.value?.pending??[]){
+      const bound:Session={key:session.key,id:session.id,server:session.server.id,directory:session.directory,
+        projectRoot:session.project?.worktree??session.directory}
+      let result
+      try{result=await ctx.main(PlannerIncident).report({session:bound,stage:incident.stage as IncidentStage,code:incident.code,
+        ...(incident.reference?{reference:incident.reference}:{})})}
+      catch{held=true;continue}
+      if(!result.ok){held=true;continue}
+      saved.set({pending:(saved.value?.pending??[]).filter(p=>p.stage!==incident.stage||p.code!==incident.code||p.reference!==incident.reference)})
+    }
+    if(held)throw Error("incident delivery held")
+  }
+  // Notification failure must not change the original IPC result, especially a settled answer.
+  const observed=<T extends object>(bridge:T,mounted:NonNullable<ReturnType<typeof ctx.sessions.current>>,stage:IncidentStage):T=>
+    new Proxy(bridge,{get(target,key){
+      const method=Reflect.get(target,key)
+      if(typeof method!=="function")return method
+      const notify=(code="UNAVAILABLE")=>void report(mounted,stage,code).catch(()=>{
+        ctx.toast.show({variant:"error",title:"Ошибка Writhelm",
+          description:"Доставка ошибки планировщику пока не подтверждена. Повторять решение не нужно."})
+      })
+      return async(...args:unknown[])=>{
+        try{
+          const result=await method.apply(target,args)
+          if(result?.ok===false)notify(result.code)
+          return result
+        }catch(error){notify();throw error}
+      }
+    }})
   createEffect(()=>{
     const current=ctx.sessions.current();if(!current)return
     let closed=false,busy=false,last=""
@@ -23,7 +66,7 @@ export default Plugin.define({ main, stores:{
       try{
         const session:Session={key:current.key,id:current.id,server:current.server.id,directory:current.directory,
           projectRoot:current.project?.worktree??current.directory}
-        const result=await ctx.main(OwnerOrderPresentation).view({session})
+        const result=await observed(ctx.main(OwnerOrderPresentation),current,"owner-order").view({session})
         if(closed||ctx.sessions.current()?.key!==current.key||!result.ok||!result.pageJSON)return
         const view=JSON.parse(result.pageJSON)
         if(!view.selected&&view.proposalDigest!==last){last=view.proposalDigest;ctx.layout.open(`${ctx.id}:owner-order`,current)}
@@ -38,7 +81,7 @@ export default Plugin.define({ main, stores:{
   createEffect(()=>{
     const session=ctx.sessions.current()
     if(!session)return
-    let closed=false,busy=false,last="",lastError=""
+    let closed=false,busy=false,last="",lastError="",incidentHeld=false
     const poll=async()=>{
       if(closed||busy||ctx.sessions.current()?.key!==session.key)return
       busy=true
@@ -46,6 +89,13 @@ export default Plugin.define({ main, stores:{
         const bound:Session={key:session.key,id:session.id,server:session.server.id,directory:session.directory,
           projectRoot:session.project?.worktree??session.directory}
          const result=await ctx.main(ApprovalPresentation).requested({session:bound,language:ctx.locale?.locale()||"ru"})
+        try{await report(session);incidentHeld=false}catch{
+          if(!incidentHeld){
+            incidentHeld=true
+            ctx.toast.show({variant:"error",title:"Ошибка Writhelm сохранена",
+              description:"Доставка прежней ошибки планировщику пока не подтверждена."})
+          }
+        }
         if(closed||ctx.sessions.current()?.key!==session.key)return
         if(!result.ok){
           const errorKey=result.code+":"+result.pageJSON
@@ -56,8 +106,11 @@ export default Plugin.define({ main, stores:{
               detail.blockers.filter((code:unknown)=>typeof code==="string"&&/^[A-Z_]{1,64}$/.test(code)).join(", "):""
             ctx.toast.show({variant:"error",title:"Ошибка подготовки утверждения",
               description:"Запрос не открыт. Код: "+result.code+(blockers?". Проверки: "+blockers:"")+
-                ". Ошибку должен исправить планировщик; решение не отправлено."})
+                 ". Ошибку должен исправить планировщик; решение не отправлено."})
           }
+          const diagnostic=result.pageJSON?JSON.parse(result.pageJSON):undefined
+          const source=diagnostic?.reference?exactLink(approvalReference(diagnostic.reference)):undefined
+          await report(session,"approval-poll",result.code,source?approvalReference(source):undefined)
           return
         }
         lastError=""
@@ -68,6 +121,7 @@ export default Plugin.define({ main, stores:{
         setLinks(before=>({...before,[session.key]:ref}))
         ctx.layout.open(`${ctx.id}:review`,session)
       }catch{
+        try{await report(session,"approval-render")}catch{/* Retained GUI outbox retries on the next poll. */}
         if(!closed&&ctx.sessions.current()?.key===session.key&&lastError!=="DELIVERY_ERROR"){
           lastError="DELIVERY_ERROR";ctx.toast.show({variant:"error",title:"Ошибка открытия утверждения",
             description:"Внутренняя ошибка доставки. Запрос не открыт, решение не отправлено."})
@@ -97,7 +151,7 @@ export default Plugin.define({ main, stores:{
     async(session,ref)=>{
       ctx.stores?.reviewLink(props.session).set({reference:approvalReference(ref)})
        const result=await ctx.main(ApprovalPresentation).shown({session,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest,language:ctx.locale?.locale()||"ru"});if(!result.ok)throw Error("approval rendering acknowledgement held")
-     },ctx.main(ReviewDrafts),()=>ctx.locale?.locale()||"ru",async(session,ref,message)=>{
+      },observed(ctx.main(ReviewDrafts),props.session,"review-operation"),()=>ctx.locale?.locale()||"ru",async(session,ref,message)=>{
       const mounted=props.session
       if(mounted.key!==session.key||mounted.id!==session.id)return
       ctx.layout.close(`${ctx.id}:review`,mounted)
@@ -106,18 +160,22 @@ export default Plugin.define({ main, stores:{
       const stored=ctx.stores?.reviewLink(mounted)
       if(stored?.value?.reference===approvalReference(ref))stored.set({reference:""})
       ctx.toast.show({title:message,description:"Результат сохранён. Дальнейший шаг — в чате.",variant:"success"})
+    },async(bound,code)=>{
+      const mounted=props.session
+      if(mounted.id!==bound.id||mounted.key!==bound.key)throw Error("incident session mismatch")
+      await report(mounted,"review-operation",code)
     }) })
   ctx.add(Command, () => ({ id: "review", title: "Контракт · Writhelm", enabled: !!ctx.sessions.current(), run: () => { const s = ctx.sessions.current(); if (s) ctx.layout.toggle(`${ctx.id}:review`, s) } }))
   ctx.add(Panel,{id:"owner-order",region:"side",wide:true,
     list:input=>input.open.includes("owner-order")?[{id:"owner-order",title:"Порядок запуска Writhelm",closable:"compact",fallback:true}]:[],
     render:props=>ownerOrderPanel(()=>({key:props.session.key,id:props.session.id,server:props.session.server.id,
-      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),ctx.main(OwnerOrderPresentation))})
+      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),observed(ctx.main(OwnerOrderPresentation),props.session,"owner-order"))})
   ctx.add(Command,()=>({id:"owner-order",title:"Порядок запуска Writhelm",enabled:!!ctx.sessions.current(),
     run:()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:owner-order`,session)}}))
   const workTab: PanelTab = { id:"work",title:"Writhelm governed work",closable:"compact",fallback:true }
   ctx.add(Panel,{ id:"work",region:"side",wide:true,list:input=>input.open.includes("work")?[workTab]:[],render:props=>workPanel(():Session=>({
     key:props.session.key,id:props.session.id,server:props.session.server.id,directory:props.session.directory,
-    projectRoot:props.session.project?.worktree??props.session.directory }),ctx.main(Review)) })
+    projectRoot:props.session.project?.worktree??props.session.directory }),observed(ctx.main(Review),props.session,"review-operation")) })
   ctx.add(Command,()=>({ id:"work",title:"Writhelm tasks and governed workflow",enabled:!!ctx.sessions.current(),
     run:()=>{const s=ctx.sessions.current();if(s)ctx.layout.open(`${ctx.id}:work`,s)} }))
   ctx.add(LinkHandler, { priority: 50, match: link => ownsReviewReference(link.href), exists: link => !!exactLink(link.href) && !!link.session && link.session.key === ctx.sessions.current()?.key, open: link => {

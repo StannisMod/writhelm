@@ -25,7 +25,7 @@ import kotlin.test.*
  * the automatic coordinator against the pinned native 2.2.5 service instead of the synthetic SDK.
  * Qualification artifacts, native start/source observations and report prose are explicitly synthetic.
  * No model, real native model release, semantic acceptance or production qualification. */
-internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
+internal fun candidateReviewServiceJourney(installedNative:Boolean=false,verificationProcedure:Boolean=false,composedInputs:Boolean=false) {
     val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT"))),"authenticated-review-")
     fun dir(name:String)=root.resolve(name).also {LinuxConnectedCustody(it)}
     fun privateBytes(file:Path,bytes:ByteArray) {Files.write(file,bytes);Files.setPosixFilePermissions(file,PosixFilePermissions.fromString("rw-------"))}
@@ -59,7 +59,13 @@ internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
     Files.writeString(source.resolve("result.txt"),"implemented\n");git("commit","-am","implementation")
     val resultSnapshot=base.copy(commit=WorkGitOid("sha1",git("rev-parse","HEAD")),tree=WorkGitOid("sha1",git("rev-parse","HEAD^{tree}")),retainedLocatorId=id(88002))
     git("update-ref","refs/writhelm/results/${resultSnapshot.retainedLocatorId}",resultSnapshot.commit!!.hex,"0".repeat(40))
-    val f=JointFixture(base,includeKnowledgeInput=true);val codec=WorkCodec()
+    val f=JointFixture(base,includeKnowledgeInput=true,verificationProcedure=verificationProcedure,explicitApplicability=composedInputs);val codec=WorkCodec()
+    if(composedInputs){
+        // This journey's later start/source port is explicitly synthetic. Its observation must
+        // include the pinned context now retained as a mandatory composed input, not only a clause.
+        f.runtimeFacts=f.runtimeFacts.copy(knowledgeSources=f.runtimeFacts.knowledgeSources+
+            pinnedKnowledge(f.base.core.snapshot(),requireNotNull(f.base.work.getValue(project).task(f.task).base)))
+    }
     val port=ServerSocket(0,1,InetAddress.getByName("127.0.0.1")).use {it.localPort};val origin="http://127.0.0.1:$port"
     val transportPort=ServerSocket(0,1,InetAddress.getByName("127.0.0.1")).use {it.localPort}
     val transportOrigin="http://127.0.0.1:$transportPort";val transportProof=ByteArray(32){63}
@@ -160,6 +166,30 @@ internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
         val observed=assertNotNull(NativeCandidateReviewReceipts(controllerRoot.resolve("native")).observe(project,assembly,checkPlan,plan))
         if(installedNative)assertTrue(observed.checks.any {it.checkId=="actual-project-test"},"Real project test must be part of the service-selected required check receipts")
         f.runtimeFacts=f.runtimeFacts.copy(retainedSnapshots=f.runtimeFacts.retainedSnapshots+observed.candidate)
+        if(composedInputs){
+            val fields=arrayOf("planRefJSON" to str(identityCodec.encodeReference(planRef).toString(Charsets.UTF_8)),
+                "assemblyId" to uuid(assembly),"checkPlanId" to uuid(checkPlan),
+                "rationale" to str("Planner fixture: this exact selected result and all mandatory inputs are compatible for whole-candidate review"))
+            val before=app.inspectAccess(plannerToken).basis
+            val denied=query("candidate-review-inputs",*fields,who=token(f.workerKey))
+            assertEquals(403,denied.statusCode())
+            val preparedInputs=query("candidate-review-inputs",*fields)
+            assertEquals(200,preparedInputs.statusCode(),preparedInputs.body())
+            assertEquals(before,app.inspectAccess(plannerToken).basis,"A compatibility proposal cannot publish canonical records")
+            val preparedFields=(StrictJson.decode(preparedInputs.body().toByteArray()) as JObject).entries
+            assertEquals(selectedJSON,preparedFields.getValue("selectedJSON").string())
+            for(name in listOf("assessmentCommandJSON","knowledgeCommandJSON","applicabilityCommandJSON")){
+                val command=preparedFields.getValue(name).string().toByteArray()
+                val settled=assertIs<CommandResult.Settled>(app.execute(plannerToken,command))
+                assertIs<LogicalOutcome.Success>(settled.receipt.outcome)
+                val head=app.inspectAccess(plannerToken).basis
+                assertTrue(assertIs<CommandResult.Settled>(app.execute(plannerToken,command)).commandReplayed)
+                assertEquals(head,app.inspectAccess(plannerToken).basis)
+            }
+            assertEquals(preparedInputs.body(),query("candidate-review-inputs",*fields).body(),"Exact input assessment proposal must survive original replay")
+            assertEquals(1,app.coordinationCapture(plannerToken,project).work.records.values.count {it.payload is WAssignmentsPayload},
+                "Input assessment must not create a reviewer")
+        }
         val proposalResponse=query("candidate-review-preparation","planRefJSON" to str(identityCodec.encodeReference(planRef).toString(Charsets.UTF_8)),
             "assemblyId" to uuid(assembly),"checkPlanId" to uuid(checkPlan))
         assertEquals(200,proposalResponse.statusCode(),proposalResponse.body())
@@ -170,8 +200,16 @@ internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
         val reviewPlan=creation.newVerificationPlan!!.data
         assertEquals("verification",creation.data.kind)
         assertEquals(listOf(observed.candidate),creation.data.base!!.code)
+        if(composedInputs)assertNotEquals(f.base.work.getValue(project).task(f.task).base!!.knowledgeManifestId,
+            creation.data.base!!.knowledgeManifestId,"Review owns its composed basis rather than reusing a producer's record")
         assertEquals(listOf(result),creation.data.dependencies.map {it.selectedResult})
         assertTrue(reviewPlan.gates.all {it.independent})
+        if(verificationProcedure){
+            val adequacy=creation.data.criteria.single {it.statement==ContractVerificationProcedure.testAdequacy}
+            assertTrue(reviewPlan.gates.any {adequacy.id in it.criterionIds && it.independent && it.stage=="acceptance"})
+            assertTrue(creation.data.expectedOutput.contains("uncovered obligations"))
+        }else assertTrue(creation.data.criteria.none {it.statement==ContractVerificationProcedure.testAdequacy},
+            "Legacy automatic review construction must remain byte-compatible")
         assertTrue(creation.data.criteria.any {it.statement==f.base.work.getValue(project).task(f.task).criteria.single().statement})
         assertTrue(creation.data.criteria.flatMap {it.clauses}.any {it is WSourceVariant0Value},"Exercise a mandatory pinned canonical knowledge input")
         assertEquals(proposalResponse.body(),query("candidate-review-preparation","planRefJSON" to str(identityCodec.encodeReference(planRef).toString(Charsets.UTF_8)),
@@ -227,11 +265,22 @@ internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
             assertEquals(observed.candidate,reader.reservationCandidate(capturedState,reservedCommand){actualProof})
             assertNull(reader.reservationCandidate(capturedState,reservedCommand){null})
             assertNull(reader.reservationCandidate(capturedState,reservedCommand){str("changed proof")})
+            val automaticKey=Digest.of(StrictJson.encode(JArray(listOf(uuid(assembly),uuid(checkPlan))))).hex
+            val automatic=(StrictJson.decode(Files.readAllBytes(controllerRoot.resolve("native/candidate-review-automatic-$automaticKey.json")),
+                JsonLimits(bytes=2*1024*1024,stringBytes=1024*1024,tokens=100000)) as JObject).entries
+            val pinCommand=WorkCodec(modelVersion=4).decodeCommand(automatic.getValue("manifestCommandJSON").string().toByteArray())
+            assertEquals(observed.candidate,reader.reservationCandidate(capturedState,pinCommand){actualProof},
+                "Exact original manifest pin must observe real candidate inputs before any reservation")
+            assertNull(reader.reservationCandidate(capturedState,pinCommand.copy(requestKey=UUID.randomUUID())){actualProof},
+                "An arbitrary replacement pin is not the retained service-derived command")
+            assertNull(reader.reservationCandidate(capturedState,pinCommand){null})
+            assertNull(reader.reservationCandidate(capturedState,pinCommand){str("changed proof")})
             val checkReceipt=controllerRoot.resolve("native/candidate-test-result-${Digest.of(observed.checks.first().runId.toString().toByteArray()).hex}.json")
             val originalBytes=Files.readAllBytes(checkReceipt)
             try{
                 Files.writeString(checkReceipt,originalBytes.toString(Charsets.UTF_8).replace("\"passed\"","\"unknown\""))
                 assertNull(reader.reservationCandidate(capturedState,reservedCommand){actualProof})
+                assertNull(reader.reservationCandidate(capturedState,pinCommand){actualProof})
             }finally{Files.write(checkReceipt,originalBytes)}
         }
         val reviewer=WAssignmentSubject(uuid(prepared.getValue("assignmentId")),0)
@@ -289,6 +338,10 @@ internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
         val packet=app.nativeInitialContext(plannerToken,project,f.controller,intended.nativeHostId,reviewer,binding,start) as JObject
         assertTrue(packet.entries.getValue("packetJSON").string().contains("writhelm-candidate-review-ticket-"))
         assertTrue(packet.entries.getValue("packetJSON").string().contains(ticket.contextId.toString()))
+        if(verificationProcedure){
+            assertTrue(packet.entries.getValue("packetJSON").string().contains("baseline/unchanged"))
+            assertTrue(packet.entries.getValue("packetJSON").string().contains("Planned cases are not executed evidence"))
+        }
         f.runtimeFacts=f.runtimeFacts.copy(native=mapOf(start to WorkNativeObservation(reviewer,start,id(88403),"start","confirmed",listOf(f.source),execution,false,"bound")))
         settle(CObserveNativeTransitionOperation(CObserveNativeTransition(reviewer.assignmentId,3,start,0,"confirmed",listOf(f.source),emptyList())))
         val cutDigest=Digest.of("SYNTHETIC native context; no inference".toByteArray());val packetDigest=Digest.of(packet.entries.getValue("packetJSON").string().toByteArray());val locator=id(88404)
@@ -302,6 +355,15 @@ internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
         val reviewData=CSubmitVerificationReportData(task,reviewer,listOf(result),verification,
             reviewPlan.gates.map {it.id},WSourceVariant2Value(WSourceVariant2("work",cut)),listOf(WSourceVariant1Value(WSourceVariant1("artifact",ticket.candidate))),emptyList(),emptyList(),
             WorkBodyReference(reportText.digest,reportText.sizeBytes),emptyList())
+        if(verificationProcedure){
+            val required=reviewPlan.gates.single {it.reason.startsWith("Independent assessment of test adequacy")}.id
+            val incomplete=app.execute(reviewerToken,codec.encodeCommand(WorkCommand(id(88408),project,
+                CSubmitVerificationReportOperation(CSubmitVerificationReport(WorkKey.Id(project,id(88409)),
+                    reviewData.copy(gateIds=reviewData.gateIds-required),
+                    listOf(CSubmitVerificationReportBodiesItem(reportText.digest,reportText.text())))))))
+            assertIs<LogicalOutcome.Rejected>(assertIs<CommandResult.Settled>(incomplete).receipt.outcome,
+                "A report omitting the required test-adequacy gate cannot complete candidate review")
+        }
         val report=publish(CSubmitVerificationReportOperation(CSubmitVerificationReport(WorkKey.Id(project,id(88405)),reviewData,
             listOf(CSubmitVerificationReportBodiesItem(reportText.digest,reportText.text())))),reviewerToken)
         fun readReport()=query("candidate-review-report","reviewId" to uuid(ticket.reviewId),"reportRefJSON" to str(identityCodec.encodeReference(report).toString(Charsets.UTF_8)))
@@ -327,10 +389,13 @@ internal fun candidateReviewServiceJourney(installedNative:Boolean=false) {
         val composition=ProcessBuilder(requireNotNull(System.getenv("WRITHELM_NODE")),script.parent.resolve("candidate-review-composition-client.js").toString(),compositionConfig.toString())
             .redirectOutput(root.resolve("composition-output.json").toFile()).redirectError(root.resolve("composition.log").toFile()).start()
         assertTrue(composition.waitFor(30,TimeUnit.SECONDS));assertEquals(0,composition.exitValue(),"Automatic canonical review composition held; inspect $root")
-        val partial=publish(CSubmitVerificationReportOperation(CSubmitVerificationReport(WorkKey.Id(project,id(88408)),reviewData.copy(gateIds=listOf(reviewPlan.gates.first().id)),emptyList())),reviewerToken)
-        assertEquals(403,query("candidate-review-report","reviewId" to uuid(ticket.reviewId),
-            "reportRefJSON" to str(identityCodec.encodeReference(partial).toString(Charsets.UTF_8))).statusCode(),"A partial-gate report cannot be final candidate review")
-        assertEquals(403,query("candidate-review-status","reviewId" to uuid(ticket.reviewId)).statusCode(),"Multiple reports must not select a latest/successful subset")
+        if(!verificationProcedure){
+            val partial=publish(CSubmitVerificationReportOperation(CSubmitVerificationReport(WorkKey.Id(project,id(88408)),reviewData.copy(gateIds=listOf(reviewPlan.gates.first().id)),emptyList())),reviewerToken)
+            assertEquals(403,query("candidate-review-report","reviewId" to uuid(ticket.reviewId),
+                "reportRefJSON" to str(identityCodec.encodeReference(partial).toString(Charsets.UTF_8))).statusCode(),"A partial-gate report cannot be final candidate review")
+            assertEquals(403,query("candidate-review-status","reviewId" to uuid(ticket.reviewId)).statusCode(),"Multiple reports must not select a latest/successful subset")
+        }else assertEquals(200,query("candidate-review-status","reviewId" to uuid(ticket.reviewId)).statusCode(),
+            "Refused incomplete new-profile reports must not poison the sole complete report")
         val revoke=Auth3Command(id(sequence++),project,Auth3Payload.ReplaceWorkGrants(planner,0,workGrantDigest(project,planner,WorkPermission.entries.toSet()),emptySet()))
         assertIs<LogicalOutcome.Success>(assertIs<CommandResult.Settled>(app.execute(ownerToken,Auth3CommandCodec().encode(revoke))).receipt.outcome)
         assertEquals(403,issue().statusCode());assertEquals(403,readReport().statusCode())

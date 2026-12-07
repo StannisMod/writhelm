@@ -6,7 +6,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { isLosslessNumber } from "lossless-json"
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
-import { NativeRuntimeClient, NativeRuntimeReadHold, closedObject, nativeUnavailable, uuidPattern, type NativeSubject } from "./native-runtime-client.js"
+import { NativeRuntimeClient, NativeRuntimeReadHold, closedObject, nativeUnavailable, uuidPattern, type NativeSubject,type NativeWorkerHostProfile } from "./native-runtime-client.js"
 import { boundedWorkChannel, boundedPlanningKnowledgeChannel, boundedDelegationEnrollmentChannel, boundedDispatchAttemptChannel, boundedDispatchPlanChannel, boundedDispatchMaterializationChannel, LinuxWorkRequestCustody, type BoundWorkChannel, type NativeWorkCredentialResolver } from "./connected-tools.js"
 import { exactJSON } from "./strict-json.js"
 import { contextJSON } from "./native-context-codec.js"
@@ -166,6 +166,9 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   managed(sessionID: string): boolean { return this.#known.get(sessionID)?.scope === "assignment" }
   bound(sessionID: string): boolean { return this.#known.has(sessionID) } // classification only, never authority
   scopeKind(sessionID: string): "assignment" | "controller" | undefined { return this.#known.get(sessionID)?.scope }
+  /** Immutable runtime scope only, for private read-only proofs while the service holds H.
+   * No SDK/service callback and no current-authority claim; service admission remains authoritative. */
+  scopeForPrivateProof(sessionID:string):Readonly<SessionRecord>|undefined {return this.#known.get(sessionID)}
   async restoreAll(): Promise<readonly string[]> {
     const assignments: string[] = []
     for (const entry of await this.#custody.scan("session")) {
@@ -238,6 +241,92 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const key=await this.verifiedCredential(sessionID)
     return this.#service.controllerPlanningAdmission(key.token,signal)
   }
+  /** Private bootstrap projection only. No model tool and no assignment can request a new host.
+   * The original chat/credential stays the controller; no worker-side planner enrollment occurs. */
+  async workerHostProfile(sessionID:string,signal?:AbortSignal){
+    const original=await this.inspect(sessionID)
+    if(original?.scope!=="controller"||original.hostId!==this.#service.hostId)nativeUnavailable()
+    const key=await this.verifiedCredential(sessionID)
+    const profile=await this.#service.workerHostProfile(key.token,sessionID,original.workRoot,signal)
+    const current=await this.inspect(sessionID)
+    if(current?.scope!=="controller"||contextJSON(current)!==contextJSON(original))nativeUnavailable()
+    await this.verifiedCredential(sessionID)
+    return profile
+  }
+  /** Narrow primary-side coordination port for a DISTINCT execution host. inspect() deliberately
+   * returns the real originating primary record, never a fabricated worker-local controller.
+   * Only current preparation reads use the worker endpoint; no key is copied to the worker process. */
+  async workerPreparationAuthority(profile:NativeWorkerHostProfile,signal?:AbortSignal):
+    Promise<Pick<NativeCredentialRegistry,"inspect"|"preparationContext"|"initialContext">&Readonly<{service:NativeRuntimeClient;serviceOrigin:string}>>{
+    const selected=await this.workerHostProfile(profile.originSessionID,signal)
+    if(contextJSON(selected)!==contextJSON(profile))nativeUnavailable()
+    const origin=await this.inspect(selected.originSessionID)
+    if(origin?.scope!=="controller"||origin.hostId!==selected.originHostId||origin.workRoot!==selected.workRoot)nativeUnavailable()
+    const remote=new NativeRuntimeClient(this.#serviceOrigin,selected.serviceProof,selected.storeId,selected.projectId,
+      selected.controllerId,selected.hostId)
+    const registry=this
+    const inspect=async(sessionID:string)=>{
+      if(sessionID!==selected.originSessionID)nativeUnavailable()
+      const current=await registry.inspect(sessionID)
+      if(current?.scope!=="controller"||contextJSON(current)!==contextJSON(origin))nativeUnavailable()
+      await registry.verifiedCredential(sessionID)
+      return current
+    }
+    await inspect(selected.originSessionID)
+    await remote.connectWorkerPreparation((await this.verifiedCredential(selected.originSessionID)).token,signal)
+    await inspect(selected.originSessionID)
+    return Object.freeze({inspect,service:remote,serviceOrigin:this.#serviceOrigin,
+      async initialContext(sessionID:string,subject:NativeSubject,intentId:string,signal?:AbortSignal){
+        await inspect(sessionID)
+        const key=await registry.verifiedCredential(sessionID)
+        const frame=await remote.initialContext(key.token,subject,intentId,signal)
+        await inspect(sessionID)
+        return frame
+      },
+      async preparationContext(sessionID:string,assignmentId:string,generation:string,signal?:AbortSignal){
+      await inspect(sessionID)
+      const key=await registry.verifiedCredential(sessionID)
+      const frame=await remote.preparationContext(key.token,assignmentId,generation,signal)
+      await inspect(sessionID)
+      return frame
+    }})
+  }
+  async connectWorkerExecution(profile:NativeWorkerHostProfile,signal?:AbortSignal){
+    const authority=await this.workerPreparationAuthority(profile,signal)
+    await authority.inspect(profile.originSessionID)
+    await authority.service.connectWorkerExecution((await this.verifiedCredential(profile.originSessionID)).token,signal)
+    await authority.inspect(profile.originSessionID)
+  }
+  /** Exact assignment-key handoff to a genuine worker registry. Never export a controller key or
+   * general credential accessor to the coordinator. This maps an already CANONICALLY BOUND task;
+   * it neither binds canonical work nor grants start/ACTIVE/tool/writer authority. */
+  async bindWorkerAssignment(profile:NativeWorkerHostProfile,worker:NativeCredentialRegistry,sessionID:string,
+    credentialId:string,workRoot:string,subject:NativeSubject,observe:()=>Promise<void>,signal?:AbortSignal){
+    const p=Object.freeze({...profile})
+    const epoch=createHash("sha256").update(JSON.stringify(["native-logical-host-v2",p.storeId,p.projectId,p.hostId])).digest("hex")
+    if(worker===this||worker.#service.hostId!==p.hostId||worker.#service.storeId!==p.storeId||
+      worker.#service.projectId!==p.projectId||worker.#service.controllerId!==p.controllerId||
+      worker.#serviceOrigin!==this.#serviceOrigin||worker.#epoch!==epoch||
+      worker.#custody.root!==path.join(p.root,"native"))nativeUnavailable()
+    const authority=await this.workerPreparationAuthority(p,signal)
+    const manager=async()=>{
+      const origin=await authority.inspect(p.originSessionID)
+      const key=await this.credential(origin!.credentialId)
+      const status=await authority.service.status(key.token,subject,null,signal)
+      if(!status.prepare||status.nativeHostId!==p.hostId||status.nativeSessionId!==sessionID||
+        status.bindingJSON!==subject.bindingJSON)nativeUnavailable()
+      await observe()
+      await authority.inspect(p.originSessionID)
+    }
+    await manager()
+    const key=await this.credential(credentialId),identity=await authority.service.identity(key.token,signal)
+    if(identity.scope!=="assignment"||identity.credentialId!==credentialId||identity.principalId!==key.principalId||
+      identity.assignmentId!==subject.assignmentId||identity.executionGeneration!==subject.executionGeneration)nativeUnavailable()
+    await worker.adopt(key.principalId,credentialId,key.token)
+    await manager()
+    await worker.bind(sessionID,credentialId,workRoot,subject)
+    await manager()
+  }
   async plannerTaskProgress(sessionID:string,taskReferenceJSON:string,signal:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
     return this.#service.plannerTaskProgress((await this.verifiedCredential(sessionID)).token,taskReferenceJSON,signal)
@@ -247,6 +336,17 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     if (!binding || binding.scope !== "assignment") nativeUnavailable()
     const frame = await this.#service.workerContext((await this.verifiedCredential(sessionID)).token, signal)
     if (frame.assignmentId !== binding.assignmentId || frame.executionGeneration !== binding.executionGeneration || frame.bindingJSON !== binding.bindingJSON) nativeUnavailable()
+    return frame
+  }
+  /** Fixed service context does not depend on a worker-created plan/checkpoint or ACTIVE state. */
+  async assignmentContext(sessionID:string,signal?:AbortSignal){
+    const binding=await this.inspect(sessionID)
+    if(binding?.scope!=="assignment")nativeUnavailable()
+    await this.sourceIdentity(sessionID,signal)
+    const frame=await this.#service.assignmentContext((await this.verifiedCredential(sessionID)).token,signal)
+    if(frame.assignmentId!==binding.assignmentId||frame.executionGeneration!==binding.executionGeneration||
+      frame.bindingJSON!==binding.bindingJSON||contextJSON(await this.inspect(sessionID))!==contextJSON(binding))nativeUnavailable()
+    await this.sourceIdentity(sessionID,signal)
     return frame
   }
   async retentionPermit(sessionID:string,request:{assignmentId:string;generation:string;executionId:string;snapshot:unknown},signal?:AbortSignal):Promise<boolean>{
@@ -397,6 +497,11 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     if(binding?.scope!=="controller")nativeUnavailable()
     return this.#service.candidateReviewStatus((await this.verifiedCredential(sessionID)).token,reviewId,ticketDigest,signal)
   }
+  async candidateReviewInputPreparation(sessionID:string,planRefJSON:string,assemblyId:string,checkPlanId:string,rationale:string,signal?:AbortSignal){
+    if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
+    await this.sourceIdentity(sessionID,signal)
+    return this.#service.candidateReviewInputPreparation((await this.verifiedCredential(sessionID)).token,planRefJSON,assemblyId,checkPlanId,rationale,signal)
+  }
   async candidateReviewPreparation(sessionID:string,planRefJSON:string,assemblyId:string,checkPlanId:string,signal?:AbortSignal){
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
@@ -408,8 +513,13 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   }
   async initialContext(sessionID:string,subject:NativeSubject,intentId:string,signal?:AbortSignal){
     const binding=await this.inspect(sessionID)
-    if(binding?.scope!=="controller")nativeUnavailable()
-    return this.#service.initialContext((await this.verifiedCredential(sessionID)).token,subject,intentId,signal)
+    if(!binding||binding.scope==="assignment"&&(binding.assignmentId!==subject.assignmentId||
+      binding.executionGeneration!==subject.executionGeneration||binding.bindingJSON!==subject.bindingJSON))nativeUnavailable()
+    await this.sourceIdentity(sessionID,signal)
+    const frame=await this.#service.initialContext((await this.verifiedCredential(sessionID)).token,subject,intentId,signal)
+    if(contextJSON(await this.inspect(sessionID))!==contextJSON(binding)||binding.scope==="assignment"&&frame.dispatch)nativeUnavailable()
+    await this.sourceIdentity(sessionID,signal)
+    return frame
   }
   async hint(sessionID: string, subject: NativeSubject, signal: AbortSignal) {
     return this.#service.hint((await this.verifiedCredential(sessionID)).token, subject, signal)

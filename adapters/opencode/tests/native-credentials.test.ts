@@ -27,7 +27,7 @@ test("native read retry exhaustion preserves a sanitized admission hold and orig
     assert.ok(error instanceof NativeRuntimeReadHold);assert.equal(error.status,429)
     assert.equal(error.message.includes("private-response-sentinel"),false);return true
   })
-  assert.equal(requests.length,9,"One read plus the existing eight bounded retries; no widened budget")
+  assert.equal(requests.length,49,"One read plus the documented finite 48-refusal ingress budget; no widened budget")
   assert.equal(new Set(requests).size,1,"Retry never invents another command/request payload")
 })
 
@@ -40,6 +40,17 @@ test("real local credential transport with MOCK service policy/native session: p
   const custody = new LinuxNativeCustody(path.join(area, "private"), [work]); await custody.initialize()
   const requests = new LinuxWorkRequestCustody(path.join(area, "requests"), [work])
   const proof = Buffer.alloc(32, 2).toString("base64url")
+  const workerProof=Buffer.alloc(32,3).toString("base64url")
+  const workerProfile={formatVersion:1,kind:"worker-host-profile-v1",storeId:id,projectId:id,controllerId:id,
+    originHostId:id,originSessionID:"ses_controller",originEpoch:"a".repeat(64),workRoot:work,root:path.join(area,"worker"),
+    hostId:"00000000-0000-0000-0000-000000000003",transportOrigin:"http://127.0.0.1:43198",
+    serviceProof:workerProof,transportProof:Buffer.alloc(32,4).toString("base64url")}
+  let workerReads=0,workerConnects=0,initialReads=0,forgedInitialDispatch=false
+  const workerKey="00000000-0000-0000-0000-000000000004"
+  const workerSubject={assignmentId:"00000000-0000-0000-0000-000000000005",executionGeneration:"0",
+    bindingJSON:JSON.stringify({family:"assignment-bindings",key:{projectId:id,assignmentId:"00000000-0000-0000-0000-000000000005",
+      generation:0},digest:"b".repeat(64)})}
+  let denyWorkerManager=false
   const generation = "9223372036854775807"
   const bindingJSON = `{"family":"assignment-bindings","key":{"projectId":"${id}","assignmentId":"${id}","generation":${generation}},"digest":"${"a".repeat(64)}"}`
   const subject = { assignmentId: id, executionGeneration: generation, bindingJSON }
@@ -50,12 +61,55 @@ test("real local credential transport with MOCK service policy/native session: p
     const chunks: Buffer[] = []
     for await (const part of request) chunks.push(Buffer.from(part))
     const input = JSON.parse(Buffer.concat(chunks).toString("utf8"))
-    assert.equal(request.headers["x-writhelm-native-proof"], proof)
+    const peerProof=request.headers["x-writhelm-native-proof"]
+    assert.ok(peerProof===proof||peerProof===workerProof)
     const credentialId = request.headers.authorization!.split(".")[2]
     if(readHold){response.writeHead(503);response.end("private-response-sentinel");return}
     if (deny) { response.writeHead(403); response.end("{}"); return }
     response.setHeader("Content-Type", "application/json")
     const controller = credentialId === other
+    if(peerProof===workerProof){
+      if(["identity","source-identity"].includes(input.operation)){
+        response.end(JSON.stringify({formatVersion:1,storeId:id,projectId:id,controllerId:id,nativeHostId:workerProfile.hostId,
+          principalId:controller?id:workerKey,credentialId,scope:controller?"controller":"assignment",
+          delegationId:controller?null:id,assignmentId:controller?null:workerSubject.assignmentId,
+          executionGeneration:controller?null:"0"}));return
+      }
+      if(input.operation==="status"){
+        assert.ok(controller||credentialId===workerKey)
+        assert.equal(input.assignmentId,workerSubject.assignmentId)
+        response.end(JSON.stringify({formatVersion:1,basis:{},active:false,quiescent:false,
+          freshEnvelope:false,freshPause:false,prepare:controller&&!denyWorkerManager,dispatch:false,pause:false,delivery:false,
+          bindingJSON:workerSubject.bindingJSON,nativeHostId:workerProfile.hostId,nativeSessionId:"ses_worker_fixture",
+          intentId:null,intentOperation:null,attemptId:null,envelopeDigest:null}));return
+      }
+      if(input.operation==="initial-context"){
+        assert.equal(credentialId,workerKey,"Worker reads with its own assignment credential, never a controller key")
+        assert.equal(input.assignmentId,workerSubject.assignmentId)
+        assert.equal(input.bindingJSON,workerSubject.bindingJSON)
+        initialReads++
+        response.end(JSON.stringify({formatVersion:1,basis:{},envelopeJSON:"MOCK service initial envelope",
+          envelopeDigest:"c".repeat(64),packetJSON:'[{"key":"writhelm-task","value":"MOCK full service packet"}]',
+          profileJSON:"MOCK profile without execution permissions",assignmentJSON:"MOCK bound assignment",
+          intentJSON:"MOCK pending start",dispatch:forgedInitialDispatch,active:false}));return
+      }
+      if(input.operation==="assignment-context"){
+        assert.equal(credentialId,workerKey)
+        assert.deepEqual(Object.keys(input).sort(),["formatVersion","operation","projectId"],
+          "No caller-selected assignment, controller or readiness flag")
+        response.end(JSON.stringify({formatVersion:1,basis:{},...workerSubject,
+          profileRecordJSON:"MOCK profile without tool permission",packet:'[{"key":"writhelm-task","value":"MOCK full service packet"}]'}));return
+      }
+      assert.equal(controller,true,"Primary coordination uses the actual bounded controller key")
+      if(input.operation==="connect-worker-preparation"){
+        workerConnects++;response.end(JSON.stringify({formatVersion:1,kind:"passive-preparation-connected"}));return
+      }
+      assert.equal(input.operation,"preparation-context")
+      workerReads++
+      response.end(JSON.stringify({formatVersion:1,basis:{},assignmentJSON:"MOCK exact worker assignment",
+        intentJSON:"MOCK exact intent",taskJSON:"MOCK task",profileJSON:"MOCK profile",manifestJSON:"MOCK manifest"}));return
+    }
+    if(input.operation==="worker-host-profile"){assert.equal(controller,true);response.end(JSON.stringify(workerProfile));return}
     response.end(JSON.stringify(["identity","source-identity"].includes(input.operation) ? { formatVersion: 1, storeId: id, projectId: id,
       controllerId: id, nativeHostId: id, principalId: principal, credentialId, scope: controller ? "controller" : "assignment",
       delegationId: controller ? null : id, assignmentId: controller ? null : id,
@@ -115,6 +169,64 @@ test("real local credential transport with MOCK service policy/native session: p
     assert.equal((await newIncarnation.resolve(actual))?.scope,"assignment") // exact binding/current authority, not process epoch
     await registry.prepare(id, other)
     await registry.bind("ses_controller", other, work)
+    const selectedWorker=await registry.workerHostProfile("ses_controller")
+    const coordination=await registry.workerPreparationAuthority(selectedWorker)
+    assert.equal(workerConnects,1)
+    assert.equal((await coordination.inspect("ses_controller"))?.hostId,id,"inspect remains the ACTUAL primary host")
+    assert.equal((await coordination.inspect("ses_controller"))?.sessionID,"ses_controller")
+    await assert.rejects(coordination.inspect("ses_fixture"),"Another session cannot use the origin port")
+    assert.equal((await coordination.preparationContext("ses_controller",id,"0")).assignmentJSON,"MOCK exact worker assignment")
+    assert.equal(workerReads,1)
+    await assert.rejects(registry.workerPreparationAuthority({...selectedWorker,hostId:id}))
+    deny=true
+    await assert.rejects(coordination.preparationContext("ses_controller",id,"0"))
+    deny=false;assert.equal(workerReads,1,"Revoked origin cannot make another worker-host request")
+    await assert.rejects(registry.bindWorkerAssignment(selectedWorker,registry,"ses_worker_fixture",workerKey,work,
+      workerSubject,async()=>{}),"The actual primary registry cannot masquerade as a worker registry")
+    const workerWork=path.join(area,"worker-work");await fs.mkdir(workerWork,{mode:0o700})
+    const workerCustody=new LinuxNativeCustody(path.join(workerProfile.root,"native"),[work,workerWork]);await workerCustody.initialize()
+    const workerRequests=new LinuxWorkRequestCustody(path.join(workerProfile.root,"requests"),[work,workerWork])
+    const workerService=new NativeRuntimeClient(origin,workerProof,id,id,id,workerProfile.hostId)
+    let workerGets=0
+    const workerContext={app:{version:"2.2.5"},session:{get:async({sessionID}:{sessionID:string})=>{
+      workerGets++;assert.equal(sessionID,"ses_worker_fixture")
+      return {id:sessionID,location:{directory:workerWork}}
+    }}} as unknown as Plugin.Context
+    const workerEpoch=createHash("sha256").update(JSON.stringify(["native-logical-host-v2",id,id,workerProfile.hostId])).digest("hex")
+    const workerRegistry=new NativeCredentialRegistry(workerContext,workerCustody,workerService,origin,workerRequests,workerEpoch)
+    await assert.rejects(registry.bindWorkerAssignment(selectedWorker,workerRegistry,"ses_worker_fixture",other,workerWork,
+      workerSubject,async()=>{}),"Even the genuine primary key cannot be copied into the worker")
+    assert.equal((await workerCustody.scan("credential")).length,0)
+    await registry.prepare(workerKey,workerKey)
+    await registry.bindWorkerAssignment(selectedWorker,workerRegistry,"ses_worker_fixture",workerKey,workerWork,workerSubject,async()=>{})
+    const mapped=await workerRegistry.inspect("ses_worker_fixture")
+    assert.equal(mapped?.scope,"assignment");assert.equal(mapped?.hostId,workerProfile.hostId)
+    assert.equal(mapped?.assignmentId,workerSubject.assignmentId)
+    assert.equal(workerRegistry.bound("ses_controller"),false)
+    assert.equal(registry.bound("ses_worker_fixture"),false,"No primary-local copy of the worker session mapping")
+    assert.equal(await workerCustody.read("credential",other),undefined,"Controller credential remains only in its primary registry")
+    assert.match((await workerRegistry.assignmentContext("ses_worker_fixture")).packet,/full service packet/)
+    const initial=await workerRegistry.initialContext("ses_worker_fixture",workerSubject,id)
+    assert.match(initial.packetJSON,/full service packet/)
+    assert.equal(initial.active,false);assert.equal(initial.dispatch,false)
+    const beforeInitial=initialReads
+    await assert.rejects(workerRegistry.initialContext("ses_worker_fixture",{...workerSubject,assignmentId:id},id))
+    await assert.rejects(workerRegistry.initialContext("ses_worker_fixture",{...workerSubject,executionGeneration:"1"},id))
+    await assert.rejects(workerRegistry.initialContext("ses_worker_fixture",{...workerSubject,bindingJSON:"foreign binding"},id))
+    assert.equal(initialReads,beforeInitial,"Wrong assignment refuses locally before requesting another packet")
+    forgedInitialDispatch=true
+    await assert.rejects(workerRegistry.initialContext("ses_worker_fixture",workerSubject,id),
+      "A worker context read cannot smuggle controller dispatch authority")
+    forgedInitialDispatch=false;deny=true
+    const beforeRevoked=initialReads
+    await assert.rejects(workerRegistry.initialContext("ses_worker_fixture",workerSubject,id))
+    deny=false
+    assert.equal(initialReads,beforeRevoked,"Revoked recipient cannot read protected initial context")
+    const beforeWorkerGets=workerGets
+    denyWorkerManager=true
+    await assert.rejects(registry.bindWorkerAssignment(selectedWorker,workerRegistry,"ses_worker_fixture",workerKey,workerWork,workerSubject,async()=>{}))
+    denyWorkerManager=false
+    assert.equal(workerGets,beforeWorkerGets,"Lost originating dispatch rights refuse before native worker lookup")
     const originalController=await custody.read("session","ses_controller")
     const controllerAfterRestart=new NativeCredentialRegistry(ctx,custody,service,origin,requests,"b".repeat(64))
     const resumed=await controllerAfterRestart.inspect("ses_controller")

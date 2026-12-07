@@ -61,6 +61,12 @@ export const ApprovalPresentation=Ipc.define({id:"writhelm-opencode.approval-pre
   requested:{input:PresentationRequest,output:Reply},
   shown:{input:PresentationShown,output:Reply},
 }})
+export const PlannerIncidentInput=closed(Schema.Struct({session:Session,
+  stage:Schema.Literals(["approval-poll","approval-render","approval-ack","review-operation","owner-order"]),
+  code:text(64).check(Schema.isPattern(/^[A-Z_]{1,64}$/)),reference:Schema.optional(text(1024))}))
+export const PlannerIncident=Ipc.define({id:"writhelm-opencode.planner-incident",methods:{
+  report:{input:PlannerIncidentInput,output:Reply},
+}})
 const draftComments=Schema.Array(Schema.Struct({itemId:uuid,text:text(4096)})).check(Schema.isMaxLength(16))
 const draftRef={session:Session,requestId:uuid,requestDigest:digest,packetDigest:digest}
 export const DraftInputs={

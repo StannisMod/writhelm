@@ -448,8 +448,10 @@ internal class WorkState private constructor(
                     val plan=(required(WorkFamily.VERIFICATION_PLANS,v.plan).payload as WVerificationPlansPayload).value
                     graph(v.gateIds.all { gate ->plan.gates.any { it.id==gate } }) }
                 is WVerificationPlansPayload -> { val v=p.value;val t=(task(v.task).payload as WTaskRevisionsPayload).value
+                    validateReviewGateLineage(v)
                     graph(v.gates.all { gate->gate.criterionIds.all { selected ->v.criteria.any { it.id==selected } } })
-                    try { rootedVerificationPlan(v.task,t,r.identity.key as WorkKey.Revision,
+                    try { validateContractVerificationPlan(t,v)
+                        rootedVerificationPlan(v.task,t,r.identity.key as WorkKey.Revision,
                         { (required(WorkFamily.VERIFICATION_PLANS,it).payload as WVerificationPlansPayload).value },approvedPlanChanges,budget.depth) }
                     catch(_: WorkFault) { refuse(CodecProblem.INVALID_GRAPH) } }
                 is WRetrospectivesPayload -> { val b=required(WorkFamily.ASSIGNMENT_BINDINGS,WorkKey.AssignmentBinding(projectId,p.value.assignment.assignmentId,p.value.assignment.generation)).payload

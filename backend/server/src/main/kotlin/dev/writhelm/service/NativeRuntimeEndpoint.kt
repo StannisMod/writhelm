@@ -13,22 +13,41 @@ import java.util.UUID
  * matches deny rather than picking the last registered controller. */
 internal class NativeRuntimeEndpointRouter:AutoCloseable {
     private val endpoints=linkedMapOf<UUID,NativeRuntimeEndpoint>()
+    private val workerEndpoints=linkedMapOf<Pair<UUID,UUID>,NativeRuntimeEndpoint>()
     private var closed=false
     @Synchronized fun register(controller:UUID,endpoint:NativeRuntimeEndpoint) {
         check(!closed)
+        require(endpoint.controllerIdentity==controller) { "Native controller endpoint identity mismatch" }
         val previous=endpoints[controller]
         require(previous==null || previous===endpoint) { "Controller endpoint already registered" }
-        require(previous!=null || endpoints.size<256) { "Native controller capacity unavailable" }
+        require(previous!=null || endpoints.size+workerEndpoints.size<256) { "Native controller capacity unavailable" }
         endpoints[controller]=endpoint
+    }
+    /** Trusted bootstrap only. This registers transport routing, not a planner, credential, host
+     * qualification or assignment grant. Requests still select solely by exact retained proof. */
+    @Synchronized fun registerWorkerHost(controller:UUID,host:UUID,endpoint:NativeRuntimeEndpoint) {
+        check(!closed)
+        val primary=requireNotNull(endpoints[controller]) { "Originating controller endpoint required" }
+        require(endpoint.controllerIdentity==controller && endpoint.hostIdentity==host &&
+            endpoint.projectIdentity==primary.projectIdentity && host!=primary.hostIdentity) {
+            "Worker endpoint must name its distinct host and exact originating controller/project"
+        }
+        val key=controller to host
+        val previous=workerEndpoints[key]
+        require(previous==null || previous===endpoint) { "Worker host endpoint already registered" }
+        require(previous!=null || endpoints.size+workerEndpoints.size<256) { "Native endpoint capacity unavailable" }
+        workerEndpoints[key]=endpoint
     }
     @Synchronized fun select(proof:String?):NativeRuntimeEndpoint? {
         if(closed)return null
-        return endpoints.values.filter {it.accepts(proof)}.singleOrNull()
+        return (endpoints.values+workerEndpoints.values).filter {it.accepts(proof)}.singleOrNull()
     }
     @Synchronized override fun close() {
         closed=true
         endpoints.values.forEach {it.close()}
+        workerEndpoints.values.forEach {it.close()}
         endpoints.clear()
+        workerEndpoints.clear()
     }
 }
 
@@ -38,8 +57,14 @@ internal class NativeRuntimeEndpointRouter:AutoCloseable {
  * starts only the existing trusted runtime composition, never a caller-specified command. */
 internal class NativeRuntimeEndpoint(private val app: H1Application,private val project: UUID,
     private val controller: UUID,private val host: UUID,proof: ByteArray,
-    private val onConnect: (()->Unit)?=null): AutoCloseable {
+    private val onConnect: (()->Unit)?=null,
+    private val workerHostProfile:((String)->JsonValue)?=null,
+    private val onWorkerPreparationConnect:((String)->Unit)?=null,
+    private val onWorkerExecutionConnect:((String)->Unit)?=null): AutoCloseable {
     private val proof=proof.copyOf().also { require(it.size==32) }
+    internal val projectIdentity:UUID get()=project
+    internal val controllerIdentity:UUID get()=controller
+    internal val hostIdentity:UUID get()=host
     companion object {
         const val RESULT_COMMAND_BYTES=2*1024*1024
         // JSON string escaping may double the original bytes; reserve bounded envelope overhead.
@@ -58,6 +83,7 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
         if(closed)throw ServiceFault("UNAVAILABLE",503)
         decode(token,bytes,candidate)
     }
+        catch(_: CandidateReviewCompositionHold) { throw ServiceFault("REVIEW_COMPATIBILITY_ASSESSMENT_REQUIRED",409) }
         catch(_: AppAccessFault) { throw ServiceFault("WORK_UNAVAILABLE_OR_FORBIDDEN",403) }
         catch(_: CodecFault) { throw ServiceFault("INVALID_INPUT",400) }
         catch(_: IllegalArgumentException) { throw ServiceFault("INVALID_INPUT",400) }
@@ -84,9 +110,9 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             else JsonLimits(bytes=16384,stringBytes=8192,collection=32,tokens=256)) as? JObject
             ?: throw ServiceFault("INVALID_INPUT",400)
         val operation=decoded.entries["operation"]?.string() ?: throw ServiceFault("INVALID_INPUT",400)
-        if(candidate && operation !in setOf("candidate-assembly-permit","candidate-test-plan","candidate-test-permit","candidate-delivery","candidate-review-ticket","candidate-review-report","candidate-review-status","candidate-review-preparation"))throw ServiceFault("INVALID_INPUT",400)
+        if(candidate && operation !in setOf("candidate-assembly-permit","candidate-test-plan","candidate-test-permit","candidate-delivery","candidate-review-ticket","candidate-review-report","candidate-review-status","candidate-review-preparation","candidate-review-inputs"))throw ServiceFault("INVALID_INPUT",400)
         val fields=when(operation) {
-            "identity","source-identity","worker-context","connect","controller-planning-admission" -> decoded.fields("formatVersion","operation","projectId")
+            "identity","source-identity","worker-context","assignment-context","connect","controller-planning-admission","worker-host-profile","connect-worker-preparation","connect-worker-execution" -> decoded.fields("formatVersion","operation","projectId")
             "controller-context" -> decoded.fields("formatVersion","operation","projectId","profileJSON")
             "planner-task-progress" -> decoded.fields("formatVersion","operation","projectId","taskReferenceJSON")
             "dispatch-context" -> decoded.fields("formatVersion","operation","projectId","planId")
@@ -97,6 +123,7 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             "candidate-review-report" -> decoded.fields("formatVersion","operation","projectId","reviewId","reportRefJSON")
             "candidate-review-status" -> decoded.fields("formatVersion","operation","projectId","reviewId")
             "candidate-review-preparation" -> decoded.fields("formatVersion","operation","projectId","planRefJSON","assemblyId","checkPlanId")
+            "candidate-review-inputs" -> decoded.fields("formatVersion","operation","projectId","planRefJSON","assemblyId","checkPlanId","rationale")
             "candidate-test-permit" -> decoded.fields("formatVersion","operation","projectId","planRefJSON","assemblyJSON","jobJSON")
             "dispatch-materialization" -> decoded.fields("formatVersion","operation","projectId","planId","taskJSON","newTaskJSON","verificationPlanJSON","manifestJSON","taskRequestId","manifestRequestId")
             "reservation-retry" -> decoded.fields("formatVersion","operation","projectId","reservationJSON")
@@ -114,6 +141,9 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             if(operation=="candidate-delivery")app.nativeCandidateDelivery(token,project,controller,host,plan)
             else if(operation=="candidate-test-plan")app.nativeCandidateTestPlan(token,project,controller,host,plan)
             else app.nativeCandidateTestPermit(token,project,controller,host,fields.getValue("assemblyJSON").string(),plan,fields.getValue("jobJSON").string())
+        } else if(operation=="candidate-review-inputs") {
+            app.nativeCandidateReviewInputPreparation(token,project,controller,host,WorkIdentityCodec().decodeReference(fields.getValue("planRefJSON").string().toByteArray()),
+                uuid(fields.getValue("assemblyId")),uuid(fields.getValue("checkPlanId")),fields.getValue("rationale").string())
         } else if(operation=="candidate-review-preparation") {
             app.nativeCandidateReviewPreparation(token,project,controller,host,WorkIdentityCodec().decodeReference(fields.getValue("planRefJSON").string().toByteArray()),
                 uuid(fields.getValue("assemblyId")),uuid(fields.getValue("checkPlanId")))
@@ -126,6 +156,24 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             app.nativeIssueCandidateReviewTicket(token,project,controller,host,fields.getValue("ticketJSON").string())
         } else if(operation=="candidate-assembly-permit") {
             app.nativeCandidateAssemblyPermit(token,project,controller,host,fields.getValue("requestJSON").string())
+        } else if(operation=="worker-host-profile") {
+            val identity=app.nativeRuntimeRead(token,project,controller,host,null,null,null,sourceIdentity=true) as JObject
+            if(identity.entries.getValue("scope").string()!="controller")throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+            val prepare=workerHostProfile ?: throw ServiceFault("UNAVAILABLE",503)
+            // Forward the ACTUAL caller credential, never substitute the bootstrap's stronger key.
+            prepare(token)
+        } else if(operation=="connect-worker-execution") {
+            val identity=app.nativeRuntimeRead(token,project,controller,host,null,null,null,sourceIdentity=true) as JObject
+            if(identity.entries.getValue("scope").string()!="controller")throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+            val connect=onWorkerExecutionConnect ?: throw ServiceFault("UNAVAILABLE",503)
+            connect(token)
+            obj("formatVersion" to num(1),"kind" to str("assignment-execution-connected"))
+        } else if(operation=="connect-worker-preparation") {
+            val identity=app.nativeRuntimeRead(token,project,controller,host,null,null,null,sourceIdentity=true) as JObject
+            if(identity.entries.getValue("scope").string()!="controller")throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+            val connect=onWorkerPreparationConnect ?: throw ServiceFault("UNAVAILABLE",503)
+            connect(token)
+            obj("formatVersion" to num(1),"kind" to str("passive-preparation-connected"))
         } else if(operation=="connect") {
             val identity=app.nativeRuntimeRead(token,project,controller,host,null,null,null,sourceIdentity=true) as JObject
             if(identity.entries.getValue("scope").string()!="controller")throw AppAccessFault(AppAccessProblem.FORBIDDEN)
@@ -135,6 +183,8 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             // that refusal into a ready runtime or into loss of its separate planning channel.
             val connected=try { connect();true }catch(_: AppAccessFault) { false }
             obj("formatVersion" to num(1),"kind" to str(if(connected)"runtime-connected" else "runtime-held"))
+        } else if(operation=="assignment-context") {
+            app.nativeAssignmentContext(token,project,controller,host)
         } else if(operation=="initial-context") {
             val decimal=fields.getValue("executionGeneration").string()
             if(!decimal.matches(Regex("0|[1-9][0-9]{0,18}")))throw ServiceFault("INVALID_INPUT",400)
@@ -190,7 +240,7 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             if(operation=="hint") { require(continuation==null);app.nativeObserved(token,project,controller,host,subject,binding) }
             else app.nativeRuntimeRead(token,project,controller,host,subject,binding,continuation,operation=="packet")
         }
-        return ServiceReply(200,data).also { it.bytes(if(candidate || operation in setOf("packet","worker-context","controller-context","dispatch-context","dispatch-materialization","preparation-context","initial-context"))4*1024*1024 else 16384) }
+        return ServiceReply(200,data).also { it.bytes(if(candidate || operation in setOf("packet","worker-context","assignment-context","controller-context","dispatch-context","dispatch-materialization","preparation-context","initial-context"))4*1024*1024 else 16384) }
     }
     override fun close() { closed=true;proof.fill(0) }
 }

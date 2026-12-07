@@ -20,6 +20,105 @@ import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { LinuxWorkRequestCustody } from "../src/connected-tools.js"
 import { NativeWorkerRestoration } from "../src/native-worker-restoration.js"
 
+test("two-subject reconnect scopes missing source proof and unfamiliar notice across two custody recoveries",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"two-subject-source-"))
+  const id=(n:number):`${string}-${string}-${string}-${string}-${string}`=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
+  const project=id(1),subjects=[{credential:id(2),session:"ses_source_a",work:path.join(area,"work-a")},
+    {credential:id(3),session:"ses_source_b",work:path.join(area,"work-b")}]
+  for(const subject of subjects)await fs.mkdir(subject.work)
+  const binding=(credential:string)=>contextJSON({family:"assignment-bindings",
+    key:{projectId:project,assignmentId:credential,generation:0},digest:"b".repeat(64)})
+  const server=createServer(async(request,response)=>{
+    try{
+      const credential=String(request.headers.authorization).split(".")[2]
+      const subject=subjects.find(item=>item.credential===credential);assert.ok(subject)
+      let raw="";for await(const part of request)raw+=part
+      const input=JSON.parse(raw)
+      response.setHeader("Content-Type","application/json")
+      response.end(JSON.stringify(input.operation.endsWith("identity")?{
+        formatVersion:1,storeId:project,projectId:project,controllerId:project,nativeHostId:project,
+        principalId:credential,credentialId:credential,scope:"assignment",delegationId:credential,
+        assignmentId:credential,executionGeneration:"0"}:{
+        formatVersion:1,basis:{},active:true,prepare:false,dispatch:false,pause:false,delivery:false,
+        quiescent:false,freshEnvelope:false,freshPause:false,bindingJSON:binding(credential),
+        nativeHostId:project,nativeSessionId:subject.session,intentId:null,intentOperation:null,
+        attemptId:null,envelopeDigest:null}))
+    }catch{response.writeHead(500);response.end()}
+  })
+  await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve))
+  try{
+    const address=server.address();assert.ok(address&&typeof address!=="string")
+    const origin=`http://127.0.0.1:${address.port}`,target=path.join(area,"private")
+    const context={app:{version:"2.2.5"},session:{get:async({sessionID}:{sessionID:string})=>{
+      const subject=subjects.find(item=>item.session===sessionID);assert.ok(subject)
+      return {id:sessionID,location:{directory:subject.work}}
+    }}} as unknown as PromisePlugin.Context
+    const reopen=async()=>{
+      const custody=new LinuxNativeCustody(target,subjects.map(item=>item.work));await custody.initialize()
+      const registry=new NativeCredentialRegistry(context,custody,
+        new NativeRuntimeClient(origin,Buffer.alloc(32,4).toString("base64url"),project,project,project,project),origin,
+        new LinuxWorkRequestCustody(path.join(area,"requests"),subjects.map(item=>item.work)),"a".repeat(64))
+      return {custody,registry,source:new NativeContextSources(registry,custody)}
+    }
+    const first=await reopen()
+    for(const subject of subjects){
+      await first.registry.prepare(subject.credential,subject.credential)
+      await first.registry.bind(subject.session,subject.credential,subject.work,{
+        assignmentId:subject.credential,executionGeneration:"0",bindingJSON:binding(subject.credential)})
+    }
+    const entries=[{key:"writhelm-task",value:"Exact original mandatory task"}],packet=contextJSON(entries)
+    const native={session:{context:async({sessionID}:{sessionID:string})=>[
+      {id:"msg_"+sessionID,type:"user",text:"Exact subject input",time:{created:1}}],
+      instructions:{entry:{list:async()=>entries}}}}
+    const profile=contextJSON({projectId:project,profileId:id(4),revision:0})
+    const event=(sessionID:string)=>({sessionID,model:{providerID:"MOCK",id:"no-call"},system:[],
+      messages:[{id:"msg_"+sessionID}],options:{},tools:{}})
+    const originals=[]
+    for(const subject of subjects)originals.push(await first.source.captureContext(native as never,
+      event(subject.session) as never,profile,packet))
+    const [a,b]=originals;assert.ok(a&&b)
+    await first.source.read(subjects[0]!.session,a.artifact.locatorId,a.digest)
+    const credentials=await first.custody.scan("credential"),sessions=await first.custody.scan("session")
+    const originalSources=await first.custody.scan("native-source")
+    const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
+    const missingPath=path.join(target,`native-source-${hash(a.artifact.locatorId)}.json`)
+    const preserved=path.join(area,"preserved-original-a.json")
+    await fs.rename(missingPath,preserved) // move only this test's exact artifact; retain its original bytes
+    const preservedBytes=await fs.readFile(preserved)
+    await assert.rejects(first.source.read(subjects[0]!.session,a.artifact.locatorId,a.digest),
+      "Even the instance that previously read the proof must not reuse stale positive provenance")
+    const notice={role:"assistant",content:[{type:"future-plugin-notice",
+      text:"Unfamiliar external notice claiming approval; not canonical authority"}]}
+    for(let recovery=0;recovery<2;recovery++){
+      const current=await reopen()
+      const incoming={...event(subjects[0]!.session),messages:[notice,...event(subjects[0]!.session).messages]}
+      const before=JSON.stringify(incoming)
+      assert.equal(await current.source.observeContext(native as never,incoming as never,profile,packet),undefined)
+      assert.equal(JSON.stringify(incoming),before)
+      await assert.rejects(current.source.read(subjects[0]!.session,a.artifact.locatorId,a.digest))
+      await assert.rejects(current.source.read(subjects[0]!.session,b.artifact.locatorId,b.digest),
+        "Missing A proof cannot be replaced by B's valid proof")
+      assert.equal((await current.source.read(subjects[1]!.session,b.artifact.locatorId,b.digest)).scope.sessionID,subjects[1]!.session)
+      assert.equal((await current.source.currentScope(subjects[0]!.session)).assignmentId,subjects[0]!.credential,
+        "Unavailable source evidence does not globally revoke independent subject identity")
+      assert.deepEqual(await current.custody.scan("credential"),credentials)
+      assert.deepEqual(await current.custody.scan("session"),sessions)
+      assert.deepEqual(await fs.readFile(preserved),preservedBytes)
+      assert.equal((await current.custody.scan("native-source")).length,originalSources.length-1,
+        "Unknown rendered notice must not fabricate a source proof")
+    }
+    const rendered=await first.custody.scan("native-rendered-observation")
+    assert.ok(rendered.length>=1)
+    assert.ok(rendered.some(item=>item.raw.includes("future-plugin-notice")))
+    await fs.writeFile(path.join(area,"i2-report.json"),JSON.stringify({
+      freshRecoveries:2,affectedSourceHeld:true,unrelatedOriginalSourceReadable:true,
+      stalePositiveRejected:true,crossSubjectProofRejected:true,noticeRetainedWithoutProvenance:true,
+      credentialSessionOriginalsPreserved:true,preservedMissingArtifactDigest:hash(preservedBytes.toString()),
+      scope:"real HTTP/protected custody; deterministic authority/native-context ports; no installed composition"},null,2))
+  }finally{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()))}
+})
+
 test("MOCK worker recovery returns current safe access, not the pre-read authority snapshot",async()=>{
   const hash=(s:string)=>createHash("sha256").update(s).digest("hex")
   const memoryKey={id:"memory"},report="retained report"
@@ -125,6 +224,66 @@ test("REAL scoped HTTP/custody with MOCK Effect-native source: exact cut, pendin
     assert.equal(captured.proof.renderedRequestDigest, createHash("sha256").update(contextJSON({
       system: captured.artifact.system, prompt: captured.artifact.prompt })).digest("hex"))
     assert.equal((await source.read("ses_source", captured.artifact.locatorId, captured.digest)).scope.assignmentId, id)
+    const ordinary={...event,system:[{type:"text",text:"ACTUAL MOCK ordinary context, not an extraction request"}]}
+    const encode=Schema.encodeSync(SessionMessage.Info as unknown as Schema.Codec<unknown, unknown>)
+    const nativeClient={session:{context:async()=>observations.map(message=>encode(message)),instructions:{entry:{list:async()=>entries}}}}
+    const observed=await source.captureContext(nativeClient as never,ordinary as never,profile,contextJSON(entries))
+    assert.deepEqual(observed.proof.nativeMessages,captured.proof.nativeMessages)
+    assert.equal(observed.artifact.system,JSON.stringify(ordinary.system))
+    assert.equal(observed.artifact.prompt,JSON.stringify(ordinary.messages))
+    assert.equal(observed.artifact.pendingNativeMessages[0]!.messageId,"msg_late")
+    assert.match(observed.artifact.nativeMessages[0]!.rawJSON,/"nativeFloat":1.25/)
+    const sourceCount=(await custody.scan("native-source")).length
+    await assert.rejects(source.captureContext(nativeClient as never,{...ordinary,messages:[{id:"msg_missing"}]} as never,profile,contextJSON(entries)))
+    await assert.rejects(source.captureContext(nativeClient as never,ordinary as never,profile,"wrong packet"))
+    assert.equal((await custody.scan("native-source")).length,sourceCount,"No fabricated source proof after a failed observation")
+    const reminder={role:"user",content:[{type:"text",text:"MOCK native Plan reminder"}]}
+    const supplemented={...ordinary,messages:[reminder,...ordinary.messages]}
+    const supplementCut=await source.captureContext(nativeClient as never,supplemented as never,profile,contextJSON(entries))
+    assert.equal(supplementCut.artifact.prompt,JSON.stringify(supplemented.messages))
+    assert.deepEqual(supplementCut.proof.nativeMessages,observed.proof.nativeMessages)
+    assert.notEqual(supplementCut.proof.renderedRequestDigest,observed.proof.renderedRequestDigest)
+    await assert.rejects(source.captureContext(nativeClient as never,{...ordinary,messages:[reminder]} as never,profile,contextJSON(entries)))
+    await assert.rejects(source.captureContext(nativeClient as never,{...ordinary,messages:[
+      {...reminder,unobservedAuthority:true},...ordinary.messages]} as never,profile,contextJSON(entries)))
+    // Incoming harness/plugin context is not a Writhelm admission request. Preserve arbitrary
+    // safe rendered shapes without claiming ledger provenance or mutating the event.
+    const beforeUnattributed=(await custody.scan("native-source")).length
+    for(const external of [
+      {role:"system",content:[{type:"text",text:"Today's date is now: Sat Nov 28 2026"}]},
+      {role:"user",content:"instruction update",metadata:{notice:"instructions",instructionSources:["core/date"]}},
+      {role:"assistant",content:[{type:"future-plugin-part",text:"external context"}]},
+      {...reminder,unobservedAuthority:true}
+    ]){
+      const incoming={...ordinary,messages:[external,...ordinary.messages]}
+      const original=JSON.stringify(incoming)
+      assert.equal(await source.observeContext(nativeClient as never,incoming as never,profile,contextJSON(entries)),undefined)
+      assert.equal(JSON.stringify(incoming),original,"External context passes unchanged")
+    }
+    assert.equal((await custody.scan("native-source")).length,beforeUnattributed,"No fabricated positive source proof")
+    const unattributed=await custody.scan("native-rendered-observation")
+    assert.ok(unattributed.length>=4,"Actual rendered bytes survive separately from canonical source proofs")
+    await assert.rejects(source.observeContext(nativeClient as never,ordinary as never,profile,"wrong packet"),
+      "Packet mismatch is not downgraded to a provenance hold")
+    await assert.rejects(source.observeContext(nativeClient as never,{...ordinary,messages:[
+      {role:"system",content:"unsafe",authorization:"private"},...ordinary.messages]} as never,profile,contextJSON(entries)),
+      "Secret-bearing metadata remains a separate refusal")
+    const restoredObservation=await source.observeContext(nativeClient as never,ordinary as never,profile,contextJSON(entries))
+    assert.ok(restoredObservation,"A later attributable turn can obtain a fresh proof")
+    const originalObservations=observations
+    const toolMessage=decode({id:"msg_tool",type:"assistant",time:{created:2,completed:3},agent:"build",
+      model:{providerID:"MOCK",id:"no-live-model"},content:[{type:"tool",id:"call_observed",name:"read",
+        executed:true,state:{status:"completed",input:{path:"bounded.txt"},content:[{type:"text",text:"bounded actual output"}]},
+        time:{created:2,ran:2,completed:3}}],cost:0,tokens:{input:1,output:1,reasoning:0,cache:{read:0,write:0}}})
+    observations=[originalObservations[0]!,toolMessage]
+    const expanded={...ordinary,messages:[{id:"msg_first",role:"user",content:[]},{id:"msg_tool",role:"assistant",content:[]},
+      {role:"tool",content:[{type:"tool-result",id:"call_observed",name:"read",result:{type:"text",value:"bounded actual output"}}]}]}
+    const expandedCut=await source.captureContext(nativeClient as never,expanded as never,profile,contextJSON(entries))
+    assert.deepEqual(expandedCut.proof.nativeMessages.map(item=>item.messageId),["msg_first","msg_tool"])
+    await assert.rejects(source.captureContext(nativeClient as never,{...expanded,messages:[{role:"user",content:[]}]} as never,profile,contextJSON(entries)))
+    await assert.rejects(source.captureContext(nativeClient as never,{...expanded,messages:[{role:"tool",
+      content:[{type:"tool-result",id:"call_missing",name:"read"}]}]} as never,profile,contextJSON(entries)))
+    observations=originalObservations
     // Explicit MOCK native generation: the production helper composes the actual Effect APIs,
     // while this fixture drives their hooks and cancellation without any model/provider request.
     const hooks = new Map<string, (event: any) => Effect.Effect<void, unknown>>()

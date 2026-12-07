@@ -24,14 +24,20 @@ export class NativePlannerWait {
   private failure:string|undefined
   private guard:((state:PlannerNativeState)=>boolean)|undefined
   constructor(private readonly store:Store,private readonly scope:OwnerOrderScope,private readonly directory:string,
-    private readonly nativeState:()=>Promise<PlannerNativeState>,private readonly roles:NativeRoleContinuation){}
+    private readonly nativeState:()=>Promise<PlannerNativeState>,private readonly roles:NativeRoleContinuation,
+    private readonly pendingIncidents?:()=>Promise<boolean>){}
   get lastFailure(){return this.failure}
   async afterIdle(sessionID:string){
-    if(this.closed||sessionID!==this.scope.sessionID||this.roles.state(sessionID)!=="external-wait")return
+    if(this.closed||sessionID!==this.scope.sessionID||
+      (!["external-wait","admission-held","stalled","dispatch-unknown"].includes(this.roles.state(sessionID)??"")&&
+        !(this.pendingIncidents&&this.roles.state(sessionID)==="finished")))return
     const state=await this.nativeState()
     if(this.closed||state.id!==sessionID||state.directory!==this.directory||state.archived||state.reverted||
       !Number.isSafeInteger(state.busy)||state.busy!<0||!state.binding)nativeUnavailable()
-    const raw=contextJSON({formatVersion:1,scope:this.scope,directory:this.directory,busy:state.busy,binding:state.binding})
+    const raw=contextJSON({formatVersion:1,scope:this.scope,directory:this.directory,busy:state.busy,binding:state.binding,
+      ...(this.roles.state(sessionID)==="admission-held"?{purpose:"admission-recheck"}:
+        ["stalled","dispatch-unknown"].includes(this.roles.state(sessionID)??"")?{purpose:"progress-watch"}:
+        this.roles.state(sessionID)!=="external-wait"?{purpose:"incident-watch"}:{})})
     await this.store.retain("planner-wait",raw,raw)
   }
   /** Called from the common role observer on every refresh, including immediately before native
@@ -67,12 +73,16 @@ export class NativePlannerWait {
       if(!matching(state)||["failed","interrupted"].includes(state.outcome??"")){
         await this.store.retain("planner-wait-retired",row.keyDigest,"native-wait-held-or-obsolete");continue
       }
-      if(!allowed(state))continue // successful pre-idle may not yet be a terminal transition
+       if(!allowed(state))continue // successful pre-idle may not yet be a terminal transition
+        if(anchor.purpose!==undefined&&!["incident-watch","admission-recheck","progress-watch"].includes(anchor.purpose))nativeUnavailable()
+       if(anchor.purpose==="incident-watch"&&(!this.pendingIncidents||!await this.pendingIncidents()))continue
       this.guard=allowed
       try{
         await this.roles.idle({sessionID:this.scope.sessionID,background:[]})
         const status=this.roles.state(this.scope.sessionID)
-        if(status!=="external-wait")await this.store.retain("planner-wait-retired",row.keyDigest,"native-wait-observed")
+         if(!["external-wait","admission-held","dispatch-unknown"].includes(status??"")&&
+           !(anchor.purpose==="progress-watch"&&status==="stalled"))
+           await this.store.retain("planner-wait-retired",row.keyDigest,"native-wait-observed")
       }finally{this.guard=undefined}
     }
   }

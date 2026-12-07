@@ -111,10 +111,30 @@ export class ModelKnowledge {
         disposition:change.disposition,explanation:change.explanation}
     })}
     const requestId=identity("approval-request")
+    const requireReady=original===undefined||exactJSON(original,nativeUnavailable).payload.requireReady===true
     const command=contextJSON({formatVersion:1,projectId:channel.projectID,requestKey:identity("review-command"),
-      operation:"submit_review",payload:{requestId,draft}},2*1024*1024)
+      operation:"submit_review",payload:{requestId,draft,...(requireReady?{requireReady:true}:{})}},2*1024*1024)
     if(original!==undefined&&original!==command)throw new Error("Original review input conflict; preserve the original command and intent.")
-    return {content:await send(command),metadata:{writhelmRequestId:requestId}}
+    const content=await send(command)
+    let rejection:string|undefined
+    try{
+      const result=exactJSON(content,nativeUnavailable)
+      if(result.kind==="settled"&&result.outcome?.kind==="rejected")rejection=result.outcome.code
+    }catch{/* Successful delivery may append non-canonical presentation diagnostics. */}
+    if(rejection){
+      const repairs:Record<string,string>={
+        UNAPPROVED_INPUT:"Include each unapproved required context/dependency as an explicit decision item with a complete presentation, or select its already-approved exact version. Never omit a required dependency.",
+        MISSING_CONTEXT:"Include the exact normative revision context; if unapproved it also needs its own explicit decision item and presentation.",
+        INCOMPLETE_PACKET:"Resolve the declared information gaps through authorized planning or the genuine owner decision. Do not simply erase them.",
+        STALE_SUBJECT:"Read the exact current approved subject and reconcile before/target. Changed authored inputs require a new intent, not altered bytes under this original key.",
+        BLOCKED_INPUT:"Inspect the blocked/withdrawn exact source and obtain an authorized replacement; do not waive the block."
+      }
+      return {content:content+"\n\nReview preparation rejected before any new request was published: "+rejection+
+        ". "+(repairs[rejection]??"Correct the exact reported input/authority problem before requesting owner review.")+
+        " The rejection receipt and original command remain retained. Never retry changed input under the same intent or claim owner approval.",
+        metadata:{writhelmRequestId:requestId,writhelmReviewPublished:false}}
+    }
+    return {content,metadata:{writhelmRequestId:requestId}}
   }
   private async legacyReview(input:any,channel:BoundWorkChannel,sessionID:string,signal:AbortSignal,send:Send){
     validateModelContract(operationSchema("authoring","request_review"),input)

@@ -26,6 +26,8 @@ import { exactJSON } from "../src/strict-json.js"
 import { contextJSON } from "../src/native-context-codec.js"
 import { ModelReads } from "../src/model-read.js"
 import {ReviewDisplayCustody} from "../src/review-display-custody.js"
+import {PlannerIncidents} from "../src/planner-incidents.js"
+import {approvalReference} from "../src/link.js"
 
 let text="";for await(const chunk of process.stdin)text+=chunk
 const input=JSON.parse(text) as {root:string;work:string;sessionID:string;controllerId:string;projectId:string;requestId:string;
@@ -65,7 +67,11 @@ let dispose=()=>{},disposeGUI=()=>{},closeMain=async()=>{}
 try{
   await governor.selected(input.sessionID,true)
   const actual={sessionID:input.sessionID,messageID:"msg_approval_test",id:"call_approval_test",signal:new AbortController().signal}
-  const created=await tools.get("writhelm_knowledge_command").execute({json:input.requestJSON},actual)
+  // Explicit legacy service fixture, not a model-authoring bypass. New model reviews use the
+  // ready-only typed helper exercised below; old unprepared packets remain readable/recoverable.
+  const initial=exactJSON(await channel.send("commands",input.requestJSON,actual.signal),()=>{throw Error("invalid fixture creation")})
+  assert.equal(initial.outcome?.kind,"success")
+  const created=await tools.get("writhelm_open_approval").execute({requestId:input.requestId},actual)
   assert.match(created.content,/Native approval panel: preparation-error/)
   assert.equal(await delivery.current(session.id,input.projectId),undefined,"Unprepared view is not delivered to the owner")
   const preparedRequest=exactJSON(await channel.send("reads",contextJSON({formatVersion:1,projectId:input.projectId,
@@ -98,6 +104,21 @@ try{
   // A retained real delivery, however, must still expose missing enrollment as an error.
   const fresh={...session,id:"ses_fresh_approval_poll",key:"sidecar\nses_fresh_approval_poll"}
   const presentation=[...provided.values()].find(value=>typeof value.requested==="function")
+  const incidentBridge=[...provided.values()].find(value=>typeof value.report==="function")
+  // Real IPC decodes into the receiving realm. Do not pass host-prototype objects directly to
+  // sandboxed native-main and weaken the strict context codec to accommodate this fixture.
+  const incidentWire=(value:unknown)=>runInNewContext("JSON.parse("+JSON.stringify(JSON.stringify(value))+")",sandbox)
+  const diagnostic={session,stage:"approval-render",code:"UNAVAILABLE",reference:approvalReference(ref)}
+  const reportedIncident=await incidentBridge.report(incidentWire(diagnostic),caller)
+  assert.equal(reportedIncident.ok,true,"incident custody refused: "+reportedIncident.code+" "+reportedIncident.pageJSON)
+  assert.equal((await incidentBridge.report(incidentWire(diagnostic),caller)).ok,true)
+  const incidentFiles=new LinuxNativeCustody(path.join(input.root,"planner-incidents"),[input.work])
+  await incidentFiles.initialize()
+  const incidentQueue=new PlannerIncidents(incidentFiles)
+  const incidentScope={storeId:profile.storeId,projectId:input.projectId,controllerId:input.controllerId,sessionID:session.id}
+  assert.equal((await incidentQueue.pending(incidentScope)).length,1)
+  assert.equal((await incidentQueue.pending({...incidentScope,sessionID:"ses_unrelated"})).length,0)
+  assert.equal((await incidentBridge.report(incidentWire({...diagnostic,session:{...session,key:"sidecar\nses_unrelated"}}),caller)).ok,false)
   const idle=await presentation.requested({session:fresh,language:"en"},caller)
   assert.equal(idle.ok,true);assert.equal(idle.pageJSON,"")
   await assert.rejects(import("node:fs/promises").then(fs=>fs.stat(approvalClientDirectory(input.root,fresh.id))))
@@ -107,10 +128,19 @@ try{
   let ownerBundleRaw="",loaded=false,answerResult:undefined|{code:string;pending:boolean},answerRaw:any
   let displayLanguage="en"
   const mounted={...session,server:{id:"sidecar"},project:{worktree:input.work}}
+  const guiIncidents=new Map<string,{pending:{stage:string;code:string}[]}>()
+  const guiLinks=new Map<string,{reference:string}>()
   createRoot(d=>{
     disposeGUI=d
     definition.setup({app:{platform:"desktop",version:"2.2.5"},id:"writhelm-opencode",
       locale:{locale:()=>displayLanguage},
+      stores:{reviewLink:(s:any)=>({
+        get value(){return guiLinks.get(s.key)??{reference:""}},
+        set(value:{reference:string}){guiLinks.set(s.key,value)},
+      }),incidents:(s:any)=>({
+        get value(){return guiIncidents.get(s.key)??{pending:[]}},
+        set(value:{pending:{stage:string;code:string}[]}){guiIncidents.set(s.key,value)},
+      })},
       sessions:{current:()=>mounted},add:(token:any,item:any)=>{if(token===sdk.Panel)panels.push(item)},
       main:(token:any)=>new Proxy({},{get:(_target,method)=>{
           if(method==="state")return()=>undefined

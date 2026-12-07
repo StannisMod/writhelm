@@ -266,7 +266,8 @@ internal class NamespaceValidator(val header: JsonValue,val validate: (StoreSnap
 internal class StorePorts(namespaces: Map<String,NamespaceValidator>,
     val validateTransition: (StoreSnapshot,StoreCommand,AuthenticatedActor,Evaluation)->Unit,
     val validateHistoricalReceipt: (StoreSnapshot,Receipt)->Unit,
-    val fileRead: (String)->Unit={ },val h1: H1PublicationBindings?=null) {
+    val fileRead: (String)->Unit={ },val h1: H1PublicationBindings?=null,
+    val validateReceiptReferences:(StoreSnapshot,Receipt)->Unit={_,_->}) {
     val namespaces: Map<String,NamespaceValidator> = Collections.unmodifiableMap(LinkedHashMap(namespaces))
     init { integrity(namespaces.keys.all { it in if(h1==null)setOf("auth","policy") else setOf("auth","policy","work") }) }
 }

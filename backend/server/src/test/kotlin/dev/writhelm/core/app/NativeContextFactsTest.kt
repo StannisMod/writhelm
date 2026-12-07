@@ -29,6 +29,15 @@ class NativeContextFactsTest {
             "nativeMessages" to JArray(listOf(obj("messageId" to str("msg_native"),"digest" to digest(messageDigest)))))
         var proof: JsonValue?=retained
         val observer=NativeContextFacts(UnavailableH1RuntimeFacts,NativeSourceProofControl { proof },"a".repeat(64))
+        val probeData=WSourceCuts(f.task,subject,f.intended.nativeHostId,f.intended.nativeSessionId,f.profile,1,
+            requestDigest,packetDigest,locator,listOf(WSourceCutsNativeMessagesItem("msg_native",messageDigest)),emptyList(),emptyList())
+        val probe=WorkCommand(id(50301),project,CRecordSourceCutOperation(CRecordSourceCut(WorkKey.Id(project,id(50302)),probeData,emptyList())))
+        proof=JObject(retained.entries+("modelJSON" to str("""{"providerID":"synthetic","id":"no-call","variant":"default"}""")))
+        assertTrue(locator in observer.capture(f.base,probe).facts.sourceCuts,
+            "Pinned native persists an omitted profile variant as explicit default; original proof bytes stay unchanged")
+        proof=JObject(retained.entries+("modelJSON" to str("""{"providerID":"synthetic","id":"no-call","variant":"another-variant"}""")))
+        assertFalse(locator in observer.capture(f.base,probe).facts.sourceCuts)
+        proof=retained
         H1Application.initialize(directory(),storeId,H1Genesis(f.base.core,f.base.authority.records(),f.base.work),H1Options(observer)).use { app ->
             var sequence=50310
             fun publish(packet: Digest=packetDigest): CommandResult.Settled {

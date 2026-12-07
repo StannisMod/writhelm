@@ -38,3 +38,13 @@ test("unknown selectors and credential-bearing environment refuse before native 
     .run({...request,command:["project-check-v1","test"]},base,new AbortController().signal))
   assert.equal(authorizations,0)
 })
+test("protected profile refuses out-of-runner bounds at preparation rather than losing a later execution outcome",()=>{
+  for(const timeoutMillis of [0,120001,300000,1.5]){
+    assert.throws(()=>decodeProjectCheckProfile(JSON.stringify({...profile,checks:[{...profile.checks[0]!,timeoutMillis}]})))
+  }
+  for(const outputBytes of [0,524289,1.5]){
+    assert.throws(()=>decodeProjectCheckProfile(JSON.stringify({...profile,checks:[{...profile.checks[0]!,outputBytes}]})))
+  }
+  assert.equal(decodeProjectCheckProfile(JSON.stringify({...profile,checks:[{...profile.checks[0]!,timeoutMillis:120000}]}))
+    .checks[0]!.timeoutMillis,120000)
+})

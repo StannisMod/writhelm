@@ -370,7 +370,8 @@ internal data class WVerificationPlans(
     val `criteria`: List<WCriterion>,
     val `gates`: List<WGate>,
     val `reason`: String,
-    val `authorizedChanges`: List<KnowledgeReference>
+    val `authorizedChanges`: List<KnowledgeReference>,
+    val lineage: WReviewGateLineage? = null
 )
 
 internal data class WFinding(

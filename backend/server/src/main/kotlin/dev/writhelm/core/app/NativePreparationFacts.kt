@@ -452,8 +452,9 @@ internal fun receiverCreatePermissions(profileRecord:JsonValue,template:String?)
  * scope label or native status is accepted as authority. Current profile/enrollment/command policy
  * stays in ordinary H1 reduction. This produces no start, completion or writer-fencing fact. */
 internal class NativePreparationFacts(private val delegate:H1RuntimeFacts,private val native:NativePreparationProofControl,
-    private val epoch:String):H1RuntimeFacts {
-    init { require(epoch.matches(Regex("[0-9a-f]{64}"))) }
+    private val epoch:String,private val origin:Model2ControllerExecution?=null,private val originEpoch:String?=null):H1RuntimeFacts {
+    init { require(epoch.matches(Regex("[0-9a-f]{64}")) && (origin==null)==(originEpoch==null) &&
+        (originEpoch==null || originEpoch.matches(Regex("[0-9a-f]{64}")))) }
     private fun same(a:JsonValue,b:JsonValue)=StrictJson.encode(a,2*1024*1024).contentEquals(StrictJson.encode(b,2*1024*1024))
     override fun capture(state:H1BoundState,command:WorkCommand):H1ObservedFacts {
         val original=delegate.capture(state,command)
@@ -466,13 +467,26 @@ internal class NativePreparationFacts(private val delegate:H1RuntimeFacts,privat
         val work=state.work.getValue(project);val a=work.assignment(bind.assignmentId)
         if(a.executionGeneration!=0L)return null // later generations need their explicit rebind/recovery producer
         val raw=native.preparationProof(bind.assignmentId,a.executionGeneration) ?: return null
-        val frame=raw.fields("formatVersion","preparationJSON","snapshotJSON","contextCount","inboxCount","nativeRunning","nativeJSON")
-        workRequire(frame.getValue("formatVersion").long()==1L && frame.getValue("contextCount").long()==0L &&
+        val version=(raw as? JObject)?.entries?.get("formatVersion")?.long()
+        val frame=raw.fields("formatVersion","preparationJSON","snapshotJSON","contextCount","inboxCount","nativeRunning","nativeJSON",
+            *(if(version==2L)arrayOf("protocolJSON")else emptyArray()))
+        workRequire(version==(if(origin==null)1L else 2L) && frame.getValue("contextCount").long()==0L &&
             frame.getValue("inboxCount").long()==0L && frame.getValue("nativeRunning")==JBoolean(false),WorkProblem.INVALID_BINDING)
         val job=StrictJson.decode(frame.getValue("preparationJSON").string().toByteArray(),JsonLimits(bytes=2*1024*1024,stringBytes=1024*1024))
             .fields("formatVersion","assignmentId","generation","intentId","workspaceId","intendedExecution","taskJSON","profileJSON",
                 "baseJSON","snapshotJSON","artifactLocatorId","epoch","directory","agent","model")
         val subject=WAssignmentSubject(bind.assignmentId,0)
+        if(origin!=null){
+            val p=StrictJson.decode(frame.getValue("protocolJSON").string().toByteArray())
+                .fields("formatVersion","kind","preparationDigest","originHostId","originSessionID","originEpoch","workerHostId","workerEpoch")
+            workRequire(p.getValue("formatVersion").long()==2L && p.getValue("kind").string()=="split-host-passive-v2" &&
+                digest(p.getValue("preparationDigest"))==Digest.of(frame.getValue("preparationJSON").string().toByteArray()) &&
+                origin.controllerId==a.intendedExecution.controllerId && origin.nativeHostId!=a.intendedExecution.nativeHostId &&
+                uuid(p.getValue("originHostId"))==origin.nativeHostId &&
+                p.getValue("originSessionID").string()==origin.nativeSessionId && p.getValue("originEpoch").string()==originEpoch &&
+                uuid(p.getValue("workerHostId"))==a.intendedExecution.nativeHostId &&
+                p.getValue("workerEpoch").string()==epoch && job.getValue("epoch").string()==epoch,WorkProblem.INVALID_BINDING)
+        }
         workRequire(job.getValue("formatVersion").long()==1L && uuid(job.getValue("assignmentId"))==bind.assignmentId && job.getValue("generation").string()=="0" &&
             uuid(job.getValue("intentId"))==bind.intentId && a.currentIntent==WorkKey.Id(project,bind.intentId) &&
             uuid(job.getValue("workspaceId"))==a.workspaceId && job.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) &&

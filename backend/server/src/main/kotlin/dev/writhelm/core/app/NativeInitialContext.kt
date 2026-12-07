@@ -31,7 +31,20 @@ internal object NativeInitialContext {
     fun read(state:H1BoundState,key:PresentedCredential,project:UUID,controller:UUID,host:UUID,subject:WAssignmentSubject,
         binding:WorkReference,intentId:UUID,safety:NativeRuntimeSafety,reviewTickets:CandidateReviewTicketIssuer?=null):JsonValue {
         val actor=state.authority.authenticate(key,project) ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
-        if(actor.scope!=CredentialScope.Controller(controller)||!state.authority.allows(actor,project,Capability.READ))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        if(!state.authority.allows(actor,project,Capability.READ))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        // Packet delivery is not controller launch authority. The service renders the same full
+        // mandatory packet for its exact assigned recipient, including before ACTIVE. Keep the
+        // manager/dispatch decision in status(); an assignment read never becomes a start permit.
+        when(val scope=actor.scope) {
+            is CredentialScope.Controller -> if(scope.controllerId!=controller)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+            is CredentialScope.Assignment -> {
+                val delegated=state.authority.delegations[scope.delegationId]?.binding
+                    ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+                if(delegated.controllerId!=controller || delegated.assignmentId!=subject.assignmentId ||
+                    delegated.executionGeneration!=subject.generation)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+            }
+            else -> throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        }
         val status=NativeRuntimeAccess(controller,host).status(state,key,project,subject,binding,null,safety) as JObject
         val work=state.work.getValue(project);val a=work.assignment(subject.assignmentId)
         workRequire(a.state !in setOf("completed","replaced"),WorkProblem.INVALID_TRANSITION)

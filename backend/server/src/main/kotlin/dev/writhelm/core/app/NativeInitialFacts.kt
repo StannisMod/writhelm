@@ -26,14 +26,41 @@ internal class NativeInitialFacts(private val delegate:H1RuntimeFacts,private va
         val intent=(work.record(WorkFamily.NATIVE_INTENTS,WorkKey.Id(project,operation.intentId)).payload as WNativeIntentsPayload).value
         if(intent.operation!="start"||a.binding==null||a.currentIntent!=WorkKey.Id(project,operation.intentId))return null
         val raw=native.initialProof(operation.intentId) ?: return null
-        val p=raw.fields("formatVersion","envelopeJSON","envelopeDigest","packetDigest","epoch","heldJSON")
-        workRequire(p.getValue("formatVersion").long()==1L &&
+        val version=(raw as? JObject)?.entries?.get("formatVersion")?.long()
+        val p=raw.fields("formatVersion","envelopeJSON","envelopeDigest","packetDigest","epoch","heldJSON",
+            *(if(version==2L)arrayOf("protocolJSON","armingJSON","armingConfirmedJSON")else emptyArray()))
+        workRequire(version in setOf(1L,2L) &&
             p.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) && p.getValue("heldJSON")!==JNull,WorkProblem.INVALID_BINDING)
         val envelope=NativeInitialContext.envelope(state,project,subject,a.binding,operation.intentId)
         val bytes=StrictJson.encode(envelope)
         workRequire(p.getValue("envelopeJSON").string()==bytes.decodeToString() && digest(p.getValue("envelopeDigest"))==Digest.of(bytes),WorkProblem.DIGEST_MISMATCH)
         val instructions=JArray(NativeAssignmentPacket.render(state,project,subject,reviewTickets).map { obj("key" to str(it.first),"value" to str(it.second)) })
         workRequire(digest(p.getValue("packetDigest"))==Digest.of(StrictJson.encode(instructions,2*1024*1024)),WorkProblem.DIGEST_MISMATCH)
+        if(version==2L){
+            val protocol=StrictJson.decode(p.getValue("protocolJSON").string().toByteArray())
+                .fields("formatVersion","digest","packetDigest","epoch")
+            workRequire(protocol.getValue("formatVersion").long()==2L&&
+                protocol.getValue("digest")==p.getValue("envelopeDigest")&&protocol.getValue("packetDigest")==p.getValue("packetDigest")&&
+                protocol.getValue("epoch")==p.getValue("epoch"),WorkProblem.INVALID_BINDING)
+            val arming=p.getValue("armingJSON").string()
+            workRequire(p.getValue("armingConfirmedJSON").string()==arming,WorkProblem.INVALID_BINDING)
+            val target=StrictJson.decode(arming.toByteArray()).fields("formatVersion","digest","packetDigest","sessionID","permissionsJSON")
+            val binding=work.binding(subject)
+            val profile=(work.record(WorkFamily.PROFILES,binding.profile).payload as WProfilesPayload).value
+            val actions=mapOf("read" to "read","glob" to "glob","grep" to "grep","shell" to "shell","edit" to "edit",
+                "write" to "edit","patch" to "edit","execute" to "execute","question" to "question","subagent" to "subagent",
+                "external_directory" to "external_directory")
+            fun rule(action:String,effect:String)=obj("action" to str(action),"resource" to str("*"),"effect" to str(effect))
+            val permissions=listOf(rule("*","deny"))+profile.permissions.map {
+                workRequire(it.scope in setOf("workspace","*"),WorkProblem.INVALID_BINDING)
+                rule(actions[it.tool] ?: throw WorkFault(WorkProblem.INVALID_BINDING),it.action)
+            }+listOf("writhelm_work_contract","writhelm_work_read","writhelm_work_command","writhelm_schema").map {rule(it,"allow")}+
+                listOf(rule("external_directory","deny"),rule("subagent","deny"))+
+                if(a.intendedExecution.template=="reviewer-v1")listOf("edit","shell","execute").map {rule(it,"deny")}else emptyList()
+            workRequire(target.getValue("formatVersion").long()==2L&&target.getValue("digest")==p.getValue("envelopeDigest")&&
+                target.getValue("packetDigest")==p.getValue("packetDigest")&&target.getValue("sessionID").string()==binding.execution.nativeSessionId&&
+                target.getValue("permissionsJSON").string()==StrictJson.encode(JArray(permissions)).decodeToString(),WorkProblem.INVALID_BINDING)
+        }
         val held=StrictJson.decode(p.getValue("heldJSON").string().toByteArray()).fields("digest","messageId","sessionID")
         val e=(envelope as JObject).entries
         workRequire(held.getValue("digest")==p.getValue("envelopeDigest") && held.getValue("messageId")==e.getValue("messageId") &&

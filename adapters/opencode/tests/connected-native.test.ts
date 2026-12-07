@@ -22,6 +22,7 @@ function fixture(reviewer=false) {
   let instructions = [...envelope.instructions], puts = 0
   let forbidAuthorityReads = false
   const pauses = new Set<string>()
+  let afterPauseClaim:undefined|(()=>Promise<void>)
   let nextCurrent: { enter: () => void; wait: Promise<void> } | undefined
   let observed!: () => void
   const boundary = new Promise<void>(resolve => { observed = resolve })
@@ -40,7 +41,7 @@ function fixture(reviewer=false) {
     claimPauseDispatch: async (_key, _digest, intent) => {
       assert.equal(state, "held"); assert.equal(intent, "exact-pause-intent")
       if (pauses.has(intent)) return false
-      pauses.add(intent); return true
+      pauses.add(intent);await afterPauseClaim?.();return true
     },
     absentAndQuiescent: async () => qualifiedAbsent,
   }
@@ -76,6 +77,7 @@ function fixture(reviewer=false) {
   return { adapter, envelope, hooks, boundary, observations, get wakes() { return wakes },
     freshAdapter() { return new ConnectedNativeAdapter(ctx, client, bridge, "host") },
     get pauseClaims() { return pauses.size },
+    afterPauseClaim(run:()=>Promise<void>){afterPauseClaim=run},
     get retainedReads() { return retainedReads },
     get interrupts() { return interrupts },
     get waits(){return waits},
@@ -154,6 +156,30 @@ test("MOCK released ACTIVE rehold precedes exact pause; lost interrupt reply can
   assert.ok(f.observations.some(v => v.includes("pause-outcome-unknown")))
   await assert.rejects(f.adapter.release("k"), /canonical active/)
   await f.adapter.close()
+})
+test("MOCK pause claim is not proof of native invocation; original unknown witness distinguishes caught failure",async()=>{
+  for(const beforeCall of [true,false]){
+    const f=fixture();await f.adapter.register();f.active()
+    const rawJSON='{"kind":"binding"}'
+    const target={key:"binding-target",rawJSON,digest:createHash("sha256").update(rawJSON).digest("hex"),
+      bindingJSON:f.envelope.bindingJSON,hostID:"host",sessionID:"ses_mock"}
+    await f.adapter.reholdBinding(target);f.revoke()
+    if(beforeCall)f.afterPauseClaim(()=>f.adapter.close())
+    if(beforeCall)await assert.rejects(f.adapter.pauseBinding(target,"exact-pause-intent"))
+    else await f.adapter.pauseBinding(target,"exact-pause-intent")
+    assert.equal(f.pauseClaims,1)
+    assert.equal(f.interrupts,beforeCall?0:1)
+    assert.equal(f.observations.some(raw=>JSON.parse(raw).kind==="binding-pause-outcome-unknown"),!beforeCall)
+    assert.equal(await f.adapter.cooperativePauseHeld(target,"exact-pause-intent"),false)
+    for(let recovery=0;recovery<2;recovery++){
+      const fresh=f.freshAdapter()
+      await fresh.reholdBinding(target)
+      await fresh.pauseBinding(target,"exact-pause-intent")
+      assert.equal(f.interrupts,beforeCall?0:1,"An existing claim never authorizes replay")
+      assert.equal(await fresh.cooperativePauseHeld(target,"exact-pause-intent"),false)
+      await fresh.close()
+    }
+  }
 })
 test("MOCK cooperative pause requires original interrupt and completed native wait; restart cannot adopt a stale witness",async()=>{
   for(const mode of ["confirmed","wait-unknown"] as const){

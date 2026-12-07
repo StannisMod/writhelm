@@ -75,8 +75,12 @@ internal fun WorkState.acceptanceChecks(v: WAcceptances,plan: WVerificationPlans
     plan.gates.filter { it.stage=="acceptance" }.forEach { gate ->
         workRequire(gate.id !in applicable.heldGateIds,WorkProblem.BLOCKED_INPUT)
         val clauses=(terms.criteria+plan.criteria).filter { it.id in gate.criterionIds }.flatMap { it.clauses }.distinct()
-        val checked=evidence.any { e ->e.boundary==gate.boundary && e.clauseCases.isNotEmpty() && clauses.all { c ->e.clauseCases.any { it.clause==c } } }
-        workRequire(checked && (!gate.independent || reports.any { gate.id in it.second.gateIds }),WorkProblem.BLOCKED_INPUT)
+        val checked=evidence.any { e ->evidenceCoversContractGate(e,clauses,gate,ContractVerificationProcedure.marker in terms.constraints) }
+        workRequire(checked && (!gate.independent || reports.any {
+            val reportPlan=(record(WorkFamily.VERIFICATION_PLANS,it.second.plan).payload as WVerificationPlansPayload).value
+            (reportPlan.lineage==null && gate.id in it.second.gateIds) ||
+                inheritedGateCovered(v.result,v.verificationPlan,gate,it.second)
+        }),WorkProblem.BLOCKED_INPUT)
     }
     reports.forEach { (reference,report) ->report.findings.filter { it.blocking &&
         (it.affectedResultIds.isEmpty() || (v.result.identity.key as WorkKey.Id).id in it.affectedResultIds) }.forEach { finding ->

@@ -57,6 +57,9 @@ internal fun definitiveReservationRefusal(snapshot:StoreSnapshot,storeId:UUID,pr
  * synchronized execution/read and finally cleanup prevent credential sharing across callers. */
 internal class H1Application private constructor(private val storeId: UUID,private val options: H1Options): AutoCloseable {
     private lateinit var store: GitCommandStore
+    /** Trusted local diagnostic only; not a model/API command or recorded semantic assessment. */
+    @Synchronized internal fun auditHistory()=store.auditHistory()
+    @Synchronized internal fun verificationStatistics()=store.verificationStatistics
     private val cache=H1SnapshotCache(storeId,options.app.limits,options.workModelVersion)
     private val boundary=H1BoundaryValidator(cache)
     private val reduction=H1JointReduction()
@@ -277,7 +280,18 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             integrity(a.map { it.key.path }==b.map { it.key.path })
             a.zip(b).forEach { (x,y) -> val p=x.bytes();val q=y.bytes();integrity(if(p==null)q==null else q!=null && p.contentEquals(q)) }
             r.candidate=expected
-        },::historicalMetadata,options.app.fileRead,bindings)
+        },::historicalMetadata,options.app.fileRead,bindings,::receiptReferences)
+
+    /** Journal reference integrity without reconstructing historical authority or ACTIVE status. */
+    private fun receiptReferences(h:StoreSnapshot,r:Receipt){
+        val key=RecordKey("auth","credentials",uuid(r.authenticatedByCredentialId))
+        val credential=(Auth2RecordCodec(auth2History()).decode(h.file(key.path) ?: fail(StoreProblem.INTEGRITY),key.path)
+            as? Auth2Record.Key)?.value?.credential ?: fail(StoreProblem.INTEGRITY)
+        integrity(credential.storeId==storeId && credential.projectId==r.identity.projectId &&
+            credential.principalId==r.identity.principalId)
+        integrity(RecordKey("auth","principals",uuid(credential.principalId)).path in h.entries &&
+            RecordKey("auth","projects",uuid(credential.projectId)).path in h.entries)
+    }
 
     /** Meaningful old hook: original active canonical credential, principal/project and original
      * operation authority. Detailed after-record subject/actor checks are in the required H/C hook. */
@@ -504,7 +518,9 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         if(actor.scope!=CredentialScope.Controller(controller) || !state.authority.workAllows(actor,project,WorkPermission.TASK_PLAN) ||
             !state.authority.workAllows(actor,project,WorkPermission.TASK_DISPATCH))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
         val ticket=CandidateReviewTicketCodec().decode(raw.toByteArray(Charsets.UTF_8))
-        if(ticket.project!=project || ticket.controller!=controller || ticket.execution.nativeHostId!=host)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        // `host` authenticates the originating controller above. Reviewer host identity is
+        // independently fixed by its canonical assignment/binding and current native safety.
+        if(ticket.project!=project || ticket.controller!=controller)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
         validateCandidateReviewTicketState(state,ticket,options.nativeSafety)
         state.requireCurrentAssignmentInputs(project,ticket.assignment)
         val issuer=options.candidateReviewTickets(controller) ?: throw WorkFault(WorkProblem.NOT_READY)
@@ -512,6 +528,35 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         workRequire(bytes.contentEquals(CandidateReviewTicketCodec().encode(ticket)),WorkProblem.INVALID_BINDING)
         obj("formatVersion" to num(1),"kind" to str("candidate-review-ticket"),"ticketJSON" to str(bytes.toString(Charsets.UTF_8)),
             "ticketDigest" to digest(Digest.of(bytes)))
+    }
+    /** Attributed planner input, not an automatic compatibility verdict or publication side effect.
+     * Returned commands still require ordinary current-authority admission and original-key replay. */
+    @Synchronized internal fun nativeCandidateReviewInputPreparation(token:String,project:UUID,controller:UUID,host:UUID,
+        planRef:WorkReference,assemblyId:UUID,checkPlanId:UUID,rationale:String):JsonValue = capture(token) {state,key ->
+        NativeRuntimeAccess(controller,host).sourceIdentity(state,key,project)
+        val actor=state.authority.authenticate(key,project) ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        if(actor.scope!=CredentialScope.Controller(controller) || !state.authority.workAllows(actor,project,WorkPermission.TASK_PLAN) ||
+            !state.authority.workAllows(actor,project,WorkPermission.TASK_DISPATCH) ||
+            !state.authority.allows(actor,project,dev.writhelm.core.workflow.Capability.PLAN))
+            throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        val work=state.work.getValue(project)
+        val plan=(work.resolve(planRef).payload as? WDispatchPlanPayload)?.value ?: throw WorkFault(WorkProblem.INVALID_REFERENCE)
+        workRequire(plan.controllerId==controller,WorkProblem.INVALID_BINDING)
+        val issuer=options.candidateReviewTickets(controller) ?: throw WorkFault(WorkProblem.NOT_READY)
+        val evidence=issuer.preparationReceipts(project,assemblyId,checkPlanId,plan) ?: throw WorkFault(WorkProblem.NOT_READY)
+        nativeCandidateAssemblyPermit(token,project,controller,host,evidence.assemblyJSON)
+        val producers=candidateReviewProducers(work,planRef,evidence)
+        val task=composedReviewTask(work,planRef,evidence,checkPlanId)
+        val original=issuer.originalPreparationTask(project,assemblyId,checkPlanId,planRef)
+        workRequire(original==null || original==task,WorkProblem.BLOCKED_INPUT)
+        val proposal=composeCandidateReviewInputs(state,project,task,producers,rationale)
+        obj("formatVersion" to num(1),"kind" to str("candidate-review-inputs"),
+            "planRefJSON" to str(identityCodec.encodeReference(planRef).toString(Charsets.UTF_8)),
+            "assemblyId" to uuid(assemblyId),"checkPlanId" to uuid(checkPlanId),
+            "selectedJSON" to str(StrictJson.encode(JArray(evidence.selected.map {StrictJson.decode(identityCodec.encodeReference(it))})).toString(Charsets.UTF_8)),
+            "assessmentCommandJSON" to str(CommandCodec().encode(proposal.assessment).toString(Charsets.UTF_8)),
+            "knowledgeCommandJSON" to str(CommandCodec().encode(proposal.knowledgeManifest).toString(Charsets.UTF_8)),
+            "applicabilityCommandJSON" to str(WorkCodec(modelVersion=work.modelVersion).encodeCommand(proposal.applicability).toString(Charsets.UTF_8)))
     }
     @Synchronized internal fun nativeCandidateReviewPreparation(token:String,project:UUID,controller:UUID,host:UUID,
         planRef:WorkReference,assemblyId:UUID,checkPlanId:UUID):JsonValue = capture(token) {state,key ->
@@ -525,7 +570,8 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         val issuer=options.candidateReviewTickets(controller) ?: throw WorkFault(WorkProblem.NOT_READY)
         val evidence=issuer.preparationReceipts(project,assemblyId,checkPlanId,plan) ?: throw WorkFault(WorkProblem.NOT_READY)
         nativeCandidateAssemblyPermit(token,project,controller,host,evidence.assemblyJSON)
-        val proposal=automaticCandidateReviewPlan(work,planRef,evidence,checkPlanId)
+        val proposal=automaticCandidateReviewPlan(state,project,planRef,evidence,checkPlanId,
+            issuer.originalPreparationTask(project,assemblyId,checkPlanId,planRef))
         val codec=WorkCodec(modelVersion=work.modelVersion)
         val basis=obj("formatVersion" to num(1),"projectId" to uuid(project),"reviewId" to uuid(proposal.reviewId),"controllerId" to uuid(controller),
             "plan" to StrictJson.decode(identityCodec.encodeReference(planRef)),"assemblyId" to uuid(assemblyId),"candidate" to encodeWSnapshot(evidence.candidate),
@@ -543,7 +589,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             !state.authority.workAllows(actor,project,WorkPermission.TASK_DISPATCH))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
         val issuer=options.candidateReviewTickets(controller) ?: throw WorkFault(WorkProblem.NOT_READY)
         val ticket=issuer.retained(reviewId) ?: throw WorkFault(WorkProblem.NOT_READY)
-        workRequire(ticket.project==project && ticket.controller==controller && ticket.execution.nativeHostId==host &&
+        workRequire(ticket.project==project && ticket.controller==controller &&
             issuer.currentReceipts(state,ticket),WorkProblem.NOT_READY)
         val work=state.work.getValue(project)
         workRequire(report.identity.family==WorkFamily.VERIFICATION_REPORTS && report.identity.key.projectId==project,WorkProblem.INVALID_REFERENCE)
@@ -575,7 +621,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             !state.authority.workAllows(actor,project,WorkPermission.TASK_DISPATCH))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
         val issuer=options.candidateReviewTickets(controller) ?: throw WorkFault(WorkProblem.NOT_READY)
         val ticket=issuer.retained(reviewId) ?: throw WorkFault(WorkProblem.NOT_READY)
-        workRequire(ticket.project==project && ticket.controller==controller && ticket.execution.nativeHostId==host &&
+        workRequire(ticket.project==project && ticket.controller==controller &&
             issuer.currentReceipts(state,ticket),WorkProblem.NOT_READY)
         val work=state.work.getValue(project)
         val reports=work.records.values.filter { row ->
@@ -676,9 +722,13 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         val work=state.work.getValue(project)
         selected.map { ref ->
             val result=(work.resolve(ref).payload as? WResultsPayload)?.value ?: throw WorkFault(WorkProblem.INVALID_REFERENCE)
-            val task=work.task(result.task)
+            // Read-only observation of the exact already-published result. A task-creation probe
+            // cannot produce retention/diff facts and loses the producer's split-host identity.
+            // This command is never published or dispatched as a result submission.
             val probe=WorkCommand((ref.identity.key as WorkKey.Id).id,project,
-                CCreateTaskRevisionOperation(CCreateTaskRevision(result.task,task,null,emptyList())))
+                CSubmitResultOperation(CSubmitResult(ref.identity.key as WorkKey.Id,
+                    CSubmitResultData(result.task,result.assignment,result.manifest,result.artifacts,result.changes,
+                        result.claimedCriteria,result.evidence,result.retrospective,result.pending),emptyList())))
             val observed=options.runtime.capture(state,probe)
             workRequire(observed.basis==state.basis,WorkProblem.STALE_GENERATION)
             candidateInputs(work,listOf(ref),observed.facts).single()
@@ -780,7 +830,14 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         capture(token) { state,key -> NativePreparationContext.read(state,key,project,controller,host,subject,options.nativeSafety) }
     @Synchronized internal fun nativeInitialContext(token:String,project:UUID,controller:UUID,host:UUID,subject:WAssignmentSubject,binding:WorkReference,intent:UUID):JsonValue=
         capture(token) { state,key -> NativeInitialContext.read(state,key,project,controller,host,subject,binding,intent,options.nativeSafety,options.candidateReviewTickets(controller)) }
+    @Synchronized internal fun nativeAssignmentContext(token:String,project:UUID,controller:UUID,host:UUID):JsonValue=
+        capture(token) { state,key -> NativeAssignmentPacket.read(state,key,project,controller,host,options.candidateReviewTickets(controller)) }
     companion object {
+        internal fun reconcileReadOnlyStartup(directory:Path,storeId:UUID,options:H1Options,expectedHead:GitOid,
+            expectedWitness:ByteArray,admitWhileFenced:()->Unit){
+            val app=H1Application(storeId,options)
+            GitCommandStore.reconcileReadOnlyStartup(directory,storeId,app.ports(),expectedHead,expectedWitness,admitWhileFenced)
+        }
         fun initialize(directory: Path,storeId: UUID,genesis: H1Genesis,options: H1Options): H1Application {
             // This composition currently selects the existing Linux NativeGit/RuntimeOwner adapter.
             // Other service OS targets require separately qualified adapters, not POSIX fallbacks.

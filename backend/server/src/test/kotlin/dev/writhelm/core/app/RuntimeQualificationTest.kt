@@ -157,4 +157,79 @@ class RuntimeQualificationTest {
             }
         }
     }
+    @Test fun distinctWorkerHostObservationsNeverFallBackToPrimaryOrEnrollAnotherPlanner() {
+        ConnectedFixture().use { connected ->
+            val f=JointFixture();f.activateWithAttributedFixtureObservations()
+            val project=f.reserveCommand().projectId;val subject=WAssignmentSubject(f.assignment,0)
+            val shared=SharedH1ControllerFacts();val safety=shared.options().nativeSafety
+            val controller=f.intended.controllerId;val workerHost=f.intended.nativeHostId
+            val primaryHost=java.util.UUID.randomUUID()
+            val retention=RetentionEffectQualification {_,_,_,_,_->false}
+            HttpConnectedNativeControl("http://127.0.0.1:43198",ByteArray(32){1}).use { primary ->
+                HttpConnectedNativeControl("http://127.0.0.1:43199",ByteArray(32){2}).use { worker ->
+                    var primaryCalls=0;var workerCalls=0;var sourceCalls=0
+                    var disconnectDuringAccess=false;var disconnectDuringSource=false
+                    val primarySafety=NativeRuntimeSafety {_,_->primaryCalls++;true}
+                    val workerSafety=NativeRuntimeSafety {state,actual->
+                        workerCalls++
+                        if(disconnectDuringAccess)shared.removeWorker(controller,workerHost)
+                        state===f.base && actual==subject
+                    }
+                    assertFailsWith<IllegalArgumentException> {
+                        shared.installWorker(project,controller,workerHost,worker,connected.connected!!,retention,workerSafety)
+                    }
+                    shared.install(project,controller,primary,UnavailableH1RuntimeFacts,retention,primarySafety,host=primaryHost,
+                        preparedSource={delegate,target->
+                            assertEquals(workerHost,target)
+                            H1RuntimeFacts {state,command->
+                                sourceCalls++
+                                val observed=delegate.capture(state,command)
+                                if(disconnectDuringSource)shared.removeWorker(controller,workerHost)
+                                observed
+                            }
+                        })
+                    assertFalse(safety.safeAccess(f.base,subject),"A primary host cannot qualify another native host")
+                    assertEquals(0,primaryCalls)
+                    shared.capture(f.base,f.reserveCommand())
+                    assertEquals(0,sourceCalls,"Missing worker observation cannot borrow primary execution facts")
+                    assertFailsWith<IllegalArgumentException> {
+                        shared.installWorker(project,controller,primaryHost,worker,connected.connected!!,retention,workerSafety)
+                    }
+                    assertFailsWith<IllegalArgumentException> {
+                        shared.installWorker(java.util.UUID.randomUUID(),controller,workerHost,worker,connected.connected!!,retention,workerSafety)
+                    }
+                    shared.installWorker(project,controller,workerHost,worker,UnavailableH1RuntimeFacts,retention,workerSafety)
+                    assertEquals(setOf(controller),shared.connectedControllers(),"A worker host is not a second planner")
+                    assertTrue(safety.safeAccess(f.base,subject));assertEquals(1,workerCalls)
+                    val observed=shared.capture(f.base,f.reserveCommand())
+                    assertEquals(1,sourceCalls,"Worker execution and original primary source use distinct observation ports")
+                    val unavailable=UnavailableH1RuntimeFacts.capture(f.base,f.reserveCommand())
+                    assertEquals(unavailable.basis,observed.basis)
+                    assertEquals(unavailable.facts,observed.facts)
+                    assertEquals(unavailable.qualifiedProfiles,observed.qualifiedProfiles)
+                    assertEquals(unavailable.executionAdmission,observed.executionAdmission)
+                    shared.removeWorker(controller,workerHost)
+                    assertFalse(safety.safeAccess(f.base,subject));assertEquals(0,primaryCalls)
+                    shared.capture(f.base,f.reserveCommand());assertEquals(1,sourceCalls)
+                    shared.installWorker(project,controller,workerHost,worker,UnavailableH1RuntimeFacts,retention,workerSafety)
+                    disconnectDuringAccess=true
+                    assertFalse(safety.safeAccess(f.base,subject),"Disconnect invalidates an in-flight positive access observation")
+                    disconnectDuringAccess=false
+                    val marker=H1RuntimeFacts {state,command->
+                        val original=UnavailableH1RuntimeFacts.capture(state,command)
+                        H1ObservedFacts(original.basis,original.facts.copy(retainedSnapshots=setOf(f.snapshot)),
+                            original.qualifiedProfiles,original.executionAdmission)
+                    }
+                    shared.installWorker(project,controller,workerHost,worker,marker,retention,workerSafety)
+                    disconnectDuringSource=true
+                    assertTrue(shared.capture(f.base,f.reserveCommand()).facts.retainedSnapshots.isEmpty(),
+                        "Late physical facts from a disconnected peer cannot survive the final routing check")
+                    shared.installWorker(project,controller,workerHost,worker,connected.connected!!,retention,workerSafety)
+                    shared.remove(controller)
+                    assertFalse(safety.safeAccess(f.base,subject));assertEquals(2,workerCalls)
+                    assertEquals(emptySet(),shared.connectedControllers())
+                }
+            }
+        }
+    }
 }

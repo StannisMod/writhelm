@@ -17,6 +17,38 @@ import kotlin.test.*
 
 @Timeout(60)
 class ReviewSubmissionTest {
+    @Test fun readyReviewRejectsBeforePublicationPreservesLegacyAndReplaysExactlyAfterReopen() {
+        val root=directory();val r=revision(100)
+        fun ready(key:Int,request:Int,data:JsonValue)=CommandCodec().encode(
+            CoreCommand(id(key),project,CommandPayload.SubmitReview(id(request),data,true)))
+        val rejected=ready(870,871,draft(r))
+        AppFixture(root).use { f->
+            f.propose(r)
+            val held=settled(f.app.execute(plannerToken,rejected))
+            assertEquals("UNAPPROVED_INPUT",assertIs<LogicalOutcome.Rejected>(held.receipt.outcome).code)
+            assertTrue(held.receipt.writes.isEmpty())
+            assertIs<WorkflowResult.Failure>(f.app.readRequest(plannerToken,project,id(871)))
+            val fields=(draft(r) as JObject).entries
+            val complete=JObject(fields+("items" to JArray(fields.getValue("items").list()+obj(
+                "id" to uuid(id(872)),"target" to source(r,null),"before" to JNull))))
+            val gaps=JObject(complete.entries+("informationGaps" to JArray(listOf(str("Unresolved meaning")))))
+            val incomplete=settled(f.app.execute(plannerToken,ready(873,874,gaps)))
+            assertEquals("INCOMPLETE_PACKET",assertIs<LogicalOutcome.Rejected>(incomplete.receipt.outcome).code)
+            assertTrue(incomplete.receipt.writes.isEmpty())
+            assertIs<LogicalOutcome.Success>(settled(f.app.execute(plannerToken,ready(875,876,complete))).receipt.outcome)
+            assertEquals(2,value(f.app.readRequest(plannerToken,project,id(876))).packet.items.size)
+            // Old command bytes still mean legacy construction, not retroactive readiness.
+            assertIs<LogicalOutcome.Success>(settled(f.app.execute(plannerToken,command(r,877,878))).receipt.outcome)
+        }
+        MechanismApp.open(root,storeId).use { app->
+            val replay=settled(app.execute(plannerToken,rejected))
+            assertTrue(replay.commandReplayed);assertNull(replay.publication)
+            assertEquals("UNAPPROVED_INPUT",assertIs<LogicalOutcome.Rejected>(replay.receipt.outcome).code)
+            assertIs<WorkflowResult.Failure>(app.readRequest(plannerToken,project,id(871)))
+            assertEquals(1,value(app.readRequest(plannerToken,project,id(878))).packet.items.size)
+        }
+    }
+
     @Test fun initialContextHoldIsVisibleToPlannerButOwnerCanReturnFeedbackWithoutApproval()=AppFixture().use { f->
         val r=revision(100);f.propose(r)
         val request=f.request(packet(listOf(ReviewItem(id(880),r.x())),listOf(r.contextReference())))

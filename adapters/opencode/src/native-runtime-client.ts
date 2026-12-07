@@ -4,6 +4,7 @@ import { exactJSON, exactLoopback } from "./strict-json.js"
 import { setTimeout as wait } from "node:timers/promises"
 import { contextJSON } from "./native-context-codec.js"
 import { createHash } from "node:crypto"
+import path from "node:path"
 
 export function nativeUnavailable(): never { throw new Error("native runtime unavailable or forbidden") }
 /** Known read admission/unavailability, not revoked/missing authority and never an effect receipt.
@@ -28,10 +29,41 @@ export type NativeStatus = Readonly<{
   intentId: string | null; intentOperation: string | null; attemptId: string | null; envelopeDigest: string | null
 }>
 export type NativeSubject = Readonly<{ assignmentId: string; executionGeneration: string; bindingJSON: string }>
+export type NativeWorkerHostProfile=Readonly<{formatVersion:1;kind:"worker-host-profile-v1";
+  storeId:string;projectId:string;controllerId:string;originHostId:string;originSessionID:string;originEpoch:string;
+  workRoot:string;root:string;hostId:string;transportOrigin:string;serviceProof:string;transportProof:string}>
 
 /** Real bounded HTTP private-host projection. The private host proof is not a work permission:
  * the service reauthenticates the actual scoped token at current H for every request. */
 export class NativeRuntimeClient {
+  /** Private trusted bootstrap only. No model tool, new planner, provider call or start permit. */
+  async workerHostProfile(token:string,originSessionID:string,workRoot:string,signal?:AbortSignal):Promise<NativeWorkerHostProfile>{
+    if(!/^ses_[A-Za-z0-9_-]{1,128}$/.test(originSessionID)||!path.isAbsolute(workRoot))nativeUnavailable()
+    const value=closedObject(await this.request(token,{operation:"worker-host-profile"},signal),
+      ["formatVersion","kind","storeId","projectId","controllerId","originHostId","originSessionID","originEpoch",
+        "workRoot","root","hostId","transportOrigin","serviceProof","transportProof"])
+    if(value.formatVersion?.value!=="1"||value.kind!=="worker-host-profile-v1"||value.storeId!==this.storeId||
+      value.projectId!==this.projectId||value.controllerId!==this.controllerId||value.originHostId!==this.hostId||
+      value.originSessionID!==originSessionID||typeof value.originEpoch!=="string"||!/^[a-f0-9]{64}$/.test(value.originEpoch)||
+      value.workRoot!==workRoot||typeof value.root!=="string"||!path.isAbsolute(value.root)||path.normalize(value.root)!==value.root||
+      value.root===workRoot||value.root.startsWith(workRoot+path.sep)||workRoot.startsWith(value.root+path.sep)||
+      typeof value.hostId!=="string"||!uuidPattern.test(value.hostId)||value.hostId===this.hostId||
+      typeof value.transportOrigin!=="string")nativeUnavailable()
+    exactLoopback(value.transportOrigin,nativeUnavailable)
+    const proof=(raw:unknown):raw is string=>typeof raw==="string"&&/^[A-Za-z0-9_-]{43}$/.test(raw)&&
+      Buffer.from(raw,"base64url").toString("base64url")===raw&&raw!==this.#proof
+    if(!proof(value.serviceProof)||!proof(value.transportProof)||value.serviceProof===value.transportProof)nativeUnavailable()
+    return Object.freeze({...value,formatVersion:1}) as NativeWorkerHostProfile
+  }
+  async candidateReviewInputPreparation(token:string,planRefJSON:string,assemblyId:string,checkPlanId:string,rationale:string,signal?:AbortSignal){
+    if(!uuidPattern.test(assemblyId)||!uuidPattern.test(checkPlanId)||!rationale.trim()||Buffer.byteLength(rationale)>65536)nativeUnavailable()
+    const value=closedObject(await this.request(token,{operation:"candidate-review-inputs",planRefJSON,assemblyId,checkPlanId,rationale},signal,4*1024*1024),
+      ["formatVersion","kind","planRefJSON","assemblyId","checkPlanId","selectedJSON","assessmentCommandJSON","knowledgeCommandJSON","applicabilityCommandJSON"])
+    if(value.kind!=="candidate-review-inputs"||value.planRefJSON!==planRefJSON||value.assemblyId!==assemblyId||value.checkPlanId!==checkPlanId||
+      ![value.selectedJSON,value.assessmentCommandJSON,value.knowledgeCommandJSON,value.applicabilityCommandJSON].every(v=>typeof v==="string"))nativeUnavailable()
+    return {selectedJSON:value.selectedJSON as string,assessmentCommandJSON:value.assessmentCommandJSON as string,
+      knowledgeCommandJSON:value.knowledgeCommandJSON as string,applicabilityCommandJSON:value.applicabilityCommandJSON as string}
+  }
   async candidateReviewPreparation(token:string,planRefJSON:string,assemblyId:string,checkPlanId:string,signal?:AbortSignal){
     if(!uuidPattern.test(assemblyId)||!uuidPattern.test(checkPlanId))nativeUnavailable()
     const value=closedObject(await this.request(token,{operation:"candidate-review-preparation",planRefJSON,assemblyId,checkPlanId},signal,4*1024*1024),
@@ -130,21 +162,46 @@ export class NativeRuntimeClient {
     const receipt=value.operation==="original-result-receipt"
     const candidate=typeof value.operation==="string"&&value.operation.startsWith("candidate-")
     if (Buffer.byteLength(body) > (receipt ? 4*1024*1024+16384 : candidate?4*1024*1024:16384)) nativeUnavailable()
-    const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000)
+    const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(90000)]) : AbortSignal.timeout(90000)
     const send = () => this.#fetcher(this.#origin + (receipt?"/internal/native/receipt/v1":candidate?"/internal/native/candidate/v1":"/internal/native/v1"), { method: "POST", redirect: "error", credentials: "omit",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + token, "X-Writhelm-Native-Proof": this.#proof },
       body, signal: deadline })
-    let response = await send()
-    // This endpoint contains only read projections and coalesced scheduler hints. An ingress
+    // This endpoint contains read projections, coalesced hints, and exact retained bootstrap-profile
+    // preparation (which never starts a host/session or grants authority). An ingress
     // refusal may be recaptured at fresh H; never retry synthetic/interrupt/work commands here.
-    for (let retry = 0; response.status === 429 && retry < 8; retry++) {
+    // Connection refusal is explicit non-execution exactly like an ingress 429, so an ordinary
+    // service restart is ridden out with the SAME request bytes inside the one finite budget.
+    let response: Response
+    for (let retry = 0; ; retry++) {
+      try { response = await send() }
+      catch (error) {
+        if (deadline.aborted || !(error instanceof TypeError) || retry >= 48) throw error
+        await wait(Math.min(250*(retry+1),1000)+Math.floor(Math.random()*250), undefined, { signal: deadline })
+        continue
+      }
+      if (response.status !== 429 || retry >= 48) break
       await response.body?.cancel()
       // Read-only ingress refusal has no external effect. Spread competing readers rather than
       // synchronizing all worker identities on the same fixed retry boundary; keep one deadline.
       await wait(Math.min(250*(retry+1),1000)+Math.floor(Math.random()*250), undefined, { signal: deadline })
-      response = await send()
     }
     if (!response.ok) {
+      if(response.status===409&&value.operation==="candidate-review-preparation"&&response.body){
+        const reader=response.body.getReader(),parts:Uint8Array[]=[];let size=0
+        try{
+          while(true){
+            const next=await reader.read();if(next.done)break
+            size+=next.value.byteLength
+            if(size>4096){await reader.cancel();nativeUnavailable()}
+            parts.push(next.value)
+          }
+        }finally{reader.releaseLock()}
+        const failure=closedObject(exactJSON(new TextDecoder("utf-8",{fatal:true}).decode(Buffer.concat(parts)),nativeUnavailable),
+          ["formatVersion","kind","code"])
+        if(failure.formatVersion?.value==="1"&&failure.kind==="error"&&failure.code==="REVIEW_COMPATIBILITY_ASSESSMENT_REQUIRED")
+          throw new ReviewCompatibilityAssessmentRequired()
+        nativeUnavailable()
+      }
       await response.body?.cancel()
       if(response.status===429||response.status===503)throw new NativeRuntimeReadHold(response.status)
       nativeUnavailable()
@@ -160,7 +217,9 @@ export class NativeRuntimeClient {
       }
     } finally { reader.releaseLock() }
     const valueJSON = exactJSON(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts)), nativeUnavailable)
-    if (!isLosslessNumber(valueJSON.formatVersion) || valueJSON.formatVersion.value !== "1") nativeUnavailable()
+    if (!isLosslessNumber(valueJSON.formatVersion) ||
+      !(valueJSON.formatVersion.value==="1" || valueJSON.formatVersion.value==="2"&&
+        ["planner-task-progress","worker-context","assignment-context"].includes(String(value.operation)))) nativeUnavailable()
     return valueJSON
   }
   async identity(token: string, signal?: AbortSignal, sourceRead = false): Promise<NativeIdentity> {
@@ -183,12 +242,25 @@ export class NativeRuntimeClient {
     return value.canContinue as boolean
   }
   async plannerTaskProgress(token:string,taskReferenceJSON:string,signal:AbortSignal){
-    const value=closedObject(await this.request(token,{operation:"planner-task-progress",taskReferenceJSON},signal,4*1024*1024),
-      ["formatVersion","basis","controllerId","taskReferenceJSON","plans","integrationStates"])
+    const raw=await this.request(token,{operation:"planner-task-progress",taskReferenceJSON},signal,4*1024*1024)
+    const version=(raw as any)?.formatVersion?.value
+    const value=closedObject(raw,
+      version==="2"?["formatVersion","basis","controllerId","taskReferenceJSON","plans","integrationStates","notices"]:
+        ["formatVersion","basis","controllerId","taskReferenceJSON","plans","integrationStates"])
+    if(!["1","2"].includes(version))nativeUnavailable()
     if(value.controllerId!==this.controllerId||contextJSON(exactJSON(value.taskReferenceJSON,nativeUnavailable))!==
       contextJSON(exactJSON(taskReferenceJSON,nativeUnavailable))||!Array.isArray(value.plans)||value.plans.length>256||
       !Array.isArray(value.integrationStates)||value.integrationStates.length>256)nativeUnavailable()
-    return value
+    const notices=version==="2"?value.notices:[]
+    if(!Array.isArray(notices)||notices.length>256||notices.some(n=>n.kind!=="worker-memory-available"||
+      Object.keys(n).sort().join(",")!=="kind,reference"||n.reference?.family!=="memory"||
+      Object.keys(n.reference??{}).sort().join(",")!=="digest,family,key"||
+      Object.keys(n.reference?.key??{}).sort().join(",")!=="id,projectId,revision"||
+      n.reference?.key?.projectId!==this.projectId||!uuidPattern.test(n.reference?.key?.id)||
+      !/^(0|[1-9][0-9]{0,18})$/.test(n.reference?.key?.revision?.value??"")||
+      BigInt(n.reference.key.revision.value)>9223372036854775807n||
+      !/^[a-f0-9]{64}$/.test(n.reference?.digest)))nativeUnavailable()
+    return {...value,plans:value.plans,integrationStates:value.integrationStates,notices}
   }
   async reservationRetryEligibility(token:string,reservationJSON:string,signal?:AbortSignal):Promise<"definitive-refusal"|"hold"> {
     if(typeof reservationJSON!=="string"||Buffer.byteLength(reservationJSON)>8192)nativeUnavailable()
@@ -252,10 +324,25 @@ export class NativeRuntimeClient {
     if (value.kind !== "native-hint") nativeUnavailable()
   }
   async workerContext(token: string, signal?: AbortSignal) {
-    return closedObject(await this.request(token, { operation: "worker-context" }, signal, 4 * 1024 * 1024),
-      ["formatVersion", "basis", "nativeReady", "finishedHandoff", "assignmentId", "executionGeneration", "recordGeneration", "bindingJSON", "taskJSON", "manifestJSON",
-        "profileJSON", "profileRecordJSON", "planJSON", "loadedViewJSON", "memoryJSON", "checkpointJSON", "checkpointReferenceJSON",
-        "checkpointMemoryJSON", "checkpointSourceJSON", "safeContextAccess", "reusableBodies", "obligationIds", "packet"])
+    const raw=await this.request(token, { operation: "worker-context" }, signal, 4 * 1024 * 1024)
+    const version=(raw as any)?.formatVersion?.value
+    const fields=["formatVersion", "basis", "nativeReady", "finishedHandoff", "assignmentId", "executionGeneration", "recordGeneration", "bindingJSON", "taskJSON", "manifestJSON",
+         "profileJSON", "profileRecordJSON", "planJSON", "loadedViewJSON", "memoryJSON", "checkpointJSON", "checkpointReferenceJSON",
+         "checkpointMemoryJSON", "checkpointSourceJSON", "safeContextAccess", "reusableBodies", "obligationIds", "packet"]
+    if(!["1","2"].includes(version))nativeUnavailable()
+    const value=closedObject(raw,version==="2"?[...fields,"handoffDeliveries"]:fields)
+    const deliveries=version==="2"?value.handoffDeliveries:[]
+    this.validateHandoffDeliveries(deliveries)
+    return Object.assign(value,{handoffDeliveries:deliveries})
+  }
+  private validateHandoffDeliveries(deliveries:any){
+    if(!Array.isArray(deliveries)||deliveries.length>256)nativeUnavailable()
+    for(const row of deliveries){
+      closedObject(row,["keyJSON","sourceCutId","contentDigest"])
+      if(typeof row.keyJSON!=="string"||!uuidPattern.test(row.sourceCutId)||!/^[a-f0-9]{64}$/.test(row.contentDigest))nativeUnavailable()
+      const key=closedObject(exactJSON(row.keyJSON,nativeUnavailable),["projectId","id"])
+      if(key.projectId!==this.projectId||!uuidPattern.test(key.id))nativeUnavailable()
+    }
   }
   async retentionPermit(token:string,request:{assignmentId:string;generation:string;executionId:string;snapshot:unknown},signal?:AbortSignal):Promise<boolean>{
     const value=closedObject(await this.request(token,{operation:"retention-permit",assignmentId:request.assignmentId,
@@ -336,6 +423,14 @@ export class NativeRuntimeClient {
     if(!["runtime-connected","runtime-held"].includes(value.kind))nativeUnavailable()
     return value.kind==="runtime-connected"
   }
+  async connectWorkerPreparation(token:string,signal?:AbortSignal){
+    const value=closedObject(await this.request(token,{operation:"connect-worker-preparation"},signal),["formatVersion","kind"])
+    if(value.kind!=="passive-preparation-connected")nativeUnavailable()
+  }
+  async connectWorkerExecution(token:string,signal?:AbortSignal){
+    const value=closedObject(await this.request(token,{operation:"connect-worker-execution"},signal),["formatVersion","kind"])
+    if(value.kind!=="assignment-execution-connected")nativeUnavailable()
+  }
   async preparationContext(token:string,assignmentId:string,executionGeneration:string,signal?:AbortSignal){
     if(!uuidPattern.test(assignmentId)||!/^(0|[1-9][0-9]{0,18})$/.test(executionGeneration)||BigInt(executionGeneration)>9223372036854775807n)nativeUnavailable()
     return closedObject(await this.request(token,{operation:"preparation-context",assignmentId,executionGeneration},signal,4*1024*1024),
@@ -349,4 +444,25 @@ export class NativeRuntimeClient {
     if(typeof frame.dispatch!=="boolean"||typeof frame.active!=="boolean"||!/^[0-9a-f]{64}$/.test(frame.envelopeDigest))nativeUnavailable()
     return frame
   }
+  async assignmentContext(token:string,signal?:AbortSignal){
+    const raw=await this.request(token,{operation:"assignment-context"},signal,4*1024*1024)
+    const version=(raw as any)?.formatVersion?.value
+    if(!["1","2"].includes(version))nativeUnavailable()
+    const fields=["formatVersion","basis","assignmentId","executionGeneration","bindingJSON","profileRecordJSON","packet"]
+    const frame=closedObject(raw,version==="2"?[...fields,"recordGeneration","handoffDeliveries"]:fields)
+    if(!uuidPattern.test(frame.assignmentId)||typeof frame.executionGeneration!=="string"||
+      !/^(0|[1-9][0-9]{0,18})$/.test(frame.executionGeneration)||BigInt(frame.executionGeneration)>9223372036854775807n||
+      [frame.bindingJSON,frame.profileRecordJSON,frame.packet].some(v=>typeof v!=="string"))nativeUnavailable()
+    if(version==="2"){
+      if(typeof frame.recordGeneration!=="string"||!/^(0|[1-9][0-9]{0,18})$/.test(frame.recordGeneration)||
+        BigInt(frame.recordGeneration)>9223372036854775807n)nativeUnavailable()
+      this.validateHandoffDeliveries(frame.handoffDeliveries)
+    }
+    return frame
+  }
+}
+
+/** Safe allowlisted diagnostic, never server prose, credentials or an execution authorization. */
+export class ReviewCompatibilityAssessmentRequired extends Error {
+  constructor(){super("REVIEW_COMPATIBILITY_ASSESSMENT_REQUIRED");this.name="ReviewCompatibilityAssessmentRequired"}
 }

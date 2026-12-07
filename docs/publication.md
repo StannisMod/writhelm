@@ -1,5 +1,18 @@
 # Publication policy
 
+## P45 — Owner-requested current-state checkpoint and push
+
+The owner's 2026-12-07 instruction ("commit the current state, and push") authorizes a local
+checkpoint of all accumulated tracked modifications and a push to origin. This lands the
+work-in-progress across open task lines: the service-supervisor locking/atomic-publication redesign
+(LinuxServiceResourceGuard.withLock in AutomaticClientService), the WVerificationPlans review-gate
+lineage field, contract-verification coverage and composed inputs, lifecycle audit/recovery journey
+coverage, split-host preparation facts, adapter source updates and AGENTS.md workflow contract
+updates. The complete diff (9889 lines, 116 files) was inspected and scanned for private material
+(absolute paths, usernames, hostnames, private workspace references, credentials): clean. Private
+task docs, evidence and workspaces remain excluded by the repo-root default-deny. This closes the
+two known standalone-compile couplings held open by P44.
+
 ## P44 — Owner decision: backend/server becomes a normal tracked source tree
 
 The owner's 2026-12-07 instruction ("commit backend/server normally, cleaning .gitignore of these

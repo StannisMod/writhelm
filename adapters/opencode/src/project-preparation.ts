@@ -11,6 +11,7 @@ import type {BoundWorkChannel} from "./connected-tools.js"
 import {provisionHarnessExecutionDeployment} from "./primary-bootstrap.js"
 import {workOperationSchema} from "./model-work.js"
 import {validateModelContract} from "./model-contracts.js"
+import {verificationInputProperties,materializeVerification,verificationProfileConstraint} from "./contract-verification.js"
 
 const parse=(raw:string)=>exactJSON(raw,nativeUnavailable)
 const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
@@ -51,7 +52,7 @@ export async function observePreparationProfile(native:Native,scope:PreparationS
 }
 
 export type PreparedProject=Readonly<{formatVersion:1;intentId:string;snapshot:GitSnapshot;profileRecord:Record<string,any>}>
-export function projectTaskSchema(){
+export function projectTaskSchema(legacy=false){
   const work=workOperationSchema("commands","create_task_revision")
   const dependency=work.$defs["work-model2--dependency"]
   const definitions={...work.$defs,"work-model2--dependency":{...dependency,properties:{...dependency.properties,
@@ -61,14 +62,15 @@ export function projectTaskSchema(){
   const texts={type:"array",items:text,minItems:1,maxItems:128}
   const root={type:"object",additionalProperties:false,
     required:["intentId","projectIntentId","taskId","revision","title","approvalRequestIds","objective","scope","constraints",
-      "criteria","escalation","expectedOutput","dependencies","assessmentRationale"],
+       "criteria","escalation","expectedOutput","dependencies","assessmentRationale",
+       ...(legacy?[]:["verificationProfile","contextualClauses","reviewScope","acceptanceRationale"])],
     properties:{intentId:{...text,maxLength:128},projectIntentId:{...text,maxLength:128},
       taskId:{anyOf:[{type:"null"},{type:"string",pattern:uuidPattern.source}]},
       revision:{type:"string",pattern:"^(0|[1-9][0-9]{0,18})$"},title:{...text,maxLength:256},
       approvalRequestIds:{type:"array",minItems:1,maxItems:32,uniqueItems:true,items:{type:"string",pattern:uuidPattern.source}},
       objective:text,scope:{$ref:"#/$defs/work-model2--scope"},constraints:{...texts,minItems:0},criteria:texts,escalation:texts,
       expectedOutput:text,dependencies:{type:"array",minItems:0,maxItems:128,items:{$ref:"#/$defs/work-model2--dependency"}},
-      assessmentRationale:text}}
+       assessmentRationale:text,...(legacy?{}:verificationInputProperties(uuidPattern.source))}}
   const selected:Record<string,any>={}
   const visit=(value:any)=>{
     if(!value||typeof value!=="object")return
@@ -112,6 +114,24 @@ export class ProjectPreparation {
     if(raw===undefined)throw new ProjectPreparationHold("PROJECT_NOT_PREPARED")
     return parse(raw) as PreparedProject
   }
+  /** Private service observation only. No service callbacks (the service holds its captured H),
+   * new retention, profile qualification, packet verification or native execution. */
+  async preparedSourceProof(snapshotJSON:string,signal:AbortSignal){
+    const snapshot=parse(snapshotJSON) as GitSnapshot
+    if(snapshot.repositoryId!==this.scope.repositoryId)nativeUnavailable()
+    const matches=[]
+    for(const row of await this.custody.scan("prepared-project")){
+      const prepared=closedObject(parse(row.raw),["formatVersion","intentId","snapshot","profileRecord"])
+      if(typeof prepared.intentId!=="string"||contextJSON(prepared.snapshot)!==contextJSON(snapshot))continue
+      if(await this.custody.read("prepared-project",this.key(prepared.intentId))!==row.raw)continue
+      if(prepared.formatVersion?.value!=="1"||prepared.snapshot.retainedLocatorId!==this.id(prepared.intentId,"source")||
+        prepared.profileRecord?.key?.projectId!==this.scope.projectId)nativeUnavailable()
+      matches.push(prepared)
+    }
+    if(matches.length!==1)nativeUnavailable()
+    await this.git.verifyRetainedInput(this.scope.workRoot,snapshot,signal)
+    return contextJSON(snapshot)
+  }
   async prepare(intent:string,work:BoundWorkChannel,signal:AbortSignal){
     await this.custody.initialize()
     if(work.scope!=="controller"||work.projectID!==this.scope.projectId)nativeUnavailable()
@@ -150,7 +170,7 @@ export class ProjectPreparation {
    * may be included by their separately approved request IDs. Current pin_consumer checks closure. */
   private async approved(channel:BoundWorkChannel,ids:readonly string[],signal:AbortSignal){
     if(!Array.isArray(ids)||!ids.length||ids.length>32||new Set(ids).size!==ids.length||ids.some(id=>!uuidPattern.test(id)))nativeUnavailable()
-    const refs:any[]=[]
+    const refs:any[]=[],packets=new Map<string,readonly any[]>()
     for(const id of ids){
       const read=async(operation:string)=>parse(await channel.send("reads",contextJSON({formatVersion:1,projectId:this.scope.projectId,operation,subject:{id}}),signal))
       const resolution=(await read("read_resolution")).data?.record,request=(await read("read_request")).data?.record
@@ -162,14 +182,28 @@ export class ProjectPreparation {
       if(!Array.isArray(packet?.items)||!Array.isArray(packet.contexts)||!Array.isArray(packet.dependencies)||
         contextJSON(packet.items.map((i:any)=>i.target).sort((a:any,b:any)=>contextJSON(a).localeCompare(contextJSON(b))))!==
           contextJSON([...resolution.payload.approved].sort((a:any,b:any)=>contextJSON(a).localeCompare(contextJSON(b)))))nativeUnavailable()
-      refs.push(...resolution.payload.approved,...packet.contexts,...packet.dependencies)
+      const selected=[...resolution.payload.approved,...packet.contexts,...packet.dependencies]
+      packets.set(id,selected)
+      refs.push(...selected)
     }
-    return [...new Map(refs.map(ref=>[contextJSON(ref),ref])).values()]
+    return {references:[...new Map(refs.map(ref=>[contextJSON(ref),ref])).values()],packets}
+  }
+  async resumeTask(intentId:string,work:BoundWorkChannel,knowledge:BoundWorkChannel,signal:AbortSignal){
+    await this.custody.initialize()
+    const original=await this.custody.read("task-preparation",this.key(intentId))
+    if(original===undefined)throw new ProjectPreparationHold("TASK_PREPARATION_NOT_RETAINED")
+    return this.task(parse(original),work,knowledge,signal)
   }
   async task(input:any,work:BoundWorkChannel,knowledge:BoundWorkChannel,signal:AbortSignal){
-    validateModelContract(projectTaskSchema(),input)
+    await this.custody.initialize()
+    const legacy=input?.verificationProfile===undefined
+    const retained=typeof input?.intentId==="string"?await this.custody.read("task-preparation",this.key(input.intentId)):undefined
+    if(legacy&&(retained===undefined||retained!==contextJSON(input)))
+      throw new ProjectPreparationHold("TASK_VERIFICATION_PROFILE_REQUIRED")
+    validateModelContract(projectTaskSchema(legacy),input)
     closedObject(input,["intentId","projectIntentId","taskId","revision","title","approvalRequestIds","objective","scope","constraints",
-      "criteria","escalation","expectedOutput","dependencies","assessmentRationale"])
+      "criteria","escalation","expectedOutput","dependencies","assessmentRationale",
+      ...(legacy?[]:["verificationProfile","contextualClauses","reviewScope","acceptanceRationale"])])
     if(work.scope!=="controller"||knowledge.scope!=="controller"||work.projectID!==this.scope.projectId||knowledge.projectID!==this.scope.projectId)nativeUnavailable()
     const intent=input.intentId
     const key={projectId:this.scope.projectId,taskId:input.taskId??this.id(intent,"task"),revision:BigInt(input.revision)}
@@ -179,8 +213,11 @@ export class ProjectPreparation {
     await this.custody.retain("task-preparation",this.key(intent),contextJSON(input))
     const prepared=await this.load(input.projectIntentId)
     await this.git.qualifySource(this.scope.workRoot,prepared.snapshot,signal)
-    const approved=await this.approved(knowledge,input.approvalRequestIds,signal)
+    const selection=await this.approved(knowledge,input.approvalRequestIds,signal),approved=selection.references
     const sources=approved.map(reference=>({kind:"knowledge",reference}))
+    // Validate the full criterion/disposition plan before any canonical task-side effect.
+    const materialized=legacy?undefined:materializeVerification(input,selection.packets,sources,
+      purpose=>this.id(intent,purpose),code=>{throw new ProjectPreparationHold(code)})
     const assessmentId=this.id(intent,"assessment"),manifestId=this.id(intent,"knowledge-manifest")
     await this.command(knowledge,intent,"assess",1,"record_assessment",{assessmentId,references:approved,rationale:input.assessmentRationale,links:[],blocked:[]},signal)
     await this.command(knowledge,intent,"pin-knowledge",1,"pin_consumer",{manifestId,consumerId:key.taskId,
@@ -196,18 +233,19 @@ export class ProjectPreparation {
     await this.command(work,intent,"applicability",3,"revise_applicability",{key:applicability,data:applicabilityData,bodies:[]},signal)
     const applicabilityReference={family:"applicability",key:applicability,
       digest:hash(contextJSON({formatVersion:1,family:"applicability",key:applicability,payload:applicabilityData}))}
-    const criteria=input.criteria.map((statement:string,i:number)=>({id:this.id(intent,`criterion:${i}`),statement,clauses:sources}))
+    const criteria=materialized?.criteria??input.criteria.map((statement:string,i:number)=>({id:this.id(intent,`criterion:${i}`),statement,clauses:sources}))
     const verificationKey={projectId:this.scope.projectId,id:this.id(intent,"verification"),revision:0}
     const data={kind:"implementation",state:"executable",objective:input.objective,base,scope:input.scope,
-      constraints:input.constraints,dependencies:input.dependencies.map((d:any)=>({...d,producer:{...d.producer,revision:BigInt(d.producer.revision)}})),
+       constraints:legacy?input.constraints:[...new Set([...input.constraints,verificationProfileConstraint])],
+       dependencies:input.dependencies.map((d:any)=>({...d,producer:{...d.producer,revision:BigInt(d.producer.revision)}})),
       criteria,escalation:input.escalation,expectedOutput:input.expectedOutput,
       executionProfile:prepared.profileRecord.key,verificationPlan:verificationKey,approvedDesign:approved,unresolved:[]}
-    const verification={task:key,previous:null,criteria,gates:[
+    const verification={task:key,previous:null,criteria,gates:materialized?.gates??[
       {id:this.id(intent,"tests-gate"),criterionIds:criteria.map((c:any)=>c.id),boundary:"native",independent:false,stage:"acceptance",groupId:null,deferred:false,
         reason:"Required actual project checks on the exact assembled candidate; missing or failed checks block acceptance, not passive preparation"},
       {id:this.id(intent,"review-gate"),criterionIds:criteria.map((c:any)=>c.id),boundary:"native",independent:true,stage:"acceptance",groupId:null,deferred:false,
         reason:"Fresh-context non-author whole-candidate review against complete selected contracts"}],
-      reason:input.assessmentRationale,authorizedChanges:[]}
+       reason:materialized?.reason??input.assessmentRationale,authorizedChanges:[]}
     await this.command(work,intent,"create-task",3,"create_task_revision",{key,data,newVerificationPlan:{key:verificationKey,data:verification},bodies:[]},signal)
     const inputKey={projectId:this.scope.projectId,id:this.id(intent,"inputs")}
     const inputData={task:key,base,applicability,items:sources.map(source=>({source,mandatory:true,reason:input.assessmentRationale,exactFragments:[]})),

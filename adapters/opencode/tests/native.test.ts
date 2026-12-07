@@ -197,7 +197,9 @@ test("view/window state is bounded and closing a window releases its identity", 
   assert.equal((await c.dispatch("open", open, { ...caller, window: 9 })).ok, true)
   await c.close()
 })
-test("native DOM component renders full material, no default assent, anchored changes and dismiss", async () => {
+test("native DOM component renders full material, no default assent, anchored changes and dismiss", () => panelCase("en"))
+test("native DOM component refuses missing interface language without answering", () => panelCase())
+async function panelCase(language?:string) {
   const { document, window } = parseHTML("<html><body></body></html>")
   Object.assign(globalThis, { document, window })
   const answered: any[] = []; let dismissed = 0
@@ -205,16 +207,26 @@ test("native DOM component renders full material, no default assent, anchored ch
     state: () => undefined, on: () => () => {},
     status: async () => reply("OK", { pageJSON: JSON.stringify({ formatVersion: 1, kind: "read", basis: { algorithm: "sha1", hex: "a".repeat(40) }, operation: "list_projects", data: { snapshotId: randomUUID(), nextCursor: null, complete: true, items: [{ projectId: uid(2) }] } }) }),
     connect: async () => reply(), pending: async () => reply(),
-    open: async () => reply("OK", { handle: uid(800), bundleJSON: raw }),
+    open: async () => reply("OK", { handle: uid(800), bundleJSON: raw,
+      pageJSON:JSON.stringify({formatVersion:1,language:"en",scope:{storeId:uid(1),projectId:uid(2),sessionID:session.id,
+        requestId:open.requestId,requestDigest:open.requestDigest,packetDigest:open.packetDigest}}) }),
     answer: async i => { answered.push(i); return reply() }, reconcile: async () => reply(), rotate: async () => reply(), setup: async () => reply(),
     dismiss: async () => { dismissed++; return reply() },
     workList: async () => reply("UNCONFIGURED"),workOpen: async () => reply("UNCONFIGURED"),
     workBody: async () => reply("UNCONFIGURED"),
   }
   let dispose!: () => void, root!: HTMLElement
-  createRoot(d => { dispose = d; root = nativePanel(() => session, bridge, () => ({ project: uid(2), ...open })); document.body.append(root) })
+  createRoot(d => { dispose = d; root = nativePanel(() => session, bridge, () => ({ project: uid(2), ...open }),
+    undefined,undefined,language?()=>language:undefined); document.body.append(root) })
   const drain = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)) }
   await drain()
+  if(!language){
+    assert.ok(root.textContent!.includes("нет точного представления на языке интерфейса"))
+    assert.equal(answered.length,0);assert.equal(dismissed,1)
+    assert.equal(root.querySelectorAll('input[type="radio"]').length,0)
+    dispose();await drain();assert.equal(answered.length,0)
+    return
+  }
   for (const material of b.materials) for (const fragment of material.fragments) assert.ok(root.textContent!.includes(fragment.text))
   assert.ok(root.textContent!.includes(b.request.payload.packet.consequences[0])); assert.equal(root.querySelectorAll('input[type="radio"]:checked').length, 0)
    const send = [...root.querySelectorAll("button")].find(b => b.textContent === "Вернуть с замечаниями")!
@@ -222,7 +234,7 @@ test("native DOM component renders full material, no default assent, anchored ch
    const area = root.querySelector("[data-item-id] textarea")! as HTMLTextAreaElement; area.value = "Exact anchored correction\r\n";area.dispatchEvent(new window.Event("input"))
   send.click(); await drain(); assert.equal(answered.length, 1); assert.equal(answered[0].comments[0].itemId, b.request.payload.packet.items[0].id); assert.equal(answered[0].comments[0].text, area.value)
    dispose();await drain();assert.equal(answered.length,1);assert.equal(dismissed,1)
-})
+}
 test("exact links carry only closed nonsecret identities, not credentials or assent", () => {
   const link = `writhelm://review/${uid(2)}/${open.requestId}/${open.requestDigest}/${open.packetDigest}`
   assert.equal(exactLink(link)?.requestId, open.requestId); assert.equal(exactLink(link + "?token=forbidden"), undefined)

@@ -10,13 +10,25 @@ import kotlin.test.*
 /** Actual canonical enrollment/bind; external passive observer is explicit MOCK. Node separately
  * verifies actual owned Git/worktree bytes and original SDK-shaped receiver reconciliation. */
 class NativePreparationFactsTest {
-    @Test fun bindingRequiresMatchingPrivatePassiveObservationAndNeverStartsOrFencesWorker() {
+    @Test fun missingPassiveProofRefusesWithoutBinding()=bindingCase("missing")
+    @Test fun permissivePassiveReceiverRefusesWithoutBinding()=bindingCase("permissions")
+    @Test fun wrongModelVariantRefusesWithoutBinding()=bindingCase("variant")
+    @Test fun defaultNativeVariantBindsWithoutStartingWorker()=bindingCase("default")
+    @Test fun ordinaryPassiveProofBindsWithoutStartingWorker()=bindingCase("ordinary")
+    @Test fun retainedPassiveProofSurvivesLogicalHostRestartWithoutProcessRebinding()=bindingCase("epoch")
+    @Test fun splitHostProofBindsOnlyWithExplicitOriginalControllerProvenance()=bindingCase("split")
+    @Test fun splitHostProofRefusesChangedOriginalControllerSession()=bindingCase("split-wrong-origin")
+    @Test fun splitHostProofRefusesChangedWorkerHost()=bindingCase("split-wrong-host")
+    @Test fun splitHostCompositionCannotFallBackToLegacyProof()=bindingCase("split-missing")
+    @Test fun legacyHostCannotSilentlyAdoptSplitHostProof()=bindingCase("split-legacy-host")
+    private fun bindingCase(case:String) {
         val f=ReviewAppFixture();var proof:JsonValue?=null
-        var captured:H1BoundState?=null
-        val delegate=H1RuntimeFacts { state,_ ->captured=state;H1ObservedFacts(state.basis,f.runtimeFacts,f.observations.qualifiedProfiles) }
+        val source=Model2ControllerExecution(f.controller,id(59020),id(59021),"ses_original_controller")
+        val split=case.startsWith("split")&&case!="split-legacy-host"
+        val delegate=H1RuntimeFacts { state,_ ->H1ObservedFacts(state.basis,f.runtimeFacts,f.observations.qualifiedProfiles) }
         val observer=NativePreparationFacts(delegate,NativePreparationProofControl { assignment,generation ->
             if(assignment==f.assignment && generation==0L)proof else null
-        },"a".repeat(64))
+        },"a".repeat(64),if(split)source else null,if(split)"c".repeat(64)else null)
         H1Application.initialize(directory(),storeId,H1Genesis(f.base.core,f.base.authority.records(),f.base.work),H1Options(observer)).use { app ->
             assertIs<LogicalOutcome.Success>(assertIs<CommandResult.Settled>(app.execute(plannerToken,WorkCodec().encodeCommand(f.reserveCommand()))).receipt.outcome)
             assertIs<LogicalOutcome.Success>(assertIs<CommandResult.Settled>(app.execute(plannerToken,dev.writhelm.core.auth2.Auth3CommandCodec().encode(f.register()))).receipt.outcome)
@@ -45,30 +57,48 @@ class NativePreparationFactsTest {
             fun witness(j:JsonValue=job,n:JsonValue=native)=obj("formatVersion" to num(1),"preparationJSON" to str(StrictJson.encode(j).decodeToString()),
                 "snapshotJSON" to str(snapshotJSON),"contextCount" to num(0),"inboxCount" to num(0),"nativeRunning" to JBoolean(false),
                 "nativeJSON" to str(StrictJson.encode(n).decodeToString()))
+            fun splitWitness(changes:Map<String,JsonValue> = emptyMap()):JsonValue {
+                val protocol=obj("formatVersion" to num(2),"kind" to str("split-host-passive-v2"),
+                    "preparationDigest" to digest(dev.writhelm.core.knowledge.Digest.of(StrictJson.encode(job))),
+                    "originHostId" to uuid(source.nativeHostId),"originSessionID" to str(source.nativeSessionId),
+                    "originEpoch" to str("c".repeat(64)),"workerHostId" to uuid(f.intended.nativeHostId),"workerEpoch" to str("a".repeat(64)))
+                return JObject(witness().entries+("formatVersion" to num(2))+
+                    ("protocolJSON" to str(StrictJson.encode(JObject(protocol.entries+changes)).decodeToString())))
+            }
             var request=59010
             fun bind():CommandResult.Settled {
                 val data=CBindAssignment(f.assignment,1,f.intent,0,f.intended.nativeHostId,f.intended.nativeSessionId,f.workspace,
                     listOf(WSourceVariant1Value(WSourceVariant1("artifact",snapshot))),emptyList())
                 return assertIs<CommandResult.Settled>(app.execute(plannerToken,WorkCodec().encodeCommand(WorkCommand(id(request++),project,CBindAssignmentOperation(data)))))
             }
-            assertIs<LogicalOutcome.Rejected>(bind().receipt.outcome)
-            proof=witness(j=JObject(job.entries+("epoch" to str("b".repeat(64)))))
-            assertIs<LogicalOutcome.Rejected>(bind().receipt.outcome)
-            proof=witness(n=JObject(native.entries+("permissions" to JArray(listOf(obj("action" to str("*"),"resource" to str("*"),"effect" to str("allow")))))))
-            assertIs<LogicalOutcome.Rejected>(bind().receipt.outcome)
-            proof=witness()
-            assertNotNull(observer.observe(requireNotNull(captured),project,CBindAssignment(f.assignment,1,f.intent,0,f.intended.nativeHostId,
-                f.intended.nativeSessionId,f.workspace,listOf(WSourceVariant1Value(WSourceVariant1("artifact",snapshot))),emptyList())))
             val wrongModel=JObject(model.entries+("variant" to str("unexpected-variant")))
-            proof=witness(j=JObject(job.entries+("model" to wrongModel)),n=JObject(native.entries+("model" to wrongModel)))
-            assertIs<LogicalOutcome.Rejected>(bind().receipt.outcome)
             // Pinned native 2.2.5 materializes the absent profile variant as literal default.
             val nativeDefault=JObject(model.entries+("variant" to str("default")))
-            proof=witness(j=JObject(job.entries+("model" to nativeDefault)),n=JObject(native.entries+("model" to nativeDefault)))
-            assertIs<LogicalOutcome.Success>(bind().receipt.outcome)
+            proof=when(case) {
+                "missing" ->null
+                "epoch" ->witness(j=JObject(job.entries+("epoch" to str("b".repeat(64)))))
+                "permissions" ->witness(n=JObject(native.entries+("permissions" to JArray(listOf(obj("action" to str("*"),"resource" to str("*"),"effect" to str("allow")))))))
+                "variant" ->witness(j=JObject(job.entries+("model" to wrongModel)),n=JObject(native.entries+("model" to wrongModel)))
+                "default" ->witness(j=JObject(job.entries+("model" to nativeDefault)),n=JObject(native.entries+("model" to nativeDefault)))
+                "ordinary" ->witness()
+                "split","split-legacy-host" ->splitWitness()
+                "split-wrong-origin" ->splitWitness(mapOf("originSessionID" to str("ses_another_controller")))
+                "split-wrong-host" ->splitWitness(mapOf("workerHostId" to uuid(source.nativeHostId)))
+                "split-missing" ->witness()
+                else ->error("Unknown test case")
+            }
+            val reply=bind()
             val bound=app.coordinationCapture(plannerToken,project).work.assignment(f.assignment)
-            assertEquals("bound",bound.state);assertNull(bound.currentIntent)
-            assertEquals(f.intended.nativeSessionId,requireNotNull(bound.execution).nativeSessionId)
+            if(case in setOf("missing","permissions","variant","split-wrong-origin","split-wrong-host","split-missing","split-legacy-host")) {
+                assertEquals("NATIVE_UNKNOWN",assertIs<LogicalOutcome.Rejected>(reply.receipt.outcome).code)
+                assertTrue(reply.receipt.writes.isEmpty())
+                assertEquals("reserved",bound.state);assertNull(bound.execution)
+                assertEquals(WorkKey.Id(project,f.intent),bound.currentIntent)
+            } else {
+                assertIs<LogicalOutcome.Success>(reply.receipt.outcome)
+                assertEquals("bound",bound.state);assertNull(bound.currentIntent)
+                assertEquals(f.intended.nativeSessionId,requireNotNull(bound.execution).nativeSessionId)
+            }
         }
     }
 }

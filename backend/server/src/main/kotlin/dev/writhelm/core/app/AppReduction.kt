@@ -71,7 +71,10 @@ internal class AppReduction(private val binding: AppBinding) {
             val a=authenticated.actor
             when(val p=command.payload) {
                 is CommandPayload.Propose -> coreResult(base.core.propose(a,p.revision),::revisionKey)
-                is CommandPayload.Request -> coreResult(base.core.request(a,command.projectId,p.requestId,p.packet)) { uuid(it.id) }
+                is CommandPayload.Request -> coreResult(
+                    if((decoded.payload as? CommandPayload.SubmitReview)?.requireReady==true)
+                        base.core.requestReady(a,command.projectId,p.requestId,p.packet)
+                    else base.core.request(a,command.projectId,p.requestId,p.packet)) { uuid(it.id) }
                 is CommandPayload.SubmitReview -> fail(StoreProblem.INTEGRITY)
                 is CommandPayload.Resolve -> coreResult(base.core.resolve(a,command.projectId,p.requestId,p.requestDigest,p.packetDigest,p.answer)) { uuid(it.requestId) }
                 is CommandPayload.Assess -> coreResult(base.core.assess(a,p.assessment)) { uuid(it.assessment.id) }

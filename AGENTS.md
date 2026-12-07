@@ -25,6 +25,20 @@ Read README.md and the document relevant to the assigned task. Do not load all d
 - Follow the binding [H1-10 rule](docs/contracts/agent-workflow.md#h1-10--one-planner-per-harness-chat-document-mediated-coordination)
   and [context continuity contract](docs/contracts/context-continuity.md).
 
+## Session permission invariant
+
+- Agent/session permissions are determined BEFORE the session starts and are NEVER changed after
+  start. No post-start permission mutation (arming, release, widening, narrowing, revoke, rebase or
+  repair writes) is ever required by a Writhelm contract.
+- If a design, fix or test appears to need a permission change after start, treat that as a likely
+  error in our own contract and review it as such — the correct question is why the pre-start
+  permission set was wrong, not how to make the post-start write safe, atomic or conditional.
+  Making an illegitimate post-start write "safer" (CAS, locking, retry, latest-policy rebase,
+  deny re-append) is fixing the wrong thing; this has come up repeatedly and is by design.
+- Owner-side restriction still applies: an owner can stop/hold a session or refuse admission at
+  service boundaries. That is admission control, not permission mutation, and must not be
+  implemented as a runtime permission overwrite racing other writers.
+
 ## Cross-platform development
 
 - Linux, Windows and macOS are target service platforms, not Linux plus remote clients only.

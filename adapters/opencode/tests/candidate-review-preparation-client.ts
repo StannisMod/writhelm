@@ -136,6 +136,8 @@ if(cfg.installedNative){
 }
 const first=prepared??await driver().runController(cfg.selectionJSON,cfg.preparationId,signal)
 assert.equal(first.phase,"binding-confirmed")
+assert.equal(first.contextDelivery,"awaiting-service-review-ticket",
+  "Binding must not fabricate or omit the mandatory review ticket that is issued next")
 const replay=await driver().runController(cfg.selectionJSON,cfg.preparationId,signal)
 assert.equal(replay.phase,"binding-confirmed");assert.equal(contextJSON(first),contextJSON(replay))
 assert.equal(creates,1);assert.equal(trees,1)

@@ -3,7 +3,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import assert from "node:assert/strict"
-import {createHash} from "node:crypto"
+import {createHash,randomUUID} from "node:crypto"
 import {ProjectPreparation,preparationIdentity} from "../src/project-preparation.js"
 import {prepareProjectChecks} from "../src/project-check-preparation.js"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
@@ -54,29 +54,94 @@ await submit("set_task_head",{key:{projectId:c.projectId,taskId},expectedGenerat
 const terms={intentId:"task-v1",projectIntentId:"project-v1",taskId,revision:"1",title:"Synthetic complete preparation",
   approvalRequestIds:[c.requestId],objective:"Implement the exact synthetic approved contract",
   scope:{read:"Selected source and approved contract",write:"Own assigned worktree",decision:"Implementation within approved meaning",exclusions:["Owner decisions","Other worktrees"]},
-  constraints:["Do not invent approvals"],criteria:["The complete exact selected contract is implemented"],
+  constraints:["Do not invent approvals"],verificationProfile:"contract-coverage-v1",criteria:c.clauseIds.map((clauseId:string,i:number)=>({
+    id:"criterion-"+i,statement:"Implement exact approved "+clauseId,
+    clauses:[{approvalRequestId:c.requestId,clauseId}],
+    cases:[{id:"case-"+i,scenario:"Contract-defined behavior for "+clauseId,
+      expected:"The independently specified "+clauseId+" outcome",testId:"future:test:"+clauseId,
+      method:"automated",boundary:i===0?"pure":"native",stage:"acceptance",laterStageReason:null}]})),
+  contextualClauses:[],reviewScope:"Whole result and adequacy of changed AND baseline tests, including independent oracles and missing cases",
+  acceptanceRationale:"Reconcile exact result/cases/runs and independent findings before explicit acceptance",
   escalation:["Hold on ambiguous requirements"],expectedOutput:"Exact candidate and requirement-linked test/review evidence",
   dependencies:[],assessmentRationale:"All synthetic contract clauses and its normative context apply to this whole task"}
 const task=await prep.task(terms,work,knowledge,signal)
 assert.equal(task.launchAuthorized,false)
+const readRecord=async(operation:string,key:any,digest:string)=>{
+  const reply=exactJSON(await work.send("reads",contextJSON({formatVersion:2,projectId:c.projectId,operation,
+    subject:{key,digest}}),signal),()=>{throw Error("invalid exact work read")})
+  assert.equal(reply.kind,"read")
+  return reply.data
+}
+const canonical=await readRecord("read_task_revisions",task.task,task.taskReference.digest)
+assert.deepEqual(canonical.payload.criteria.map((criterion:any)=>criterion.clauses.map((s:any)=>s.reference.clauseId)),c.clauseIds.map((id:string)=>[id]))
+assert.ok(canonical.payload.criteria[0].statement.includes("future:test:"+c.clauseIds[0]))
+const create=JSON.parse((await custody.read("preparation-command",preparationIdentity(scope,terms.intentId,"create-task")))! )
+const verification=create.payload.newVerificationPlan
+const referenceDigest=createHash("sha256").update(contextJSON({formatVersion:1,family:"verification-plans",
+  key:verification.key,payload:verification.data})).digest("hex")
+const canonicalPlan=await readRecord("read_verification_plans",verification.key,referenceDigest)
+assert.deepEqual(canonicalPlan.payload.gates.map((g:any)=>g.boundary),["pure","native","native"])
+assert.ok(canonicalPlan.payload.gates.at(-1).reason.includes("baseline/unchanged"))
+assert.ok(canonicalPlan.payload.reason.includes("Planner: reconcile"))
+const inputs=await readRecord("read_input_manifests",task.manifest.key,task.manifest.digest)
+assert.deepEqual(inputs.payload.items.map((i:any)=>i.source.reference.clauseId).sort(),[...c.clauseIds].sort(),
+  "Full source closure is independent of criterion-specific coverage")
 assert.deepEqual(await prep.task(terms,work,knowledge,signal),task,"Exact original retry must reuse every step")
 const restored=new ProjectPreparation(scope,new LinuxNativeCustody(path.join(c.root,"preparation"),[c.work]),git,native)
 assert.deepEqual(await restored.prepare("project-v1",work,signal),prepared)
 assert.deepEqual(await restored.task(terms,work,knowledge,signal),task)
-const plan=await restored.plan("dispatch-v1",["task-v1"],[{id:"node-test",safeRepeat:true,after:[]}],["node-test"],dispatchChannel,signal)
+const taskIntents=["task-v1"]
+if(c.independentProducers){
+  // Same approved obligations and code/profile, but a genuinely new authoring operation/consumer.
+  const secondTerms={...terms,intentId:"task-v2-independent",taskId:randomUUID(),revision:"0",title:"Second independent producer"}
+  const second=await restored.task(secondTerms,work,knowledge,signal)
+  assert.equal(second.launchAuthorized,false)
+  const secondTask=await readRecord("read_task_revisions",second.task,second.taskReference.digest)
+  const secondInputs=await readRecord("read_input_manifests",second.manifest.key,second.manifest.digest)
+  assert.deepEqual(secondTask.payload.approvedDesign,canonical.payload.approvedDesign)
+  assert.deepEqual(secondTask.payload.base.code,canonical.payload.base.code)
+  assert.deepEqual(secondTask.payload.executionProfile,canonical.payload.executionProfile)
+  assert.notEqual(secondTask.payload.base.knowledgeManifestId,canonical.payload.base.knowledgeManifestId)
+  assert.notDeepEqual(secondInputs.payload.applicability,inputs.payload.applicability)
+  assert.notDeepEqual(secondInputs.payload.declaredClosureAssessment,inputs.payload.declaredClosureAssessment)
+  assert.deepEqual(secondInputs.payload.items,inputs.payload.items)
+  assert.deepEqual(await restored.task(secondTerms,work,knowledge,signal),second)
+  taskIntents.push(secondTerms.intentId)
+  await fs.writeFile(path.join(c.root,"independent-preparation-probe.json"),contextJSON({
+    boundary:"actual canonical HTTP/Node task preparation; no results or grouped-review execution",
+    tasks:[task.taskReference,second.taskReference],manifests:[task.manifest,second.manifest],
+    sameApprovedInputs:true,sameCodeAndProfile:true,distinctKnowledgeManifests:true,distinctApplicability:true,
+    launchAuthorized:false,
+  }))
+}
+const plan=await restored.plan("dispatch-v1",taskIntents,[{id:"node-test",safeRepeat:true,after:[]}],["node-test"],dispatchChannel,signal)
 assert.equal(plan.launchAuthorized,false)
-assert.deepEqual(await restored.plan("dispatch-v1",["task-v1"],[{id:"node-test",safeRepeat:true,after:[]}],["node-test"],dispatchChannel,signal),plan)
+assert.deepEqual(await restored.plan("dispatch-v1",taskIntents,[{id:"node-test",safeRepeat:true,after:[]}],["node-test"],dispatchChannel,signal),plan)
 await assert.rejects(()=>restored.plan("other",["task-v1"],[{id:"untrusted-command",safeRepeat:true,after:[]}],["node-test"],dispatchChannel,signal))
 const otherChat=new ProjectPreparation({...scope,sessionID:"ses_other_chat"},
   new LinuxNativeCustody(path.join(c.root,"preparation"),[c.work]),git,native)
 await assert.rejects(()=>otherChat.load("project-v1"),/PROJECT_NOT_PREPARED/,"Another chat cannot adopt the original preparation")
+// Explicit synthetic historical original. It is never accepted by fresh model-facing authoring.
+const {verificationProfile,contextualClauses,reviewScope,acceptanceRationale,...oldTerms}=terms
+const legacy={...oldTerms,intentId:"historical-task-v0",taskId:randomUUID(),
+  revision:"0",title:"Historical preparation",criteria:["Original generic criterion"]}
+await assert.rejects(()=>prep.task(legacy,work,knowledge,signal),/TASK_VERIFICATION_PROFILE_REQUIRED/)
+await custody.retain("task-preparation",contextJSON([scope.storeId,scope.projectId,scope.controllerId,scope.sessionID,legacy.intentId]),contextJSON(legacy))
+const old=await prep.resumeTask(legacy.intentId,work,knowledge,signal)
+const before=(await custody.scan("preparation-command")).map(v=>v.raw).sort()
+assert.deepEqual(await restored.resumeTask(legacy.intentId,work,knowledge,signal),old)
+assert.deepEqual((await custody.scan("preparation-command")).map(v=>v.raw).sort(),before,"Historical command bytes are not upgraded on replay")
+const historical=await readRecord("read_task_revisions",old.task,old.taskReference.digest)
+assert.equal(historical.payload.criteria[0].statement,"Original generic criterion")
+assert.equal(historical.payload.criteria[0].clauses.length,c.clauseIds.length,"Historical meaning is preserved, not certified as new coverage")
 for(const family of ["task-heads","task-revisions","profiles"]){
   const page=exactJSON(await work.send("reads",contextJSON({formatVersion:2,projectId:c.projectId,operation:"list_work_records",
     subject:{family,taskId:null,cursor:null,pageSize:32}}),signal),()=>{throw Error("invalid service reply")})
   assert.equal(page.kind,"read")
-  assert.equal(page.data.items.length,family==="task-revisions"?2:1)
+  assert.equal(page.data.items.length,(family==="task-revisions"?3:family==="task-heads"?2:1)+
+    (c.independentProducers&&family!=="profiles"?1:0))
   if(family==="task-heads"){
-    const selector=page.data.items[0]
+    const selector=page.data.items.find((item:any)=>item.key.taskId===taskId)
     const head=exactJSON(await work.send("reads",contextJSON({formatVersion:2,projectId:c.projectId,
       operation:"read_task_heads",subject:{key:selector.key,generation:selector.generation}}),signal),()=>{throw Error("Invalid head read")})
     assert.equal(head.data.payload.draft,null,"Finalized predecessor must not remain an unfinished draft frontier")
@@ -87,4 +152,4 @@ await assert.rejects(()=>prep.task({...terms,objective:"Changed original input"}
 await fs.writeFile(path.join(c.work,"owner-untracked.txt"),"preserve me\n")
 await assert.rejects(()=>prep.prepare("different-base",work,signal),/PROJECT_INPUT_DIRTY/)
 assert.equal(await fs.readFile(path.join(c.work,"owner-untracked.txt"),"utf8"),"preserve me\n")
-console.log("PASS connected empty-project preparation: real scoped service, no preseeded profiles/tasks, no model/launch; exact retry/restoration, task/profile navigation, dirty input preservation")
+console.log("PASS connected verification preparation: distinct exact clause/case mappings, canonical boundary/review gates and complete input closure; historical byte-identical recovery; real service, no model/launch")

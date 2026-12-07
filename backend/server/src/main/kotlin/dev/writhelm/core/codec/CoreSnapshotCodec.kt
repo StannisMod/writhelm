@@ -114,7 +114,7 @@ internal class CoreSnapshotCodec(private val admission: JsonLimits=JsonLimits(),
         // this deliberately returns no usable workflow or authority.
     }
     private fun <T> boundary(block: ()->T): T = try { block() } catch(e: CodecFault) { throw e }
-        catch(_: Exception) { refuse(CodecProblem.RESOURCE_UNAVAILABLE) }
+        catch(error: Exception) { throw CodecFault(CodecProblem.RESOURCE_UNAVAILABLE).also {it.initCause(error)} }
 }
 internal fun bodyPath(d: Digest)="core/bodies/${d.hex.take(2)}/${d.hex}.txt"
 private class SnapshotMeter(private val budget: RestoreBudget) {

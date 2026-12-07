@@ -87,9 +87,18 @@ internal class ReviewAppFixture {
         val observe=WorkCommand(id(114),project,CObserveNativeTransitionOperation(CObserveNativeTransition(assignment,3,startId,0,"confirmed",listOf(source),emptyList())))
         install(key(plannerKey) { bridge.work(base,observe,it,H1ObservedFacts(head,observations.facts.copy(native=mapOf(startId to start)),observations.qualifiedProfiles)) })
     }
-    fun publishedActiveApp(onCapture: ()->Unit={},publication: PublicationDriver=PublicationDriver.Native): H1Application {
+    fun publishedActiveApp(onCapture: ()->Unit={},publication: PublicationDriver=PublicationDriver.Native,
+        nativeSafety:NativeRuntimeSafety=UnavailableNativeRuntimeSafety): H1Application =
+        publishedStartApp(true,onCapture,publication,nativeSafety)
+    fun publishedPendingStartApp():H1Application =
+        publishedStartApp(false,{},PublicationDriver.Native,UnavailableNativeRuntimeSafety)
+    fun publishedBoundApp():H1Application =
+        publishedStartApp(false,{},PublicationDriver.Native,UnavailableNativeRuntimeSafety,requestStart=false)
+    private fun publishedStartApp(confirmStart:Boolean,onCapture:()->Unit,publication:PublicationDriver,
+        nativeSafety:NativeRuntimeSafety,requestStart:Boolean=true): H1Application {
         val options=H1Options(H1RuntimeFacts { state,command -> onCapture();H1ObservedFacts(state.basis,runtimeFacts,observations.qualifiedProfiles,
-            NativeExecutionAdmission.expected(state,command)) },AppOptions(admission=AdmissionPolicy(formatVersion=2),publication=publication))
+            NativeExecutionAdmission.expected(state,command)) },AppOptions(admission=AdmissionPolicy(formatVersion=2),publication=publication),
+            nativeSafety=nativeSafety)
         val app=H1Application.initialize(directory(),storeId,H1Genesis(base.core,base.authority.records(),base.work),options)
         fun publish(command: WorkCommand) {
             val result=assertIs<CommandResult.Settled>(app.execute(plannerToken,codec.encodeCommand(command)))
@@ -100,9 +109,11 @@ internal class ReviewAppFixture {
         val subject=WAssignmentSubject(assignment,0)
         runtimeFacts=runtimeFacts.copy(native=mapOf(intent to WorkNativeObservation(subject,intent,correlation,"prepare","confirmed",listOf(source),execution,true,"reserved")))
         publish(WorkCommand(id(110),project,CBindAssignmentOperation(CBindAssignment(assignment,1,intent,0,intended.nativeHostId,intended.nativeSessionId,workspace,listOf(source),emptyList()))))
-        publish(WorkCommand(id(113),project,CRequestNativeTransitionOperation(CRequestNativeTransition(assignment,2,id(111),id(112),"start",null,emptyList()))))
-        runtimeFacts=runtimeFacts.copy(native=mapOf(id(111) to WorkNativeObservation(subject,id(111),id(112),"start","confirmed",listOf(source),execution,false,"bound")))
-        publish(WorkCommand(id(114),project,CObserveNativeTransitionOperation(CObserveNativeTransition(assignment,3,id(111),0,"confirmed",listOf(source),emptyList()))))
+        if(requestStart)publish(WorkCommand(id(113),project,CRequestNativeTransitionOperation(CRequestNativeTransition(assignment,2,id(111),id(112),"start",null,emptyList()))))
+        if(confirmStart){
+            runtimeFacts=runtimeFacts.copy(native=mapOf(id(111) to WorkNativeObservation(subject,id(111),id(112),"start","confirmed",listOf(source),execution,false,"bound")))
+            publish(WorkCommand(id(114),project,CObserveNativeTransitionOperation(CObserveNativeTransition(assignment,3,id(111),0,"confirmed",listOf(source),emptyList()))))
+        }
         return app
     }
 }
