@@ -77,7 +77,7 @@ try{
   assert.equal(await roles.idle({sessionID,background:[]}),"stalled");assert.equal(continuations,1)
   const restored=new NativePlannerProgress(new NativePlannerActivity(plannerStore,activity.scope),registry,order)
   assert.equal((await restored.observe(actual.signal))!.progressJSON,observed.progressJSON)
-  await assert.rejects(tools.get("writhelm_knowledge_command").execute({json:JSON.stringify({formatVersion:1,projectId:cfg.projectId,operation:"resolve_approval"})},actual))
+  assert.equal(tools.has("writhelm_knowledge_command"),false,"raw knowledge command surface is retired; owner-only commands stay unreachable to the model")
   process.stdout.write(JSON.stringify({draftCreated:true,prematureRefused:true,implementationToolsHeld:true,ownerApprovalUnavailableToModel:true,
     plannerProgressReopened:true,plannerContinuedOnce:true,native:"MOCK",service:"REAL"}))
 }finally{await transport?.close();await governor.close();await registration.dispose()}

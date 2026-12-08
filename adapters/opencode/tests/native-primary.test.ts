@@ -692,8 +692,9 @@ test("typed review uses a single submit command and delivers the exact native pa
     const revision=prepareKnowledgeDocument(id,id,id,[{id:"TECH-01",title:"Proposal",text:"Exact text."}],"")
     f.reply(contextJSON({formatVersion:1,kind:"read",operation:"read_revision",basis:{algorithm:"sha1",hex:"a".repeat(40)},
       data:{...revision,bodyDigest:createHash("sha256").update(revision.body).digest("hex"),proposedBy:id}}))
-    const observed=await f.tools.get("writhelm_knowledge_read").execute({operation:"read_revision",subject:{
-      revisionKey:revision.revisionKey,revisionDigest:revision.revisionDigest},format:"canonical"},actual)
+    const observed=await f.tools.get("writhelm_knowledge_read").execute({operation:"read_revision",
+      documentId:revision.revisionKey.document.documentId,revisionId:revision.revisionKey.revisionId,
+      revisionDigest:revision.revisionDigest,format:"canonical"},actual)
     let commands=0,reads=0,requestId=""
     const bundleFixture=JSON.parse(await fs.readFile(new URL("../../tests/fixtures/bundle.json",import.meta.url),"utf8"))
     f.respond((route,raw)=>{
@@ -805,6 +806,29 @@ test("malformed knowledge listing points to its read contract, not service unava
     assert.equal(JSON.parse(valid.content).kind,"read");assert.equal(f.knowledgeReads(),1)
     f.revoke()
     await assert.rejects(tool.execute({json:'{"operation":"list"}'},actual))
+  }finally{await f.governor.close()}
+})
+
+test("flat knowledge read parameters work first try and misshapen input returns named recoverable faults",async()=>{
+  const f=await fixture()
+  try{
+    await f.invoke("session:prompt",{sessionID:"ses_primary",messageID:"msg_flat",prompt:{text:"Inspect current project"}})
+    const tool=f.tools.get("writhelm_knowledge_read"),actual={sessionID:"ses_primary",signal:new AbortController().signal}
+    assert.equal(f.tools.has("writhelm_knowledge_command"),false,"raw knowledge command surface is retired; commands route through preparation helpers")
+    let sent:{route:string;value:any}|undefined
+    f.respond((route,raw)=>{sent={route,value:JSON.parse(raw)};return contextJSON({formatVersion:1,kind:"read",operation:"list_documents",
+      basis:{algorithm:"sha1",hex:"a".repeat(40)},data:{snapshotId:id,nextCursor:null,complete:true,items:[]}})})
+    const listed=await tool.execute({operation:"list_documents"},actual)
+    assert.equal(f.knowledgeReads(),1)
+    assert.equal(sent?.route,"reads")
+    assert.deepEqual(sent?.value.subject,{cursor:null,pageSize:32})
+    assert.match(listed.content,/complete/)
+    await assert.rejects(tool.execute({operation:"list_documents",subject:'{"cursor":null}'},actual),/UNKNOWN_PARAMETER: 'subject'/)
+    await assert.rejects(tool.execute({formatVersion:"1",operation:"list_projects",pageSize:"32"},actual),/UNKNOWN_PARAMETER: 'formatVersion'/)
+    await assert.rejects(tool.execute({operation:"no_such_read"},actual),/UNKNOWN_OPERATION/)
+    await assert.rejects(tool.execute({operation:"read_manifest"},actual),/MISSING_PARAMETER: knowledge read 'read_manifest' requires id/)
+    await assert.rejects(tool.execute({reference:"wr1_"+"A".repeat(24),cursor:"x"},actual),/AMBIGUOUS_PARAMETER/)
+    assert.equal(f.knowledgeReads(),1) // input faults send nothing to the service
   }finally{await f.governor.close()}
 })
 

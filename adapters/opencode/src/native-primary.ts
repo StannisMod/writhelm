@@ -17,9 +17,9 @@ import type { NativePlannerActivity } from "./native-planner-progress.js"
 import {ModelKnowledge,ReviewPreparationHold} from "./model-knowledge.js"
 import {selectReviewDisplay} from "./review-display.js"
 import type {ReviewDisplayCustody} from "./review-display-custody.js"
-import {knowledgeProtocol,operationSchema,validateModelContract,typedKnowledgeReadInput,typedReadInput,modelContractHelp} from "./model-contracts.js"
+import {operationSchema,typedKnowledgeReadInput,typedReadInput,modelContractHelp} from "./model-contracts.js"
 
-export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_command", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_checks", "writhelm_prepare_dispatch", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_prepare_review_inputs", "writhelm_resume_review_inputs", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
+export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_checks", "writhelm_prepare_dispatch", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_prepare_review_inputs", "writhelm_resume_review_inputs", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
 primaryTools.add("writhelm_work_contract")
 primaryTools.add("writhelm_resume_task")
 primaryTools.add("writhelm_recovery_status")
@@ -43,7 +43,7 @@ Fresh tasks use verificationProfile=contract-coverage-v1. Each criterion names i
 Use writhelm_prepare_checks to select fixed trusted recipes within the agreed technical design; missing tests in a new empty project are expected until implementation creates them. Recipes run no checks and install no dependencies during preparation. Never invent command argv or treat an empty passing runner as test coverage. Material stack/design choices still require exact owner approval. An unsupported check recipe holds affected verification, not all safe planning/preparation. Historical campaigns or qualified=true are not per-task readiness. Only after the exact graph is prepared ask for native launch-order selection.
 Before implementation launch, complete required exact contract approval, show a concise dependency graph, and propose the exact dispatch plan with writhelm_request_launch_order. Ask the owner to choose in the native launch-order panel. A proposal or contract approval is NOT launch authorization. Empty edges permit all independently ready work; explicit owner ordering edges wait for prior launch, not completion/acceptance. A changed exact plan/task needs a new choice. Never submit an owner choice yourself.
 Use writhelm_prepare_dispatch with the prepared task intent IDs and bounded check IDs to record that exact graph first. It generates service-bound resource/preparation/start identities without reserving or launching work. Declare safeRepeat honestly for each check; unknown effects never become permission to rerun. Missing verificationConfigured is a visible later verification hold, not permission to invent a command or waive tests.
-Read tools default to readable text and adapter-managed wr1_ references. Follow those references with the SAME read tool; do not reconstruct hashes or substitute latest versions after a stale/expired/denied read. Query references explicitly re-list current navigation; exact references pin immutable selectors/generations. Read handles are not canonical knowledge/work references, approval or authority: request format:canonical only when exact wire metadata is needed to construct an authorized command. Preserve completeness, source text and recorded provenance/status; a proposed or merely read document is not automatically approved.
+Read tools default to readable text and adapter-managed wr1_ references. Knowledge read parameters are flat named values (operation plus cursor/pageSize/ids/digests), never a nested or JSON-encoded subject; the adapter composes the exact wire input. Follow those references with the SAME read tool; do not reconstruct hashes or substitute latest versions after a stale/expired/denied read. Query references explicitly re-list current navigation; exact references pin immutable selectors/generations. Read handles are not canonical knowledge/work references, approval or authority: request format:canonical only when exact wire metadata is needed to construct an authorized command. Preserve completeness, source text and recorded provenance/status; a proposed or merely read document is not automatically approved.
 Project mutation belongs to exact service-bound execution, never unrestricted editing by this primary session or a generic subagent. A ready task is not itself a native execution permit. Current rights, complete pinned inputs, resource claims and native safety must pass immediately before launch. If runtime qualification is unavailable, say work is held; do not claim implementation has started.
 Use writhelm_prepare_worker for the ready-task reservation/passive-receiver/enrollment/bind sequence, not hand-written native IDs or a generic subagent. Its binding-confirmed phase is NOT active execution or evidence that a model started. Retain preparationId and exact selection for recovery. If preparation is held, resolve its actual blocker without inventing a profile qualification or bypassing the service.
 After recording a canonical dispatch plan through the service, activate that exact plan with writhelm_activate_dispatch. This is an internal planning step, not a user button or mode switch. The client reconciles the retained plan automatically after restart; activation does not override task, authority or qualification checks. Never invent another plan identity to bypass an uncertain original effect.
@@ -258,46 +258,24 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     }
     await config.activationStage?.("tools-transform-requested")
     registrations.push(await ctx.tool.transform(editor=>{
-      for(const [name,route,allowed] of [["writhelm_knowledge_command","commands",planningKnowledgeCommands],
-        ["writhelm_knowledge_read","reads",planningKnowledgeReads]] as const)editor.add({name,
-        description:route==="reads"
-           ?"Typed current-authorized knowledge read: operation + subject, or an exact wr1_ reference. Project/version injected by adapter. Readable output by default; no manual hashes or latest fallback. Operation help uses writhelm_schema(name='knowledge-read1')."
-           :"Typed canonical knowledge command: operation, requestKey, payload. Prefer writhelm_propose_document and writhelm_request_review for document/review authoring; they prepare byte ranges, hashes and exact source refs. No owner actions.",
-          input:route==="reads"?typedKnowledgeReadInput:{
-            type:"object",
-            $defs:knowledgeProtocol.commands.propose_revision!.$defs,
-            anyOf:[...planningKnowledgeCommands].map(operation=>{
-              const {$defs,...payload}=operationSchema("commands",operation)
-              return {type:"object",additionalProperties:false,required:["operation","requestKey","payload"],
-                properties:{operation:{const:operation},requestKey:{type:"string",pattern:uuidPattern.source},payload}}
-            })},
-         execute:async(input,actual)=>{
-          if(await selected(actual.sessionID)!=="controller")nativeUnavailable()
-          if(route==="reads"){
-            try{
-              const channel=await registry.planningKnowledgeChannel(actual)
-               return await modelReads.read("knowledge",channel,actual.sessionID,typedReadInput(input,config.projectId),allowed,actual.signal)
-            }catch(error){
-               if(error instanceof ModelReadFault)return {content:`Writhelm knowledge read held: ${error.code}\nNo source content returned. Use typed operation/subject inputs; references are never refreshed automatically.`}
-              throw error
-            }
+      // Flat model surface: the model never authors nested JSON or raw command envelopes. Reads
+      // take named flat parameters and the adapter composes the exact wire subject; commands
+      // route through the preparation helpers below, which compute byte ranges, digests and
+      // request keys adapter-side.
+      editor.add({name:"writhelm_knowledge_read",
+        description:"Typed current-authorized knowledge read with FLAT parameters: operation plus its named parameters (cursor, pageSize, pendingOnly, documentId, revisionId, clauseId, id, exact digests), or an exact wr1_ reference. Never nest or JSON-encode parameters; the adapter composes the exact subject and injects project/version. Readable output by default; no manual hashes or latest fallback. Operation help uses writhelm_schema(name='knowledge-read1').",
+        input:typedKnowledgeReadInput,
+        execute:async(input,actual)=>{
+          if(await selected(actual.sessionID)!=="controller")
+            throw new Error("Writhelm knowledge read held: this chat is not the planning controller for this project. No read was sent.")
+          try{
+            const channel=await registry.planningKnowledgeChannel(actual)
+            return await modelReads.read("knowledge",channel,actual.sessionID,typedReadInput(input,config.projectId),planningKnowledgeReads,actual.signal)
+          }catch(error){
+            if(error instanceof ModelReadFault)return {content:`Writhelm knowledge read held: ${error.code}\nNo source content returned. Use flat operation parameters or an exact reference; references are never refreshed automatically.`}
+            throw error
           }
-           if(!input||typeof input!=="object")nativeUnavailable()
-           // Decode retained old invocations without advertising a raw-JSON authoring path.
-           let raw:unknown
-           if(Object.keys(input).join(",")==="json")raw=(input as {json:unknown}).json
-           else {
-             const v=input as any
-             if(Object.keys(v).sort().join(",")!=="operation,payload,requestKey"||!planningKnowledgeCommands.has(v.operation)||
-               typeof v.requestKey!=="string"||!uuidPattern.test(v.requestKey))nativeUnavailable()
-             validateModelContract(operationSchema("commands",v.operation),v.payload)
-             raw=contextJSON({formatVersion:1,projectId:config.projectId,operation:v.operation,requestKey:v.requestKey,payload:v.payload},2*1024*1024)
-           }
-          if(typeof raw!=="string"||Buffer.byteLength(raw)>2*1024*1024)nativeUnavailable()
-          const command=exactJSON(raw,nativeUnavailable)
-          if(!allowed.has(command.operation)||command.projectId!==config.projectId)nativeUnavailable()
-           return {content:await sendKnowledge(raw,actual)}
-         },options:{codemode:false}})
+        },options:{codemode:false}})
       for(const [name,operation]of [["writhelm_propose_document","propose_document"],["writhelm_request_review","request_review"]] as const)
         editor.add({name,description:operation==="propose_document"
            ?"Propose English contract clauses: one independently discussable norm per permanent ID, not one topic section. context is a normative dependency, NOT introductory prose. Adapter prepares exact bytes/spans/digests. Stable intentId retries the SAME proposal; not approval."
@@ -346,7 +324,8 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
         input:{type:"object",additionalProperties:false,required:["name"],properties:{name:{type:"string",enum:Object.keys(config.schemas)},
           operation:{type:"string",maxLength:128},definition:{type:"string",maxLength:128},file:{type:"string",maxLength:256},offset:{type:"integer",minimum:0}}},
         execute:async(input,actual)=>{
-          if(await selected(actual.sessionID)!=="controller")nativeUnavailable()
+          if(await selected(actual.sessionID)!=="controller")
+            throw new Error("Writhelm schema help held: this chat is not the planning controller for this project. No help was returned.")
           return {content:modelContractHelp(config.schemas,input)}
         },options:{codemode:false}})
     }))
