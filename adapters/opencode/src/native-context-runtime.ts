@@ -20,7 +20,7 @@ export type NativeContextConfiguration = Readonly<{
   storeId: string; projectId: string; controllerId: string; hostId: string
   controllerSessionID: string; assignmentSessionIDs: readonly string[]
   workerProfile?: ContextExtractionProfile
-  controllerProfile?: Readonly<{ extraction: ContextExtractionProfile; governingTaskJSON: string }>
+  controllerProfile?: Readonly<{ extraction: ContextExtractionProfile; governingTaskJSON: string | null }>
 }>
 const io = <A>(f: () => Promise<A>) => Effect.tryPromise({ try: f, catch: () => new Error("protected native context bootstrap unavailable") })
 
@@ -31,7 +31,7 @@ const io = <A>(f: () => Promise<A>) => Effect.tryPromise({ try: f, catch: () => 
 export function registerNativeTaskContext(ctx: Plugin.Context, native: OpenCodeClient, config: NativeContextConfiguration):
   Effect.Effect<Readonly<{ worker: NativeWorkerRestoration; controller?: NativeControllerRestoration }>, unknown, Scope.Scope> {
   return Effect.gen(function* () {
-    if (process.platform !== "linux" || ctx.app.version !== "2.2.5" || !path.isAbsolute(config.root)
+    if (process.platform !== "linux" || !["2.2.5","2.4.2"].includes(ctx.app.version) || !path.isAbsolute(config.root)
       || config.serviceProof.length !== 32 || config.assignmentSessionIDs.length > 256
       || !config.workerProfile && !config.controllerProfile) return yield* Effect.fail(new Error("unqualified native context profile"))
     const roots = yield* io(() => Promise.all([config.controllerSessionID, ...config.assignmentSessionIDs].map(async sessionID => {

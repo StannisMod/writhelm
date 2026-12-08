@@ -101,6 +101,76 @@ class H1ImportCleanupPlansTest {
         assertEquals(0,build.waitFor(),log)
         return output
     }
+    /** Linux x86_64 test supervisor only. Executes the unchanged packaged helper and pauses
+     * its owned child at the actual source-capture syscall, after durable request/lock acquisition. */
+    internal fun writerTracer(root:Path):Path {
+        require(System.getProperty("os.arch")=="amd64"){"Unqualified ptrace test architecture"}
+        Files.createDirectories(root)
+        val source=root.resolve("trace.c");val binary=root.resolve("trace")
+        Files.writeString(source,"""
+            #define _GNU_SOURCE
+            #include <sys/ptrace.h>
+            #include <sys/wait.h>
+            #include <sys/syscall.h>
+            #include <stdint.h>
+            #include <signal.h>
+            #include <unistd.h>
+            #include <fcntl.h>
+            #include <errno.h>
+            #include <stdio.h>
+            #include <string.h>
+            #include <time.h>
+            #ifndef __x86_64__
+            #error Unqualified tracing architecture
+            #endif
+            struct syscall_info { uint8_t op,pad[3]; uint32_t arch; uint64_t ip,sp,data[8]; };
+            static int save(const char *root,const char *name,pid_t pid,int signal_number){
+              char path[4096];if(snprintf(path,sizeof path,"%s/%s",root,name)>=(int)sizeof path)return -1;
+              int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);if(fd<0)return -1;
+              int ok=dprintf(fd,"{\"pid\":%ld,\"signal\":%d,\"reaped\":%s}\n",(long)pid,signal_number,signal_number?"true":"false")>0;
+              if(fsync(fd)){ok=0;}
+              close(fd);return ok?0:-1;
+            }
+            int main(int argc,char **argv){
+              if(argc!=3)return 2;
+              pid_t child=fork();if(child<0)return 3;
+              if(!child){
+                if(ptrace(PTRACE_TRACEME,0,0,0))_exit(4);
+                raise(SIGSTOP);execl(argv[1],argv[1],"--request",(char *)0);_exit(5);
+              }
+              int status;if(waitpid(child,&status,0)!=child||!WIFSTOPPED(status))return 6;
+              if(ptrace(PTRACE_SETOPTIONS,child,0,PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACEEXEC|PTRACE_O_EXITKILL))return 7;
+              for(;;){
+                if(ptrace(PTRACE_SYSCALL,child,0,0))return 8;
+                if(waitpid(child,&status,0)!=child)return 9;
+                if(WIFEXITED(status))return WEXITSTATUS(status);
+                if(WIFSIGNALED(status))return 10;
+                if(!WIFSTOPPED(status)||WSTOPSIG(status)!=(SIGTRAP|0x80))continue;
+                struct syscall_info info={0};
+                if(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof info,&info)<0)return 11;
+                if(info.op!=1||info.arch!=0xc000003e||info.data[0]!=SYS_renameat2)continue;
+                errno=0;long word=ptrace(PTRACE_PEEKDATA,child,(void *)(uintptr_t)info.data[4],0);
+                if(errno||memcmp(&word,"before",7))continue;
+                if(save(argv[2],"paused.json",child,0))return 12;
+                char control[4096];if(snprintf(control,sizeof control,"%s/terminate",argv[2])>=(int)sizeof control)return 13;
+                struct timespec pause={0,25000000};
+                while(access(control,F_OK)){if(errno!=ENOENT)return 14;nanosleep(&pause,0);}
+                if(kill(child,SIGKILL))return 15;
+                for(;;){
+                  if(waitpid(child,&status,0)!=child)return 16;
+                  if(!WIFSTOPPED(status))break;
+                  if(ptrace(PTRACE_CONT,child,0,SIGKILL))return 17;
+                }
+                if(!WIFSIGNALED(status)||WTERMSIG(status)!=SIGKILL)return 18;
+                return save(argv[2],"closed.json",child,SIGKILL)?19:0;
+              }
+            }
+        """.trimIndent())
+        val build=ProcessBuilder("/usr/bin/cc","-std=c11","-O2","-Wall","-Wextra","-Werror",
+            source.toString(),"-o",binary.toString()).redirectErrorStream(true).start()
+        val log=build.inputStream.readAllBytes().decodeToString()
+        assertEquals(0,build.waitFor(),log);return binary
+    }
     private fun run(helper:Path,request:ByteArray,crash:Boolean=false):Pair<Int,String> {
         val builder=ProcessBuilder(helper.toString(),"--request")
         builder.environment().clear()
@@ -124,7 +194,8 @@ class H1ImportCleanupPlansTest {
             val p=plan(app).fields("formatVersion","intentId","requestBase64","fenceBase64")
             original=Base64.getDecoder().decode(p.getValue("requestBase64").string())
             val fence=Base64.getDecoder().decode(p.getValue("fenceBase64").string())
-            assertTrue(run(helper,fence).second.contains("\"FENCED\""))
+            val fenced=run(helper,fence)
+            assertTrue(fenced.second.contains("\"FENCED\""),"Native fence result: $fenced")
             assertEquals(86,run(helper,original,true).first)
             assertFalse(Files.exists(e.source.resolve("AGENTS.md")))
             val s=state(app)
@@ -210,6 +281,8 @@ class H1ImportCleanupPlansTest {
         packagedJourney(false)
     @Test fun `owned Git checkpoint preserves dirty owner files and publisher replay never creates another commit`() =
         packagedJourney(true)
+    @Test fun `explicit original Git checkpoint recovery survives native crash and keeps readiness held by owner dirt`() =
+        packagedJourney(true,gitRecovery=true)
     @Test fun `frozen handoff survives publisher restart and fences late old native request`() =
         packagedJourney(false,true)
     @Test fun `different controller activates only after shared native journal fence`() =
@@ -220,14 +293,49 @@ class H1ImportCleanupPlansTest {
         packagedJourney(false,true,true,true)
     @Test fun `native owner surface opens and consents through actual publisher then completes cleanup`() =
         packagedJourney(false,ownerSurface=true)
+    @Test fun `native owner handoff surface freezes fences activates and explicitly recovers pending cleanup`() =
+        packagedJourney(false,handoff=true,pending=true,ownerSurface=true)
+    @Test fun `real Electron owner panel consents transfers and cold audits without automatic cleanup`() =
+        packagedJourney(false,handoff=true,ownerSurface=true,guiOwner=true)
+    @Test fun `distinct Electron owner chats transfer across cold restart and reject the old owner without cleanup`() =
+        packagedJourney(false,handoff=true,differentController=true,ownerSurface=true,guiOwner=true)
+    @Test fun `held import keeps native transport without starting the ordinary work engine`() {
+        val e=environment();val f=JointFixture()
+        H1Application.initialize(directory(),storeId,H1Genesis(f.base.core,f.base.authority.records(),f.base.work),options(e)).use {app->
+            prepare(app,e)
+            var connects=0
+            NativeRuntimeEndpoint(app,project,owner.controllerId,host,ByteArray(32){4},{connects++}).use {endpoint->
+                val request=StrictJson.encode(obj("formatVersion" to num(1),"operation" to str("connect"),"projectId" to uuid(project)))
+                val current=endpoint.read(plannerToken,request)
+                assertEquals(200,current.status)
+                assertEquals("runtime-connected",(current.value as JObject).entries.getValue("kind").string())
+                assertEquals(1,connects)
+                send(app,ImportPayload.FreezeOwnership(id(2996),owner.copy(generation=1),host),ownerToken)
+                val held=endpoint.read(plannerToken,request)
+                assertEquals(200,held.status)
+                assertEquals("runtime-held",(held.value as JObject).entries.getValue("kind").string())
+                assertEquals(1,connects,"Held native startup must not invoke ordinary dispatch connection")
+                assertTrue(state(app).ownershipFrozen)
+                assertEquals("X0\n",Files.readString(e.source.resolve("AGENTS.md")))
+            }
+        }
+    }
+    @Test fun `live unknown cleanup writer holds transfer beyond deadline until owned child is reaped then explicitly recovers`() =
+        packagedJourney(false,handoff=true,pending=true,ownerSurface=true,unknownWriter=true)
+    @Test fun `pending intent survives two canonical generations and cold publisher audit before recovery`() =
+        packagedJourney(false,handoff=true,pending=true,repeatedTransfer=true)
 
     private fun packagedJourney(gitProject:Boolean,handoff:Boolean=false,differentController:Boolean=false,
-        pending:Boolean=false,ownerSurface:Boolean=false) {
+        pending:Boolean=false,ownerSurface:Boolean=false,repeatedTransfer:Boolean=false,guiOwner:Boolean=false,unknownWriter:Boolean=false,gitRecovery:Boolean=false) {
         val node=System.getenv("WRITHELM_NODE")
         val driver=System.getenv("WRITHELM_IMPORT_NATIVE_DRIVER")
         org.junit.jupiter.api.Assumptions.assumeTrue(node!=null && driver!=null,
             "Explicit model-free compiled native driver and Node required")
+        if(guiOwner)org.junit.jupiter.api.Assumptions.assumeTrue(!System.getenv("WRITHELM_ELECTRON").isNullOrBlank(),
+            "Explicit isolated Electron required for the operational GUI campaign")
         val e=environment();val operational=e.privateRoot;val enrollmentRoot=directory();val store=directory()
+        if(unknownWriter)Files.writeString(e.source.resolve("application.bin"),"UNRELATED_APPLICATION_BYTES\n")
+        if(guiOwner)Files.writeString(e.source.resolve("owner-application.txt"),"unrelated application bytes\n")
         fun git(vararg args:String):String {
             val builder=ProcessBuilder(listOf("/usr/bin/git","-c","user.name=Synthetic owner",
                 "-c","user.email=owner@invalid","-C",e.source.toString())+args)
@@ -280,9 +388,10 @@ class H1ImportCleanupPlansTest {
         val server=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
         server.createContext("/internal/native/v1") { exchange ->
             try {
-                NativeRuntimeEndpoint(app,project,owner.controllerId,host,proof).use { endpoint ->
+                val token=exchange.requestHeaders.getFirst("Authorization").removePrefix("Bearer ")
+                val controller=if(guiOwner&&differentController&&token==token(id(2993)))id(2991)else owner.controllerId
+                NativeRuntimeEndpoint(app,project,controller,host,proof).use { endpoint ->
                     require(endpoint.accepts(exchange.requestHeaders.getFirst("X-Writhelm-Native-Proof")))
-                    val token=exchange.requestHeaders.getFirst("Authorization").removePrefix("Bearer ")
                     val reply=endpoint.read(token,exchange.requestBody.readNBytes(16385))
                     val bytes=reply.bytes(4*1024*1024)
                     exchange.responseHeaders.set("Content-Type","application/json")
@@ -310,9 +419,10 @@ class H1ImportCleanupPlansTest {
             "serviceOrigin" to str("http://127.0.0.1:${server.address.port}"),"transportOrigin" to str(nativeOrigin),
             "serviceProof" to str(proofText),"transportProof" to str(proofText),"token" to str(plannerToken),
             "storeId" to uuid(storeId),"projectId" to uuid(project),"controllerId" to uuid(owner.controllerId),
-            "hostId" to uuid(host),"sessionId" to str(owner.sessionId),"ownerToken" to str(ownerToken))))
-        fun start():Process {
-            val builder=ProcessBuilder(node,"--conditions=browser",driver,configuration.toString())
+            "hostId" to uuid(host),"sessionId" to str(owner.sessionId),"ownerToken" to str(ownerToken),
+            "guiOwner" to JBoolean(guiOwner),"gitCut" to JBoolean(gitRecovery),"electron" to str(System.getenv("WRITHELM_ELECTRON")?:""))))
+        fun start(config:Path=configuration):Process {
+            val builder=ProcessBuilder(node,"--conditions=browser",driver,config.toString())
                 .redirectError(ProcessBuilder.Redirect.appendTo(operational.resolve("driver.log").toFile()))
             builder.environment().clear();builder.environment().putAll(mapOf("LANG" to "C","LC_ALL" to "C"))
             val child=builder.start()
@@ -330,6 +440,13 @@ class H1ImportCleanupPlansTest {
             }
         }
         var child:Process?=null
+        var writer:Process?=null
+        val writerControl=operational.resolve("writer-control")
+        var writerPid:Long?=null
+        var retainedRequest:Path?=null
+        var retainedRequestBytes:ByteArray?=null
+        var heldChecks=0
+        var heldMillis=0L
         try {
             child=start()
             if(ownerSurface){
@@ -346,30 +463,112 @@ class H1ImportCleanupPlansTest {
             if(handoff){
                 val replacement=if(differentController)ImportActor(id(2991),"ses_replacement_import",1) else owner.copy(generation=1)
                 val replacementKey=id(2993)
+                var targetConfiguration=configuration
+                var targetBinding:LinuxTestClientEnrollment.Controller?=null
+                var targetRootBinding:Digest?=null
                 if(differentController){
                     success(app.execute(ownerToken,Auth3CommandCodec().encode(Auth3Command(id(2994),project,
                         Auth3Payload.RegisterController(replacement.controllerId,id(2992),replacementKey,
                             CredentialVerifier.digest(storeId,project,id(2992),replacementKey,secret(2993)))))))
                     installed.enroll(LinuxTestClientEnrollment.Controller(e.source,project,replacement.controllerId,id(2992),
                         replacementKey,token(replacementKey),replacement.sessionId),host,operational,control,shared)
+                    if(guiOwner){
+                        targetBinding=LinuxTestClientEnrollment.Controller(e.source,project,replacement.controllerId,id(2992),
+                            replacementKey,token(replacementKey),replacement.sessionId)
+                        targetRootBinding=digest((installed.enrollment(project,replacement.controllerId,host) as JObject).entries.getValue("rootBinding"))
+                        val original=StrictJson.decode(Files.readAllBytes(configuration)) as JObject
+                        Files.write(configuration,StrictJson.encode(JObject(original.entries+mapOf(
+                            "targetControllerId" to uuid(replacement.controllerId),"targetSessionId" to str(replacement.sessionId)))))
+                        targetConfiguration=operational.resolve("target-driver.json")
+                        Files.createFile(targetConfiguration,java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                            java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")))
+                        Files.write(targetConfiguration,StrictJson.encode(JObject(original.entries+mapOf(
+                            "controllerId" to uuid(replacement.controllerId),"sessionId" to str(replacement.sessionId),
+                            "token" to str(token(replacementKey))))))
+                    }
                 }
                 val old=plan(app) as JObject
                 val oldRequest=Base64.getDecoder().decode(old.entries.getValue("requestBase64").string())
                 if(pending){
-                    val binary=helper()
+                    val binary=if(unknownWriter)deployment.install().first else helper()
                     assertTrue(run(binary,Base64.getDecoder().decode(old.entries.getValue("fenceBase64").string())).second.contains("FENCED"))
-                    assertEquals(86,run(binary,oldRequest,true).first)
-                    assertFalse(Files.exists(e.source.resolve("AGENTS.md")))
+                    if(unknownWriter){
+                        val tracer=writerTracer(writerControl)
+                        writer=ProcessBuilder(tracer.toString(),binary.toString(),writerControl.toString())
+                            .apply {environment().clear();environment().putAll(mapOf("LANG" to "C","LC_ALL" to "C"))}.start()
+                        writer.outputStream.use {it.write(oldRequest)}
+                        val deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                        while(!Files.exists(writerControl.resolve("paused.json"))&&writer.isAlive&&System.nanoTime()<deadline)Thread.sleep(10)
+                        assertTrue(Files.exists(writerControl.resolve("paused.json")),"Owned helper did not reach the deterministic capture boundary")
+                        val paused=StrictJson.decode(Files.readAllBytes(writerControl.resolve("paused.json"))) as JObject
+                        writerPid=paused.entries.getValue("pid").long()
+                        assertEquals(binary.toRealPath(),Path.of("/proc/$writerPid/exe").toRealPath())
+                        assertEquals("X0\n",Files.readString(e.source.resolve("AGENTS.md")))
+                        retainedRequest=Files.walk(shared.resolve("recovery")).use {paths->paths.filter {p->
+                            p.fileName.toString()=="request"&&p.parent.fileName.toString()==intent.toString().replace("-","")}.toList().single()}
+                        retainedRequestBytes=Files.readAllBytes(retainedRequest)
+                        assertContentEquals(oldRequest.copyOfRange(12,oldRequest.size),retainedRequestBytes)
+                        assertNull(control.cleanupImportOriginal(intent))
+                    }else{
+                        assertEquals(86,run(binary,oldRequest,true).first)
+                        assertFalse(Files.exists(e.source.resolve("AGENTS.md")))
+                    }
                 }
-                val transfer=id(2990)
-                send(app,ImportPayload.FreezeOwnership(transfer,replacement,host),ownerToken)
+                fun ownerAction(action:String,config:Path=configuration) {
+                    val process=ProcessBuilder(node,"--conditions=browser",
+                        Path.of(driver).resolveSibling("import-owner-driver.js").toString(),config.toString(),action)
+                        .redirectErrorStream(true).start()
+                    val output=process.inputStream.readAllBytes().decodeToString()
+                    assertEquals(0,process.waitFor(),output)
+                }
+                if(ownerSurface)ownerAction("freeze")
+                else send(app,ImportPayload.FreezeOwnership(id(2990),replacement,host),ownerToken)
+                val transfer=state(app).ownership.last().id
                 assertTrue(state(app).ownershipFrozen)
+                if(guiOwner&&differentController){stop(requireNotNull(child));child=null}
                 app.close()
                 installed=InstalledImportRuntime(enrollmentRoot)
                 app=H1Application.open(store,storeId,settings())
                 installed.enroll(nativeBinding,host,operational,control,shared)
+                if(guiOwner&&differentController){
+                    installed.enroll(requireNotNull(targetBinding),host,operational,control,shared)
+                    child=start(targetConfiguration)
+                }
                 assertTrue(state(app).ownershipFrozen)
-                val fenced=if(differentController){
+                if(unknownWriter){
+                    val frozen=ImportCodec.encode(state(app))
+                    fun held(){
+                        assertTrue(requireNotNull(writer).isAlive)
+                        val refused=control.fenceImportOwnership(operation,transfer).fields("status","evidence")
+                        assertEquals("HELD",refused.getValue("status").string())
+                        assertSame(JNull,refused.getValue("evidence"))
+                        assertContentEquals(frozen,ImportCodec.encode(state(app)))
+                        assertEquals("X0\n",Files.readString(e.source.resolve("AGENTS.md")))
+                        assertNull(state(app).cleanup.getValue(sourceId).confirmedEvidence)
+                        assertNull(control.cleanupImportOriginal(intent))
+                        heldChecks++
+                    }
+                    val holdStarted=System.nanoTime()
+                    held()
+                    Thread.sleep(9100) // Exceed native cleanup's 8s reply deadline; elapsed time cannot fence.
+                    held()
+                    heldMillis=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-holdStarted)
+                    assertTrue(heldMillis>=9100)
+                    Files.writeString(writerControl.resolve("terminate"),"explicit test-owner termination\n")
+                    assertTrue(requireNotNull(writer).waitFor(10,java.util.concurrent.TimeUnit.SECONDS))
+                    assertEquals(0,requireNotNull(writer).exitValue())
+                    val closed=StrictJson.decode(Files.readAllBytes(writerControl.resolve("closed.json"))) as JObject
+                    assertEquals(writerPid,closed.entries.getValue("pid").long())
+                    assertEquals(9,closed.entries.getValue("signal").long().toInt())
+                    assertEquals(JBoolean(true),closed.entries.getValue("reaped"))
+                    assertTrue(requireNotNull(writer).inputStream.readAllBytes().isEmpty(),"Terminated original writer must not report AFTER")
+                    assertContentEquals(retainedRequestBytes,Files.readAllBytes(requireNotNull(retainedRequest)))
+                    assertEquals("X0\n",Files.readString(e.source.resolve("AGENTS.md")))
+                }
+                val fenced=if(ownerSurface){
+                    ownerAction("activate",targetConfiguration)
+                    mapOf("status" to str("FENCED"),"evidence" to digest(state(app).ownership.last().fence!!))
+                }else if(differentController){
                     val p=app.nativeImportOwnershipPlan(token(replacementKey),project,replacement.controllerId,host,operation,transfer)
                         .fields("formatVersion","importId","transferId","requests")
                     val binary=helper()
@@ -378,14 +577,94 @@ class H1ImportCleanupPlansTest {
                     mapOf("status" to str("FENCED"),"evidence" to digest(Digest.of(request)))
                 }else control.fenceImportOwnership(operation,transfer).fields("status","evidence")
                 assertEquals("FENCED",fenced.getValue("status").string())
-                assertEquals(!pending,Files.exists(e.source.resolve("AGENTS.md")))
+                assertEquals(!pending||unknownWriter,Files.exists(e.source.resolve("AGENTS.md")))
                 val binary=helper()
                 assertEquals("STALE",StrictJson.decode(run(binary,oldRequest).second.toByteArray())
                     .fields("formatVersion","profile","status","effectId","leaseToken","contextDigest","rootDevice","rootInode")
                     .getValue("status").string())
-                send(app,ImportPayload.ActivateOwnership(transfer,digest(fenced.getValue("evidence"))),ownerToken)
+                if(!ownerSurface)send(app,ImportPayload.ActivateOwnership(transfer,digest(fenced.getValue("evidence"))),ownerToken)
                 assertEquals(1,state(app).owner.generation)
                 assertFalse(state(app).ownershipFrozen)
+                if(guiOwner){
+                    val current=state(app)
+                    fun importHead()=StrictJson.encode((app.readImport(ownerToken,project,operation) as JObject).entries.getValue("basis")).decodeToString()
+                    assertEquals(replacement,current.owner)
+                    if(differentController){
+                        assertFails{plan(app)}
+                        val beforeRejection=importHead()
+                        ownerAction("stale-owner")
+                        assertEquals(beforeRejection,importHead())
+                        val rejected=StrictJson.decode(Files.readAllBytes(operational.resolve("owner-gui/stale-owner-result.json"))) as JObject
+                        assertEquals(JBoolean(true),rejected.entries.getValue("rejected"))
+                        assertEquals(JBoolean(true),rejected.entries.getValue("realElectronIPC"))
+                        assertEquals(owner.controllerId,uuid(rejected.entries.getValue("controllerId")))
+                        assertEquals(owner.sessionId,rejected.entries.getValue("sessionId").string())
+                        assertTrue(rejected.entries.getValue("nativeOperations").list().isEmpty())
+                        assertTrue(rejected.entries.getValue("publishedOperations").list().isEmpty())
+                        assertNotNull(app.nativeImportCleanupPlan(token(replacementKey),project,replacement.controllerId,host,intent))
+                    }
+                    assertEquals(binding,digest((installed.enrollment(project,owner.controllerId,host) as JObject).entries.getValue("rootBinding")))
+                    assertEquals("X0\n",Files.readString(e.source.resolve("AGENTS.md")))
+                    assertEquals("unrelated application bytes\n",Files.readString(e.source.resolve("owner-application.txt")))
+                    assertTrue(current.cleanup.values.all {it.confirmedEvidence==null})
+                    val before=importHead()
+                    app.close();installed=InstalledImportRuntime(enrollmentRoot)
+                    app=H1Application.open(store,storeId,settings())
+                    installed.enroll(nativeBinding,host,operational,control,shared)
+                    if(differentController)installed.enroll(requireNotNull(targetBinding),host,operational,control,shared)
+                    assertEquals(before,importHead())
+                    assertEquals(current.owner,state(app).owner)
+                    assertEquals(owner,state(app).ownership.last().from)
+                    assertEquals(replacement,state(app).ownership.last().target)
+                    assertNotNull(state(app).ownership.last().fence)
+                    if(differentController){
+                        assertFails{plan(app)}
+                        assertEquals(targetRootBinding,digest((installed.enrollment(project,replacement.controllerId,host) as JObject).entries.getValue("rootBinding")))
+                    }
+                    assertEquals(binding,digest((installed.enrollment(project,owner.controllerId,host) as JObject).entries.getValue("rootBinding")))
+                    assertEquals("X0\n",Files.readString(e.source.resolve("AGENTS.md")))
+                    assertEquals("unrelated application bytes\n",Files.readString(e.source.resolve("owner-application.txt")))
+                    assertFalse(Files.exists(e.source.resolve(".git")))
+                    for(action in listOf("consent","freeze","activate")){
+                        val receipt=StrictJson.decode(Files.readAllBytes(operational.resolve("owner-gui/$action-result.json"))) as JObject
+                        assertEquals(JBoolean(true),receipt.entries.getValue("realElectronIPC"))
+                        assertEquals(JBoolean(true),receipt.entries.getValue("productionPanel"))
+                        assertEquals(JBoolean(true),receipt.entries.getValue("productionOwner"))
+                        assertEquals(storeId,uuid(receipt.entries.getValue("storeId")))
+                        assertEquals(project,uuid(receipt.entries.getValue("projectId")))
+                        val actor=if(action=="activate")replacement else owner
+                        assertEquals(actor.controllerId,uuid(receipt.entries.getValue("controllerId")))
+                        assertEquals(actor.sessionId,receipt.entries.getValue("sessionId").string())
+                        assertEquals(host,uuid(receipt.entries.getValue("hostId")))
+                        assertEquals(0,receipt.entries.getValue("cleanupInvocations").long().toInt())
+                        val native=receipt.entries.getValue("nativeOperations").list().map {it.string()}
+                        assertEquals(if(action=="activate")listOf("import-ownership-fence")else emptyList(),native)
+                        val publications=receipt.entries.getValue("publishedOperations").list().map {it.string()}
+                        assertEquals(when(action){
+                            "consent"->listOf("open_import","import_begin_import")
+                            "freeze"->listOf("import_freeze_ownership")
+                            else->listOf("import_activate_ownership")
+                        },publications)
+                    }
+                    return
+                }
+                if(repeatedTransfer){
+                    val second=id(2995)
+                    send(app,ImportPayload.FreezeOwnership(second,owner.copy(generation=2),host),ownerToken)
+                    assertFalse(Files.exists(e.source.resolve("AGENTS.md")),"Freeze cannot resume pending cleanup")
+                    app.close()
+                    installed=InstalledImportRuntime(enrollmentRoot)
+                    app=H1Application.open(store,storeId,settings())
+                    installed.enroll(nativeBinding,host,operational,control,shared)
+                    val next=control.fenceImportOwnership(operation,second).fields("status","evidence")
+                    assertEquals("FENCED",next.getValue("status").string())
+                    assertFalse(Files.exists(e.source.resolve("AGENTS.md")),"Fence cannot resume pending cleanup")
+                    send(app,ImportPayload.ActivateOwnership(second,digest(next.getValue("evidence"))),ownerToken)
+                    assertEquals(2,state(app).owner.generation)
+                    assertEquals("STALE",StrictJson.decode(run(binary,oldRequest).second.toByteArray())
+                        .fields("formatVersion","profile","status","effectId","leaseToken","contextDigest","rootDevice","rootInode")
+                        .getValue("status").string())
+                }
                 if(differentController){
                     assertEquals(replacement,state(app).owner)
                     assertFails{plan(app)}
@@ -407,8 +686,13 @@ class H1ImportCleanupPlansTest {
             }
             val outcome=control.cleanupImport(intent,pending).fields("status","receiptDigest")
             assertEquals("AFTER",outcome.getValue("status").string())
+            if(unknownWriter){
+                assertEquals(intent,state(app).cleanup.getValue(sourceId).intentId)
+                assertContentEquals(retainedRequestBytes,Files.readAllBytes(requireNotNull(retainedRequest)))
+                assertEquals("UNRELATED_APPLICATION_BYTES\n",Files.readString(e.source.resolve("application.bin")))
+            }
             assertFalse(Files.exists(e.source.resolve("AGENTS.md")))
-            stop(child);child=null
+            stop(requireNotNull(child));child=null
             app.close()
             // Cold audit runs before native transport is restarted.
             installed=InstalledImportRuntime(enrollmentRoot)
@@ -425,7 +709,27 @@ class H1ImportCleanupPlansTest {
             // The user moves their recreated file aside; the system must not
             // include or delete it as another cleanup effect.
             Files.move(e.source.resolve("AGENTS.md"),e.source.parent.resolve("user-recreated-${UUID.randomUUID()}"))
-            val checkpoint=control.checkpointImport(operation)
+            val checkpoint=if(gitRecovery){
+                val index=Files.readAllBytes(e.source.resolve(".git/index"))
+                assertFails {control.checkpointImport(operation)}
+                assertTrue(requireNotNull(child).waitFor(10,java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(86,requireNotNull(child).exitValue());child=null
+                assertEquals(gitBase,git("rev-parse","HEAD"))
+                assertContentEquals(index,Files.readAllBytes(e.source.resolve(".git/index")))
+                child=start()
+                assertFails {control.checkpointImport(operation)} // Ordinary retries never adopt an unresolved original.
+                assertEquals(gitBase,git("rev-parse","HEAD"))
+                val response=java.net.http.HttpClient.newHttpClient().send(
+                    java.net.http.HttpRequest.newBuilder(java.net.URI(nativeOrigin+"/native/v1"))
+                        .header("Content-Type","application/json").header("X-Writhelm-Native-Proof",proofText)
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(StrictJson.encode(obj(
+                            "formatVersion" to num(1),"operation" to str("import-git-recover"),"importId" to uuid(operation)))))
+                        .build(),java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+                assertEquals(200,response.statusCode(),response.body().decodeToString())
+                val result=StrictJson.decode(response.body()).fields("formatVersion","kind","result")
+                assertEquals(str("native-result"),result.getValue("kind"))
+                result.getValue("result").string().toByteArray(Charsets.UTF_8)
+            }else control.checkpointImport(operation)
             val checkpointJson=StrictJson.decode(checkpoint) as JObject
             if(gitProject) {
                 assertEquals("clean-owned-cleanup-commit",checkpointJson.entries.getValue("kind").string())
@@ -476,6 +780,20 @@ class H1ImportCleanupPlansTest {
             assertTrue(replay.commandReplayed)
             assertEquals(1,lostPublications)
             if(gitProject)assertEquals(head,git("rev-parse","HEAD"))
-        }finally{child?.let(::stop);app.close();control.close();server.stop(0)}
+            if(unknownWriter){
+                assertEquals(intent,state(app).cleanup.getValue(sourceId).intentId)
+                assertContentEquals(retainedRequestBytes,Files.readAllBytes(requireNotNull(retainedRequest)))
+                assertEquals("UNRELATED_APPLICATION_BYTES\n",Files.readString(e.source.resolve("application.bin")))
+                Files.write(operational.resolve("unknown-writer-result.json"),StrictJson.encode(obj(
+                    "heldBeforeExit" to JBoolean(true),"heldBeyondReplyDeadline" to JBoolean(true),
+                    "heldChecks" to num(heldChecks),"heldElapsedMillis" to str(heldMillis.toString()),
+                    "ownedWriterReaped" to JBoolean(true),"explicitRecovery" to JBoolean(true),
+                    "sameIntent" to uuid(intent),"canonicalCompleted" to JBoolean(true),"unrelatedBytesPreserved" to JBoolean(true))))
+            }
+        }finally{
+            writer?.let {if(it.isAlive){Files.writeString(writerControl.resolve("terminate"),"test cleanup of owned writer\n")
+                if(!it.waitFor(10,java.util.concurrent.TimeUnit.SECONDS)){it.destroyForcibly();it.waitFor(5,java.util.concurrent.TimeUnit.SECONDS)}}}
+            child?.let(::stop);app.close();control.close();server.stop(0)
+        }
     }
 }

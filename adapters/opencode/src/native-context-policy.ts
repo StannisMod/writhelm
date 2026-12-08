@@ -43,6 +43,10 @@ export function assertNativeContextPolicy(entries:readonly ConfigEntry[],profile
     if(entry.type==="directory")continue
     if(entry.type!=="document"||!entry.info||typeof entry.info!=="object")nativeUnavailable()
     const info=entry.info
+    // 2.2.5 reports the compaction mode as experimental.background_compaction; 2.4.2 moved it to
+    // compaction.background. Each normalized entry carries only its own version's key, so an
+    // explicit false in either representation is the demanded foreground declaration, while an
+    // explicit true in either refuses.
     if(info.experimental?.background_compaction!==undefined){
       if(info.experimental.background_compaction!==false)nativeUnavailable()
       foreground=true
@@ -50,6 +54,7 @@ export function assertNativeContextPolicy(entries:readonly ConfigEntry[],profile
     const compact=info.compaction
     if(compact===undefined)continue
     if(!compact||typeof compact!=="object"||Array.isArray(compact))nativeUnavailable()
+    if(compact.background!==undefined){if(compact.background!==false)nativeUnavailable();foreground=true}
     if(compact.auto!==undefined){if(compact.auto!==true)nativeUnavailable();auto=true}
     if(compact.keep?.tokens!==undefined){if(!Number.isSafeInteger(compact.keep.tokens)||compact.keep.tokens!==keep)nativeUnavailable();kept=true}
     if(compact.buffer!==undefined){if(typeof compact.buffer!=="number"||!Number.isSafeInteger(compact.buffer)||compact.buffer!==buffer)nativeUnavailable();buffered=true}

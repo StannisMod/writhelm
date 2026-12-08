@@ -70,7 +70,8 @@ export class NativeResultRetention {
     const snapshot=Object.freeze({repositoryId:s.repositoryId,commit:Object.freeze({...s.commit}),tree:Object.freeze({...s.tree}),
       dirtyContentDigest:s.dirtyContentDigest,retainedLocatorId:s.retainedLocatorId})
     const request=Object.freeze({assignmentId:input.assignmentId,generation:input.generation,executionId:input.executionId,snapshot})
-    if(!uuidPattern.test(request.assignmentId)||request.generation!=="0"||!uuidPattern.test(request.executionId)||
+    if(!uuidPattern.test(request.assignmentId)||typeof request.generation!=="string"||
+      !/^(0|[1-9][0-9]{0,18})$/.test(request.generation)||BigInt(request.generation)>9223372036854775807n||!uuidPattern.test(request.executionId)||
       !uuidPattern.test(snapshot.repositoryId)||!uuidPattern.test(snapshot.retainedLocatorId)||signal.aborted)nativeUnavailable()
     const raw=JSON.stringify({formatVersion:1,...request}),key=snapshot.retainedLocatorId
     return {request,snapshot,raw,key}

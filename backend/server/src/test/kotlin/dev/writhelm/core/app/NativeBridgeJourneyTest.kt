@@ -129,6 +129,16 @@ class NativeBridgeJourneyTest {
             writer.write("{\"operation\":\"checkpoint-source\"}\n");writer.flush()
             return StrictJson.decode(requireNotNull(reader.readLine()).toByteArray(),JsonLimits(bytes=16384,stringBytes=8192)).fields("checkpoint","attempt","nativeResultStillUnset")
         }
+        fun stageResult():Pair<WSnapshot,String> {
+            writer.write("{\"operation\":\"stage-fixture-result\",\"retainedLocatorId\":\"${id(49820)}\"}\n");writer.flush()
+            val fields=StrictJson.decode(requireNotNull(reader.readLine()).toByteArray()).fields("snapshot","changes")
+            return decodeWSnapshot(fields.getValue("snapshot")) to fields.getValue("changes").string()
+        }
+        fun removeStageWorktree() {
+            writer.write("{\"operation\":\"stage-fixture-remove-worktree\"}\n");writer.flush()
+            assertEquals(JBoolean(true),StrictJson.decode(requireNotNull(reader.readLine()).toByteArray())
+                .fields("removed").getValue("removed"))
+        }
         fun compact(late: Boolean): Map<String,JsonValue> {
             writer.write("{\"operation\":\"${if(late)"compact-late" else "compact-source"}\"}\n");writer.flush()
             return StrictJson.decode(requireNotNull(reader.readLine()).toByteArray(),JsonLimits(bytes=16384,stringBytes=8192))
@@ -137,7 +147,7 @@ class NativeBridgeJourneyTest {
         fun restore(): Map<String,JsonValue> {
             writer.write("{\"operation\":\"restore-source\"}\n");writer.flush()
             return StrictJson.decode(requireNotNull(reader.readLine()).toByteArray(),JsonLimits(bytes=16384,stringBytes=8192))
-                .fields("checkpoint","residualKind","wakes","lateInputs")
+                .fields("checkpoint","residualKind","wakes","lateInputs","stageResults")
         }
         fun controllerCompact(): Map<String,JsonValue> {
             writer.write("{\"operation\":\"controller-compact\"}\n");writer.flush()
@@ -175,6 +185,213 @@ class NativeBridgeJourneyTest {
     @Test @Timeout(240) fun completeHandoffRetiresWithoutAcceptanceOrAnotherModelAndKeepsClaims()=cycle(false,true)
     @Test @Timeout(240) fun checkpointCooperativePauseAndSameBindingResumeThroughActualServiceAndTransport()=cycle(false,false,true)
     @Test @Timeout(240) fun checkpointPauseUnknownWaitRetainsOriginalAcrossServiceTransportRestart()=cycle(false,false,true,true)
+    @Test @Timeout(180) fun stagedContextPublisherAndColdPeerRestorePreserveCanonicalPrefixThroughActualService() {
+        // Already-active synthetic genesis isolates context continuation while
+        // staged launch remains NOT_READY. No launch/fencing qualification implied.
+        val base=Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT")))
+        val root=Files.createTempDirectory(base,"staged-context-")
+        val workRoot=Files.createDirectory(root.resolve("work"))
+        val peerRoot=Files.createDirectory(root.resolve("peer"),java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+            java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")))
+        val storeRoot=root.resolve("store")
+        Files.createDirectory(storeRoot,java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+            java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")))
+        val source=Files.createDirectory(root.resolve("source"))
+        val areas=Files.createDirectory(root.resolve("areas"),java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+            java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")))
+        fun git(vararg args:String):String {
+            val process=ProcessBuilder(listOf("/usr/bin/git","-c","core.hooksPath=/dev/null","-C",source.toString())+args)
+                .redirectErrorStream(true).apply {environment()["GIT_CONFIG_GLOBAL"]="/dev/null";environment()["GIT_CONFIG_NOSYSTEM"]="1"}.start()
+            val output=process.inputStream.bufferedReader().readText()
+            assertEquals(0,process.waitFor(),output);return output.trim()
+        }
+        git("init","-b","main");Files.writeString(source.resolve("base.txt"),"Exact stage base\n")
+        git("add","base.txt");git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--no-gpg-sign","-m","Synthetic stage base")
+        val snapshot=WSnapshot(id(80),WorkGitOid("sha1",git("rev-parse","HEAD")),
+            WorkGitOid("sha1",git("rev-parse","HEAD^{tree}")),null,id(81))
+        val f=JointFixture(snapshot);f.activateWithAttributedFixtureObservations()
+        val original=f.base.work.getValue(project)
+        val subject=WAssignmentSubject(f.assignment,0)
+        val first=WTaskStage(id(49800),"First result",listOf("implementation"),listOf("Keep exact inputs"),
+            listOf(f.source),listOf("Compare output"))
+        val second=first.copy(id=id(49801),result="Second result")
+        val completed=WStageResult(first.id,"First producer result",
+            listOf(WStageSelfCheck(0,"passed","Synthetic producer report",emptyList())),emptyList(),listOf(f.snapshot))
+        val plan=WorkKey.Revision(project,id(49802),0);val view=WorkKey.Revision(project,id(49803),0)
+        val memory=WorkKey.Revision(project,id(49804),0);val cut=id(49805)
+        val report=dev.writhelm.core.knowledge.Utf8Content.fromText("Synthetic already-active stage checkpoint; not acceptance")
+        val hash=Digest.of("synthetic genesis cut".toByteArray())
+        val records=original.records.values.map {r->
+            if(r.identity==WorkRecordIdentity(WorkFamily.TASK_REVISIONS,f.task))
+                r.copy(payload=WTaskRevisionsPayload(original.task(f.task).copy(stages=listOf(first,second))))
+            else r
+        }.toMutableList()
+        fun add(key:WorkKey,payload:WorkPayload):WorkRecord {
+            val record=WorkRecord(WorkRecordIdentity(payloadFamily(payload),key),payload);records.add(record)
+            return record
+        }
+        add(plan,WPlansPayload(WPlans(f.task,0,emptyList(),"Continue remaining stage",null,subject)))
+        add(view,WLoadedViewsPayload(WLoadedViews(f.task,f.manifest,subject,null,emptyList(),emptyList())))
+        add(memory,WMemoryPayload(WMemory(f.task,subject,null,cut,emptyList(),emptyList(),emptyList())))
+        add(WorkKey.Id(project,cut),WSourceCutsPayload(WSourceCuts(f.task,subject,f.intended.nativeHostId,
+            f.intended.nativeSessionId,f.profile,1,hash,hash,id(49806),emptyList(),emptyList(),emptyList())))
+        val checkpointRecord=add(WorkKey.Id(project,id(49807)),WCheckpointsPayload(WCheckpoints(f.task,subject,f.manifest,view,
+            cut,plan,0,memory,emptyList(),listOf(f.snapshot),emptyList(),WorkBodyReference(report.digest,report.sizeBytes),
+            "unfinished",null,null,null,listOf(completed))))
+        val checkpoint=WorkReference(checkpointRecord.identity,WorkCodec().digest(checkpointRecord))
+        val assignmentIndex=records.indexOfFirst {it.identity==WorkRecordIdentity(WorkFamily.ASSIGNMENTS,WorkKey.Id(project,f.assignment))}
+        val assignment=(records[assignmentIndex].payload as WAssignmentsPayload).value
+        records[assignmentIndex]=records[assignmentIndex].copy(payload=WAssignmentsPayload(assignment.copy(checkpoint=checkpoint)))
+        val seeded=WorkState.restore(project,records,listOf(report))
+        val serviceProof=ByteArray(32) {7};val transportProof=ByteArray(32) {8}
+        val serviceOrigin="http://127.0.0.1:${port()}";val transportOrigin="http://127.0.0.1:${port()}"
+        HttpConnectedNativeControl(transportOrigin,transportProof).use {control->
+            val contextRuntime=NativeContextFacts(H1RuntimeFacts {state,_->
+                H1ObservedFacts(state.basis,f.observations.facts,f.observations.qualifiedProfiles)
+            },control,"a".repeat(64),Model2ControllerExecution(f.controller,id(49808),f.intended.nativeHostId,"ses_staged_controller"))
+            val runtime=NativeResultDiffFacts(NativeResultRetentionFacts(contextRuntime,control,ResultRetentionQualification {_,_->true}),
+                NativeResultDiffTransportProof(control,"a".repeat(64)))
+            val options=H1Options(runtime,nativeSafety=NativeRuntimeSafety {_,s->s==subject},
+                stageBoundaryOriginal={controller,request,fingerprint->
+                    if(controller!=f.controller)null else {
+                        val custody=peerRoot.resolve("custody")
+                        val key=StrictJson.encode(JArray(listOf(uuid(request),digest(fingerprint))))
+                        val file=custody.resolve("stage-boundary-${Digest.of(key).hex}.json")
+                        if(!Files.exists(file))null else str(protectedRuntimeBytes(custody,file,65536).decodeToString())
+                    }
+                })
+            var app=H1Application.initialize(storeRoot,storeId,H1Genesis(f.base.core,f.base.authority.records(),mapOf(project to seeded)),options)
+            val endpoint=WrithelmService(app).nativeEndpoint(project,f.controller,f.intended.nativeHostId,serviceProof)
+            val http=HttpAdapter(WrithelmService(app),HttpProfile(serviceOrigin),nativeEndpoint=endpoint)
+            val server=embeddedServer(CIO,host="127.0.0.1",port=java.net.URI(serviceOrigin).port) {http.install(this)}.start(wait=false)
+            val binding=requireNotNull(assignment.binding)
+            val preparable=assignment.copy(state="reserved",generation=0,currentIntent=WorkKey.Id(project,f.intent),binding=null,execution=null)
+            val intent=WNativeIntents(subject,0,f.correlation,"prepare",f.intended.nativeSessionId,f.workspace,"pending",emptyList(),null)
+            fun recordJSON(key:WorkKey,payload:WorkPayload)=str(WorkCodec().encodeRecord(
+                WorkRecord(WorkRecordIdentity(payloadFamily(payload),key),payload),true).decodeToString())
+            val config=obj("root" to str(peerRoot.toString()),"workRoot" to str(workRoot.toString()),
+                "syntheticContextAdmission" to JBoolean(true),
+                "stageFixture" to obj("sourceRoot" to str(source.toString()),"worktreeParent" to str(areas.toString()),
+                    "snapshot" to encodeWSnapshot(snapshot),"executionId" to uuid(f.intended.executionId),
+                    "frame" to obj("assignmentJSON" to recordJSON(WorkKey.Id(project,f.assignment),WAssignmentsPayload(preparable)),
+                        "intentJSON" to recordJSON(WorkKey.Id(project,f.intent),WNativeIntentsPayload(intent)),
+                        "taskJSON" to recordJSON(f.task,WTaskRevisionsPayload(seeded.task(f.task))),
+                        "profileJSON" to recordJSON(f.profile,original.record(WorkFamily.PROFILES,f.profile).payload),
+                        "manifestJSON" to recordJSON(f.manifestKey,original.resolve(f.manifest).payload))),
+                "serviceOrigin" to str(serviceOrigin),"transportOrigin" to str(transportOrigin),
+                "storeId" to uuid(storeId),"projectId" to uuid(project),"controllerId" to uuid(f.controller),
+                "hostId" to uuid(f.intended.nativeHostId),"profileJSON" to str(identityCodec.encodeKey(f.profile).decodeToString()),
+                "controllerPrincipal" to uuid(planner),"controllerKey" to uuid(plannerKey),"controllerToken" to str(plannerToken),
+                "workerPrincipal" to uuid(f.worker),"workerKey" to uuid(f.workerKey),"workerToken" to str(token(f.workerKey)),
+                "controllerSessionID" to str("ses_staged_controller"),"sessionID" to str(f.intended.nativeSessionId),
+                "serviceProof" to str(Base64.getUrlEncoder().withoutPadding().encodeToString(serviceProof)),
+                "transportProof" to str(Base64.getUrlEncoder().withoutPadding().encodeToString(transportProof)),
+                "subject" to obj("assignmentId" to uuid(f.assignment),"executionGeneration" to str("0"),
+                    "bindingJSON" to str(identityCodec.encodeReference(binding).decodeToString())))
+            // Explicit native history double; it does not manufacture a wake or
+            // retained start receipt, so this journey uses the publisher directly.
+            Files.writeString(peerRoot.resolve("mock-native-effects.json"),StrictJson.encode(obj("wakes" to num(0),
+                "interrupts" to num(0),"instructions" to JArray(NativeAssignmentPacket.render(
+                    H1BoundState.checked(storeId,f.base.basis,f.base.core,f.base.authority.records(),mapOf(project to seeded)),
+                    project,subject).map {obj("key" to str(it.first),"value" to str(it.second))}),
+                "payload" to obj("id" to str("msg_staged_fixture"),"payload" to obj("text" to str("Continue exact remaining stage"),
+                    "metadata" to obj())))).decodeToString())
+            try {
+                fun assertNextStage() {
+                    val frame=app.nativeWorkerContext(token(f.workerKey),project,f.controller,f.intended.nativeHostId) as JObject
+                    val stage=StrictJson.decode(frame.entries.getValue("stageJSON").string().toByteArray()) as JObject
+                    assertEquals(uuid(second.id),(stage.entries.getValue("currentStage") as JObject).entries.getValue("id"))
+                    assertEquals(listOf(uuid(first.id)),stage.entries.getValue("completedStageIds").list())
+                    assertTrue(uuid(second.id) in frame.entries.getValue("obligationIds").list())
+                    assertFalse(uuid(first.id) in frame.entries.getValue("obligationIds").list())
+                }
+                assertNextStage()
+                var published:WorkReference?=null
+                Peer(config,peerRoot).use {peer->
+                    val result=peer.checkpoint()
+                    published=identityCodec.decodeReference(StrictJson.encode(result.getValue("checkpoint")))
+                    val work=app.coordinationCapture(plannerToken,project).work
+                    val current=(work.resolve(requireNotNull(published)).payload as WCheckpointsPayload).value
+                    assertEquals(listOf(completed),current.stageResults)
+                    assertEquals(published,work.assignment(f.assignment).checkpoint)
+                    assertEquals(JBoolean(true),result.getValue("nativeResultStillUnset"))
+                    assertNextStage()
+                    val compacted=peer.compact(false)
+                    assertEquals(JBoolean(false),compacted.getValue("failed"))
+                    assertEquals(JBoolean(true),compacted.getValue("nativeResultSet"))
+                    published=identityCodec.decodeReference(StrictJson.encode(compacted.getValue("checkpoint")))
+                    val compactedWork=app.coordinationCapture(plannerToken,project).work
+                    assertEquals(listOf(completed),(compactedWork.resolve(requireNotNull(published)).payload as WCheckpointsPayload).value.stageResults)
+                    assertNextStage()
+                }
+                Peer(config,peerRoot).use {peer->
+                    val restored=peer.restore()
+                    assertEquals(published,identityCodec.decodeReference(StrictJson.encode(restored.getValue("checkpoint"))))
+                    assertEquals(0L,restored.getValue("wakes").long())
+                    assertEquals(listOf(completed),restored.getValue("stageResults").list().map(::decodeWStageResult))
+                    assertNextStage()
+                    val late=peer.compact(true)
+                    assertEquals(JBoolean(true),late.getValue("failed"))
+                    assertEquals(JBoolean(false),late.getValue("nativeResultSet"))
+                    assertNextStage()
+                    val (result,changes)=peer.stageResult()
+                    val work=app.coordinationCapture(plannerToken,project).work
+                    val active=work.assignment(f.assignment)
+                    val cp=(work.resolve(requireNotNull(active.checkpoint)).payload as WCheckpointsPayload).value
+                    val finalStage=WStageResult(second.id,"Exact second-stage output",
+                        listOf(WStageSelfCheck(0,"passed","Compared exact committed output",emptyList())),emptyList(),listOf(result))
+                    val data=CRecordCheckpointData(cp.task,cp.assignment,cp.manifest,cp.loadedView,cp.sourceCutId,cp.plan,
+                        cp.planGeneration,cp.memory,cp.planSteps,listOf(result),cp.pending,cp.report,"unfinished",null,null,null,
+                        cp.stageResults+finalStage)
+                    val command=WorkCommand(id(49821),project,CRecordCheckpointOperation(CRecordCheckpoint(
+                        WorkKey.Id(project,id(49822)),data,active.generation,emptyList())))
+                    val settled=assertIs<CommandResult.Settled>(app.execute(token(f.workerKey),WorkCodec().encodeCommand(command)))
+                    assertIs<LogicalOutcome.Success>(settled.receipt.outcome,"Actual Git/private native retention must admit this exact stage boundary")
+                    val finalWork=app.coordinationCapture(plannerToken,project).work
+                    val finalCp=(finalWork.resolve(requireNotNull(finalWork.assignment(f.assignment).checkpoint)).payload as WCheckpointsPayload).value
+                    assertEquals(listOf(completed,finalStage),finalCp.stageResults)
+                    val frame=app.nativeWorkerContext(token(f.workerKey),project,f.controller,f.intended.nativeHostId) as JObject
+                    val stage=StrictJson.decode(frame.entries.getValue("stageJSON").string().toByteArray()) as JObject
+                    assertSame(JNull,stage.entries.getValue("currentStage"))
+                    fun publish(op:dev.writhelm.core.work.WorkOperation,request:Int):WorkReference {
+                        val reply=assertIs<CommandResult.Settled>(app.execute(token(f.workerKey),
+                            WorkCodec().encodeCommand(WorkCommand(id(request),project,op))))
+                        val success=assertIs<LogicalOutcome.Success>(reply.receipt.outcome,op.name+": "+reply.receipt.outcome)
+                        val selected=H1Catalog.result(success.operation,success.result)
+                        val family=H1Catalog.family(selected.family)
+                        return WorkReference(WorkRecordIdentity(family,identityCodec.decodeKey(family,StrictJson.encode(selected.key))),
+                            digest(success.result.fields("key","generation","digest").getValue("digest")))
+                    }
+                    val finalReference=requireNotNull(finalWork.assignment(f.assignment).checkpoint)
+                    val observation=CRecordRetrospectiveDataObservationsItem(
+                        WSourceVariant2Value(WSourceVariant2("work",finalReference)),null,null,
+                        "Retain exact native-backed completed stages","Actual clean commit retained",
+                        "Independent acceptance outstanding","factual-memory",null,"open",null,emptyList())
+                    val retrospective=publish(CRecordRetrospectiveOperation(CRecordRetrospective(WorkKey.Id(project,id(49823)),
+                        CRecordRetrospectiveData(f.task,subject,null,"findings",listOf(observation)),emptyList())),49824)
+                    val diff=dev.writhelm.core.knowledge.Utf8Content.fromText(changes)
+                    val submitted=publish(CSubmitResultOperation(CSubmitResult(WorkKey.Id(project,id(49825)),
+                        CSubmitResultData(f.task,subject,f.manifest,listOf(result),WorkBodyReference(diff.digest,diff.sizeBytes),
+                            seeded.task(f.task).criteria.map {it.id},emptyList(),retrospective,cp.pending),
+                        listOf(CSubmitResultBodiesItem(diff.digest,diff.text())))),49826)
+                    val afterResult=app.coordinationCapture(plannerToken,project).work
+                    val consumed=(afterResult.resolve(submitted).payload as WResultsPayload).value
+                    val retained=(afterResult.resolve(consumed.retrospective).payload as WRetrospectivesPayload).value
+                    assertEquals(setOf(finalReference),stageReviewCheckpoints(afterResult.task(f.task),consumed,retained) {
+                        (afterResult.resolve(it).payload as WCheckpointsPayload).value
+                    })
+                    assertEquals(snapshot.commit!!.hex,git("rev-parse","HEAD"),"Source worktree must remain at its original HEAD")
+                    peer.removeStageWorktree()
+                }
+            }finally{server.stop(0,500);app.close()}
+            app=H1Application.open(storeRoot,storeId,options)
+            app.use {
+                val work=it.coordinationCapture(plannerToken,project).work
+                val current=(work.resolve(requireNotNull(work.assignment(f.assignment).checkpoint)).payload as WCheckpointsPayload).value
+                assertEquals(listOf(first.id,second.id),current.stageResults.map {stage->stage.stageId})
+            }
+        }
+    }
     private fun cycle(loseCustody: Boolean,finishHandoff: Boolean=false,cooperativeRoundTrip:Boolean=false,unknownWait:Boolean=false) {
         val base=Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT")))
         val root=Files.createTempDirectory(base,"jvm-node-bridge-")

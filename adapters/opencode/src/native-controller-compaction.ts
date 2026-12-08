@@ -23,7 +23,7 @@ export class NativeControllerCompaction {
   readonly #profileJSON: string
   #registered = false
   constructor(private readonly ctx: Plugin.Context, private readonly registry: NativeCredentialRegistry,
-    private readonly sources: NativeContextSources, custody: LinuxNativeCustody, profile: ContextExtractionProfile, governingTaskJSON: string,
+    private readonly sources: NativeContextSources, custody: LinuxNativeCustody, profile: ContextExtractionProfile, governingTaskJSON: string | null,
     private readonly includes: (sessionID: string) => boolean = () => true) {
     this.#profileJSON = profile.profileJSON
     this.#extraction = new NativeContextExtraction(ctx, sources, { ...profile, scopeKind: "controller" }, includes)
@@ -52,14 +52,17 @@ export class NativeControllerCompaction {
       if (frame.nativeReady !== true) return yield* Effect.fail(new Error("controller native profile is unqualified"))
       self.#extraction.assertProfile(frame.profileRecordJSON)
       const extracted = yield* self.#extraction.extract(event, contextJSON(frame), frame.packet, frame.obligationIds)
-      if (extracted.gaps.length) return yield* Effect.fail(new Error("controller residual frontier has known gaps"))
+       if (extracted.gaps.length || !extracted.progress) return yield* Effect.fail(new Error("controller residual frontier has known gaps or missing progress"))
       const attempt = yield* io(() => self.#continuations.prepare(event.sessionID, frame, extracted))
       const confirmed = yield* io(signal => self.#continuations.publish(event.sessionID, attempt, signal))
       if (confirmed.frame.nativeReady !== true || confirmed.frame.frontierJSON !== frame.frontierJSON
         || confirmed.frame.packet !== extracted.source.packet || !(yield* self.sources.unchanged(self.ctx, extracted.source)))
         return yield* Effect.fail(new Error("controller frontier/native source changed before installation"))
       event.result = { summary: contextJSON({ formatVersion: 1, kind: "writhelm-controller-context", continuation: confirmed.reference,
-        frontier: exactJSON(confirmed.frame.frontierJSON, nativeUnavailable), residualFactsNotNorms: extracted.entries,
+         ...(exactJSON(confirmed.frame.frontierJSON, nativeUnavailable).length ?
+           { frontier: exactJSON(confirmed.frame.frontierJSON, nativeUnavailable) } : {}),
+         residualFactsNotNorms: extracted.entries,
+         progress: exactJSON(confirmed.frame.previousJSON, nativeUnavailable).payload.progress,
         pending: exactJSON(confirmed.frame.previousJSON, nativeUnavailable).payload.pending,
         pendingNativeMessageIds: extracted.source.pendingNativeMessages.map(m => m.messageId),
         rule: "Exact task/norm/profile sources restore separately; reports/proposals grant no authority" },256*1024),

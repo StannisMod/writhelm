@@ -15,6 +15,7 @@ import { credential } from "../src/helper.js"
 import { nativePanel } from "../src/panel.js"
 import { Inputs, reply, type Session, type Reply } from "../src/contracts.js"
 import { contextJSON } from "../src/native-context-codec.js"
+import {httpImport} from "../src/wire.js"
 import { approvalReference, type ExactLink } from "../src/link.js"
 
 const fixtureRaw=await fs.readFile(new URL("../../tests/fixtures/bundle.json",import.meta.url),"utf8")
@@ -22,6 +23,40 @@ const request=JSON.parse(fixtureRaw).data.request
 const id=(n:number)=>`00000000-0000-0000-0000-${String(n).padStart(12,"0")}`
 const ref:ExactLink={project:request.payload.projectId,requestId:request.key,requestDigest:request.payload.requestDigest,packetDigest:request.payload.packetDigest}
 const caller={window:1,signal:new AbortController().signal}
+test("import transport retries only ingress-refused reads with exact bytes and credential",async()=>{
+  const calls:any[]=[]
+  const fetcher:typeof fetch=async(url,input)=>{
+    calls.push({url:String(url),body:input?.body,headers:input?.headers})
+    return new Response("{}",{status:calls.length===1?429:200})
+  }
+  const result=await httpImport("http://127.0.0.1:45678","secret","reads",'{"exact":"read"}',fetcher)
+  assert.equal(result.status,200);assert.equal(calls.length,2);assert.deepEqual(calls[0],calls[1])
+})
+test("import read retry budget is bounded and authority failure stops retries",async()=>{
+  let calls=0
+  const refused:typeof fetch=async()=>{calls++;return new Response("{}",{status:429})}
+  assert.equal((await httpImport("http://127.0.0.1:45678","secret","reads","{}",refused)).status,429)
+  assert.equal(calls,4)
+  calls=0
+  const revoked:typeof fetch=async()=>{calls++;return new Response("{}",{status:calls===1?429:403})}
+  assert.equal((await httpImport("http://127.0.0.1:45678","secret","reads","{}",revoked)).status,403)
+  assert.equal(calls,2)
+})
+test("import transport never retries commands, authority failures, other errors or lost replies",async()=>{
+  for(const route of ["reads","commands"] as const)for(const status of [401,403,429,500,503]){
+    if(route==="reads"&&status===429)continue
+    let calls=0
+    assert.equal((await httpImport("http://127.0.0.1:45678","secret",route,"{}",async()=>{
+      calls++;return new Response("{}",{status})
+    })).status,status)
+    assert.equal(calls,1)
+  }
+  let calls=0
+  await assert.rejects(httpImport("http://127.0.0.1:45678","secret","reads","{}",async()=>{
+    calls++;throw Error("lost response")
+  }),/lost response/)
+  assert.equal(calls,1)
+})
 async function fixture(bundleRaw=fixtureRaw){
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
   const area=await fs.mkdtemp(path.join(base,"approval-")),root=path.join(area,"private"),work=path.join(area,"project")

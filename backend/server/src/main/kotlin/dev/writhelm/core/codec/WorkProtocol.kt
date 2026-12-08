@@ -10,9 +10,39 @@ internal object WorkProtocol {
     private val contract:JObject by lazy {
         val raw=WorkProtocol::class.java.getResourceAsStream("/writhelm/model-work-v1.json")
             ?.use {it.readBytes()} ?: error("Missing packaged work protocol")
-        TaskStagesProtocol.extend(StrictJson.decode(raw,JsonLimits(bytes=2*1024*1024,collection=8192,tokens=200000)) as JObject)
+        controllerContinuations(TaskStagesProtocol.extend(StrictJson.decode(raw,JsonLimits(bytes=2*1024*1024,collection=8192,tokens=200000)) as JObject))
     }
     private val definitions get()=(contract.entries.getValue("\$defs") as JObject).entries
+    /** D30 additive wire version; leave legacy/task-worker schemas byte-semantically intact. */
+    private fun controllerContinuations(original: JObject): JObject {
+        val definitions=(original.entries.getValue("\$defs") as JObject).entries.toMutableMap()
+        val name="work-model2--controller-continuations"
+        val legacy=definitions.getValue(name) as JObject
+        val properties=(legacy.entries.getValue("properties") as JObject).entries.toMutableMap()
+        properties["frontier"]=JObject((properties.getValue("frontier") as JObject).entries+("minItems" to num(1)))
+        fun array(items:JsonValue)=obj("type" to str("array"),"minItems" to num(0),"maxItems" to num(256),"items" to items)
+        val nativeEntry=definitions.getValue("work-model2--memoryEntry") as JObject
+        val nativeProperties=(nativeEntry.entries.getValue("properties") as JObject).entries.toMutableMap()
+        nativeProperties["sources"]=obj("type" to str("array"),"maxItems" to num(0))
+        nativeProperties["status"]=obj("enum" to JArray(listOf("reported","observed","inferred","hypothesis","proposed").map(::str)))
+        val tasklessEntry=obj("type" to str("object"),"additionalProperties" to JBoolean(false),
+            "required" to JArray(listOf(str("entry"))),
+            "properties" to obj("entry" to JObject(nativeEntry.entries+("properties" to JObject(nativeProperties)))))
+        val taskEntry=((properties.getValue("entries") as JObject).entries.getValue("items"))
+        properties["entries"]=array(obj("oneOf" to JArray(listOf(taskEntry,tasklessEntry))))
+        properties["continuationVersion"]=obj("const" to num(2))
+        val indices=JObject(array(obj("type" to str("integer"),"minimum" to num(0),"maximum" to num(255))).entries+
+            ("uniqueItems" to JBoolean(true)))
+        properties["progress"]=obj("type" to str("object"),"additionalProperties" to JBoolean(false),
+            "required" to JArray(listOf("completedWork","remainingWork","chatPending").map(::str)),
+            "properties" to obj("completedWork" to indices,"remainingWork" to indices,
+                "chatPending" to array(obj("type" to str("string"),"minLength" to num(1),"maxLength" to num(65536)))))
+        val required=legacy.entries.getValue("required").list().filter { it.string()!="frontier" }+
+            listOf(str("continuationVersion"),str("progress"))
+        val version2=JObject(legacy.entries+mapOf("required" to JArray(required),"properties" to JObject(properties)))
+        definitions[name]=obj("oneOf" to JArray(listOf(legacy,version2)))
+        return JObject(original.entries+("\$defs" to JObject(definitions)))
+    }
     private fun table(kind:String)=(contract.entries.getValue(kind) as JObject).entries
     fun exported():JsonValue=contract
     fun validate(kind:String,operation:String,value:JsonValue,modelVersion:Int=2) {

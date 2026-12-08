@@ -568,6 +568,12 @@ internal data class WControllerContinuationsEntriesItem(
     val `entry`: WMemoryEntry
 )
 
+internal data class WControllerProgress(
+    val completedWork: List<Long>,
+    val remainingWork: List<Long>,
+    val chatPending: List<String>
+)
+
 internal data class WControllerContinuations(
     val `profile`: WorkKey.Profile,
     val `previous`: WControllerContinuationsPrevious?,
@@ -576,7 +582,9 @@ internal data class WControllerContinuations(
     val `entries`: List<WControllerContinuationsEntriesItem>,
     val `gaps`: List<String>,
     val `pending`: List<WPending>,
-    val `report`: WorkBodyReference
+    val `report`: WorkBodyReference,
+    val continuationVersion: Long = 1,
+    val progress: WControllerProgress? = null
 )
 
 internal data class CCreateTaskRevisionNewVerificationPlan(

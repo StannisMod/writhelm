@@ -8,12 +8,14 @@ import dev.writhelm.core.knowledge.*
 import dev.writhelm.core.store.*
 import dev.writhelm.core.work.*
 import dev.writhelm.core.workflow.*
+import java.util.UUID
 import dev.writhelm.core.auth2.WorkOperation as AuthorityOperation
 
 /** Required original-H -> actual-C structural/provenance validator. Prepared for the parent's direct
  * H1 boundary callback, NOT wired to the old two-argument port through an empty validator.
  * No current/latest substitution, archived commands, raw historical secret or adapter re-execution. */
-internal class H1BoundaryValidator(private val cache: H1SnapshotCache) {
+internal class H1BoundaryValidator(private val cache: H1SnapshotCache,
+    private val stageBoundaryOriginal:(UUID,UUID,Digest)->JsonValue?={_,_,_->null}) {
     fun validate(parentH: StoreSnapshot,candidateC: StoreSnapshot,receipt: Receipt,normal: H1JointCandidate?=null) {
         integrity(receipt.validatedAt==parentH.oid && receipt.journalVersion==3)
         val before=cache.load(parentH)
@@ -308,6 +310,41 @@ internal class H1BoundaryValidator(private val cache: H1SnapshotCache) {
             }
         }
         when(val payload=record?.payload) {
+            is WCheckpointsPayload -> {
+                val work=h.work.getValue(r.identity.projectId)
+                val next=payload.value
+                val assignment=work.assignment(next.assignment.assignmentId)
+                val prior=assignment.checkpoint?.let {(work.resolve(it).payload as WCheckpointsPayload).value}
+                    ?.takeIf {it.task==next.task}?.stageResults.orEmpty()
+                try { validateStageAdvance(work.task(next.task),prior,next.stageResults,next.handoff) }
+                catch(_:WorkFault) { fail(StoreProblem.INTEGRITY) }
+                next.stageResults.drop(prior.size).forEach { stage ->
+                    val execution=assignment.execution ?: fail(StoreProblem.INTEGRITY)
+                    val fingerprint=Digest.parse(r.fingerprint)
+                    val raw=try {stageBoundaryOriginal(assignment.intendedExecution.controllerId,r.identity.requestKey,fingerprint)}
+                        catch(_:Exception){fail(StoreProblem.INTEGRITY)}
+                    if(raw==null)fail(StoreProblem.INTEGRITY)
+                    integrity(stage.commits.toSet()==next.artifacts.toSet() &&
+                        validNativeStageBoundary(raw,assignment.intendedExecution.controllerId,execution.nativeHostId,next.task,
+                            WorkStageBoundary(next.assignment,execution.executionId,stage.stageId,stage.commits.toSet()),
+                            r.identity.requestKey,fingerprint))
+                }
+            }
+            is WResultsPayload -> {
+                val work=h.work.getValue(r.identity.projectId)
+                val result=payload.value;val task=work.task(result.task)
+                if(task.stages.isNotEmpty()){
+                    val assignment=work.assignment(result.assignment.assignmentId)
+                    val reference=assignment.checkpoint ?: fail(StoreProblem.INTEGRITY)
+                    val checkpoint=(work.resolve(reference).payload as WCheckpointsPayload).value
+                    val retrospective=(work.resolve(result.retrospective).payload as WRetrospectivesPayload).value
+                    integrity(checkpoint.assignment==result.assignment && checkpoint.task==result.task &&
+                        retrospective.assignment==result.assignment && retrospective.task==result.task)
+                    try { validateStageHandoff(task,checkpoint.stageResults,result.artifacts,reference,
+                        retrospective.observations.map {it.observed}) }
+                    catch(_:WorkFault) { fail(StoreProblem.INTEGRITY) }
+                }
+            }
             is WVerificationPlansPayload -> currentPlan(c.work.getValue(r.identity.projectId),record.identity.key as WorkKey.Revision)
             is WAcceptancesPayload -> currentPlan(h.work.getValue(r.identity.projectId),payload.value.verificationPlan)
             is WRecoveriesPayload -> {

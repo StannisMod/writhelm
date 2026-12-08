@@ -515,22 +515,92 @@ unchanged passive deny is unknown, not permission to repeat. Local close/release
 in-flight admission checks. This is not a native compare-and-swap guarantee: actual simultaneous
 external permission edits and host serialization still require installed-profile qualification.
 
-Worker-location instances use an in-process runtime reference only to find the real controller-owned
-gate; reference/metadata presence grants nothing. Missing/reloaded/other-host references hold, and
-every admission rechecks current binding, packet and service policy. Pinned context/message DTOs lack
+Automatic worker-location instances resolve protected versioned installation locators and restore
+their exact credential/binding custody when the source runtime is not locally visible. In-process
+references route only within the shared plugin runtime; reference/metadata presence grants nothing.
+Missing/stale/other-host bindings hold, and every admission rechecks current binding, packet and
+service policy. Pinned context/message DTOs lack
 sessionID and are checked under the exact queried receiver; inbox DTOs still require their explicit
 sessionID. Actual host module sharing, lifecycle ordering, request options/accounting and physical
 source/writer safety remain installed-qualification gates. Missing task-context composition refuses
 generic compaction rather than falling back to a narrative summary.
 
-### Effect-native task-context companion (source composition, not installed qualification)
+### Shared primary / Effect-native task-context runtime
 
-`build/src/context-server.js` (package export `./task-context`) is a separate Effect-native server
-plugin alongside the Promise primary entrypoint. A governed deployment must explicitly load both;
-enabling only the primary does not authorize generic generation/compaction. The companion reads
-the same protected bootstrap root, registers native hooks in the host lifetime Scope and starts no
-service, model or second compaction scheduler. Extraction calls remain direct host Effects, never
-`runPromise` nested inside a Promise hook. Missing or mismatched deployment/profile configuration holds.
+The main `build/src/primary-server.js` entrypoint composes primary admission and the context
+pipeline in **one Effect plugin**. The pinned SDK's `fromPromise` adapter preserves existing
+Promise registrations in the same host lifetime Scope; extraction itself remains a direct
+foreground host Effect, never `runPromise` nested inside a Promise hook. Load the main package
+once, not a separate `./task-context` companion: separate plugin instances must not be assumed
+to share module-local admission registries. The `./task-context` export remains an explicit
+composition primitive for tests/specialized embeddings, not a second required plugin.
+Both parts read protected bootstrap metadata, start no model or second compaction scheduler,
+and refuse missing or mismatched deployment/profile configuration.
+
+Automatic controllers can enroll after plugin setup. The main entrypoint therefore registers a
+source-controller foreground hook before Promise role guards, then lazily resolves the **exact
+chat's** current runtime and protected locator. This is not another scheduling trigger: native
+compaction alone executes the existing dispatcher/coordinator. `AWAITING_CONSENT`/held roles,
+foreign identities and missing explicit profiles refuse before extraction. The controller's
+`controller-context/current` deployment may use `{formatVersion:2,profileKeyJSON,governingTaskJSON:null}`;
+no placeholder task or executor is created. Normal context assembly installs the canonical own-chat
+packet and, when present, restores the canonical residual with its original statuses/progress.
+The profile/deployment selector does not qualify physical/native safety by itself.
+
+The installed Linux 2.2.5 no-task controller test exercises actual automatic enrollment, one original
+prompt and an explicit native compaction request, canonical publication, full native/service cold
+restart and exact restoration of completed/remaining work. It uses one local deterministic work
+response plus one extraction response, and an explicitly synthetic controller-safety fixture;
+it does not qualify a live model, arbitrary production safety or automatic threshold behavior.
+
+Automatic worker locations restore only their exact retained native binding and current canonical
+authority. The protected locator is installation metadata, not planner memory or a launch permit.
+Initial admission and its retained driver preserve the binding's exact nonnegative Int64 execution
+generation, including successor bindings; they do not rewrite it to zero or reuse the predecessor's
+initial witness. Worker-location recovery inventories originals by exact session/assignment/
+generation/binding. A confirmed ACTIVE cooperative continuation can rebuild local admission only
+after its complete packet and exact native original/observation match. Recovery issues no prompt,
+synthetic input, interrupt or dispatch claim. A known pause/connected original without a confirmed
+current delivery stays held instead of falling back to the initial gate. Old-generation credentials
+and originals do not select a successor; inherited old checkpoint/memory disclosure remains held
+under the existing controller-mediated continuity rules.
+
+The installed generation-1 cooperative pause/resume test uses actual 2.2.5 SDK input, interruption,
+wait, context and admission APIs with explicit synthetic canonical frames. It observes one initial
+normal prompt, one original synthetic continuation, no repeated input on restoration and zero
+provider/tool effects. It is not a full real-H1 rebind-to-worker-location acceptance journey.
+Additional real-canonical installed journeys now perform the explicit rebind, reuse the exact
+owned workspace, prepare/bind a new passive successor and reject its predecessor credential.
+Context runtime references are keyed by exact native session as well as installation/location:
+two chats sharing the rebound area cannot share a planner/context coordinator. A controller-selected
+native handoff fixture first demonstrates inherited-checkpoint refusal, then publishes an attributed
+current-generation checkpoint through ordinary scoped commands. Its successor runs only the remaining
+stage through production preflight, retains its result and replays the original result receipt;
+full native-host cold restoration retains the checkpoint and handoff without new input/effects.
+Diff, stage-original and result-retention producers preserve exact Int64 generation/execution and
+require their own current preparation/permit; they cannot borrow the predecessor's originals.
+The fixture explicitly qualifies completion/safety and supplies mechanical handoff/model responses.
+It does not qualify automatic semantic extraction, physical fencing, other platforms or canonical
+blocker-driven cooperative resume after that rebind.
+The later canonical cooperative journey also passes through an actual condition, owned-byte check,
+confirmation and native pause/resume after rebind, then cold-restores the single ACTIVE continuation
+original and read-tool admission without replaying prompts or stages. Its explicit fixture
+completion/safety and mechanical content selection remain limited evidence, not physical fencing.
+
+Production controller continuation now has a profile-specific current native admission port.
+It checks only the exact retained controller chat, protected deployment, observed explicit/inherited
+native model, primary deny-write permissions and foreground context policy.
+The session's explicit model or native default is checked; unused agents and past shell history do
+not block continuation. Usage/cost/UI metadata changes are not authority changes. The callback neither calls
+service policy under its captured snapshot nor mutates native state; canonical authority and
+applicability remain separate current service checks. Installed no-task cold-continuation evidence
+uses this port rather than a synthetic controller-safety predicate. Local response fixtures still
+do not establish semantic extraction or real-provider qualification.
+Model variant omission matches only pinned 2.2.5's explicit `default`. ID-less rendered tool-result
+messages resolve to exact prior call IDs/names and stored completed/error assistant tool originals;
+unresolved/duplicate/anonymous non-tool messages refuse. Stored native originals are not rewritten.
+Native post-hook `model.request(kind=compaction)` is admitted only for an already confirmed replacement
+whose exact checkpoint/continuation remains current; generic uncorrelated summary requests hold.
 
 For a worker, its current canonical profile key selects the protected `execution-profile` record.
 For the controller, `controller-context/current` contains `{formatVersion:1,profileKeyJSON,
@@ -550,8 +620,12 @@ Promise guards use lifecycle-owned routing references to require the exact extra
 current admission for auxiliary generation. Effect hooks independently validate source correlation,
 model/route/options and current scope. Missing/closed/other-host or replaced-runtime routes cannot
 authorize a request. Different per-session profiles do not reject each other's correlated extraction.
-Actual module sharing, hook order, native cancellation/accounting and installed replacement/reopen
-behavior remain qualification gates; source composition and model-free fixtures do not prove them.
+The installed Linux 2.2.5 staged worker fixture exercises shared-plugin hook ordering, exact
+checkpoint publication, compaction replacement, adapter replacement and full native-host cold
+recovery with one original prompt/effect. Its two provider requests use a local deterministic
+HTTP response fixture (work output and extraction), not live inference or semantic qualification.
+General cancellation/accounting, other execution generations/profiles/platforms and complete
+product acceptance remain separate qualification gates.
 
 Production composition also requires a protected `native-context-policy/<exact profile-key JSON>`
 record: `{formatVersion:1,profileKeyJSON,policyId,nativeProfileId,auto:true,background:false,

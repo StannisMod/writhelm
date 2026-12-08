@@ -18,9 +18,11 @@ import { ReviewDraftStore } from "./review-drafts.js"
 import { ReviewDisplayCustody } from "./review-display-custody.js"
 import {selectReviewDisplay,ReviewDisplayPending} from "./review-display.js"
 import {ImportPresentation,ImportInputs} from "./contracts.js"
+import {ClientAdmission} from "./primary-rpc.js"
+import {closedObject} from "./native-runtime-client.js"
 
 export const main: Plugin.MainSetup = async ctx => {
-  requireThat(ctx.app.platform === "desktop" && ctx.app.version === "2.2.5", "UNAVAILABLE")
+  requireThat(ctx.app.platform === "desktop" && ["2.2.5","2.4.2"].includes(ctx.app.version), "UNAVAILABLE")
   const verify = async (s: Session, window: number) => {
     requireThat(ctx.windows.get(window) && s.server === "sidecar", "FORBIDDEN")
     const actual = await ctx.client.session.get({ sessionID: s.id })
@@ -59,33 +61,71 @@ export const main: Plugin.MainSetup = async ctx => {
     if (!connected && saved.value.root) { await controller.attach(await openProtected(saved.value.root, await projects(s))); connected = true }
   }
   const safe = async (body: () => Promise<Reply>) => { try { return await body() } catch (e) { return reply(e instanceof Fault ? e.code : "UNAVAILABLE") } }
+  const importOwner=async(session:Session,window:number)=>{
+    requireThat(automatic,"UNCONFIGURED")
+    const bound=await automatic.get(session,window) // Verify actual caller and protected chat before RPC.
+    // A restored chat need not have issued a prompt/tool or a new session event. Bring up
+    // its existing model-free native runtime before owner fencing; this is not role/effect admission.
+    // OpenCode 2.4.2 can serve the first location-scoped request before the server plugin
+    // registered its admission RPC; retry the identical call until the settled host registers
+    // it or the bounded deadline refuses. Any other error stays a hard admission failure.
+    const deadline=Date.now()+30000
+    let admitted:ReturnType<typeof closedObject>
+    for(;;){
+      try{
+        admitted=closedObject(await ctx.client.rpc(ClientAdmission).admitController({sessionID:session.id},
+          {location:{directory:session.directory},signal:AbortSignal.timeout(30000)}),
+          ["kind","role","sessionID","projectId"])
+        break
+      }catch(error){
+        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
+        await new Promise(resolve=>setTimeout(resolve,250))
+      }
+    }
+    requireThat(admitted.kind==="governed-planning"&&admitted.role==="controller"&&
+      admitted.sessionID===session.id&&admitted.projectId===bound.projectId,"UNAVAILABLE")
+    return automatic.importer(session,window) // Recheck binding after the asynchronous native boundary.
+  }
   ctx.provide(ImportPresentation,{
     view:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(ImportInputs.view)(i);requireThat(automatic,"UNCONFIGURED")
-      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window)).view())})
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window)).view())})
     }),
     start:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(ImportInputs.start)(i);requireThat(automatic,"UNCONFIGURED")
-      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window))
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window))
         .start(i.intentId,i.warningDigest,i.editorsClosed))})
     }),
     answer:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(ImportInputs.answer)(i);requireThat(automatic,"UNCONFIGURED")
-      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window))
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window))
         .answer(i.requestKey,i.importId,i.version,i.generation,i.questionId,i.subject,i.answer))})
     }),
     cleanup:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(ImportInputs.cleanup)(i);requireThat(automatic,"UNCONFIGURED")
-      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window))
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window))
         .cleanup(i.sourceId,i.version,i.recover))})
     }),
     checkpoint:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(ImportInputs.checkpoint)(i);requireThat(automatic,"UNCONFIGURED")
-      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window)).checkpoint(i.version))})
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window)).checkpoint(i.version))})
+    }),
+    recoverCheckpoint:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.checkpoint)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window)).checkpoint(i.version,true))})
     }),
     decline:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(ImportInputs.decline)(i);requireThat(automatic,"UNCONFIGURED")
-      return reply("OK",{pageJSON:contextJSON(await (await automatic.importer(i.session,c.window)).decline(i.warningDigest,i.version))})
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window)).decline(i.warningDigest,i.version))})
+    }),
+    freeze:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.freeze)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window))
+        .freeze(i.version,i.targetControllerId,i.targetSessionId,i.hostId))})
+    }),
+    activate:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(ImportInputs.activate)(i);requireThat(automatic,"UNCONFIGURED")
+      return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window)).activate(i.version))})
     }),
   })
   const drafts=async(input:Input<"open">,caller:Parameters<Controller["dispatch"]>[2],writing=false)=>{

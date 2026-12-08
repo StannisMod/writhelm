@@ -20,7 +20,10 @@ internal fun interface NativeRuntimeSafety { fun safeAccess(state: H1BoundState,
 internal object UnavailableNativeRuntimeSafety: NativeRuntimeSafety {
     override fun safeAccess(state: H1BoundState,subject: WAssignmentSubject)=false
 }
-internal fun interface NativeControllerRuntimeSafety { fun safeAccess(state: H1BoundState,controller: UUID): Boolean }
+internal fun interface NativeControllerRuntimeSafety {
+    fun safeAccess(state: H1BoundState,controller: UUID): Boolean
+    fun safeAccess(state:H1BoundState,controller:UUID,profile:WorkKey.Profile):Boolean=safeAccess(state,controller)
+}
 internal object UnavailableNativeControllerSafety: NativeControllerRuntimeSafety {
     override fun safeAccess(state: H1BoundState,controller: UUID)=false
 }
@@ -36,7 +39,8 @@ internal class H1Options(val runtime: H1RuntimeFacts,val app: AppOptions=AppOpti
     val candidateAssemblyProof:(UUID)->JsonValue?={null},
     val candidateAssemblyProofByController:(UUID,UUID)->JsonValue?={ operation,_->candidateAssemblyProof(operation) },
     val candidateReviewTickets:(UUID)->CandidateReviewTicketIssuer?={null},
-    val importEvidence:H1ImportEvidence?=null,val importCleanupPlans:H1ImportCleanupPlanProducer?=null) {
+    val importEvidence:H1ImportEvidence?=null,val importCleanupPlans:H1ImportCleanupPlanProducer?=null,
+    val stageBoundaryOriginal:(UUID,UUID,Digest)->JsonValue?={_,_,_->null}) {
     init { require(app.admission.formatVersion==2 && commandReplyBytes in 1024..65536 && workModelVersion in setOf(2,4)) }
 }
 internal class H1Genesis(val core: ApprovalWorkflow,val auth: Collection<Auth2Record>,val work: Map<UUID,WorkState>)
@@ -59,7 +63,7 @@ internal fun definitiveReservationRefusal(snapshot:StoreSnapshot,storeId:UUID,pr
 internal class H1Application private constructor(private val storeId: UUID,private val options: H1Options): AutoCloseable {
     private lateinit var store: GitCommandStore
     private val cache=H1SnapshotCache(storeId,options.app.limits,options.workModelVersion)
-    private val boundary=H1BoundaryValidator(cache)
+    private val boundary=H1BoundaryValidator(cache,options.stageBoundaryOriginal)
     private val reduction=H1JointReduction()
     private val legacy=H1LegacyReduction(options.app.limits)
     private val protected=H1ProtectedReads()

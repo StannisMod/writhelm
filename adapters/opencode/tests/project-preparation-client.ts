@@ -11,6 +11,7 @@ import {LinuxGitWitness} from "../src/linux-git-witness.js"
 import {boundedWorkChannel,boundedPlanningKnowledgeChannel,boundedDispatchPlanChannel,LinuxWorkRequestCustody} from "../src/connected-tools.js"
 import {contextJSON} from "../src/native-context-codec.js"
 import {exactJSON} from "../src/strict-json.js"
+import {execFileSync} from "node:child_process"
 
 let input=""
 for await(const chunk of process.stdin)input+=chunk
@@ -23,6 +24,11 @@ const native:any={session:{get:async()=>({id:c.sessionID,location:{directory:c.w
   model:{list:async()=>({data:[inventory]}),default:async()=>({data:inventory})},
   config:{get:async()=>[{type:"document",info:{compaction:{auto:true,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}}}]}}
 const gitPath=await fs.realpath("/usr/bin/git")
+// This fixture explicitly prepares a Git project; enrollment must not initialize
+// arbitrary documentation folders as a side effect.
+for(const args of [["init"],["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","Fixture base"]]){
+  execFileSync(gitPath,args,{cwd:c.work,env:{...process.env,GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null"}})
+}
 const git=new LinuxGitWitness({path:gitPath,sha256:createHash("sha256").update(await fs.readFile(gitPath)).digest("hex")})
 const work=boundedWorkChannel(c.projectId,"controller",c.origin,c.token,4*1024*1024,requests,"synthetic-chat:"+c.sessionID)
 const knowledge=boundedPlanningKnowledgeChannel(c.projectId,c.origin,c.token,requests,"synthetic-knowledge:"+c.sessionID)

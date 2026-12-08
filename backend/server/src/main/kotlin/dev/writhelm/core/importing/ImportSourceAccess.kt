@@ -26,6 +26,7 @@ internal class ImportSourceUnavailable : RuntimeException("IMPORT_SOURCE_UNAVAIL
 internal class ImportSourceAccess(private val root: Path, private val maxEntries: Int = 8192,
     private val maxBytes: Int = 1024 * 1024) {
     private val rootKey: Any
+    private val rootObjectIdentity: Digest
     init {
         require(root.isAbsolute && root.normalize() == root)
         require(maxEntries in 1..32768 && maxBytes in 1..1024 * 1024)
@@ -33,10 +34,25 @@ internal class ImportSourceAccess(private val root: Path, private val maxEntries
         val attributes = Files.readAttributes(root, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         if (!attributes.isDirectory || attributes.fileKey() == null) throw ImportSourceUnavailable()
         rootKey = attributes.fileKey()
+        // Object identity must survive a remount of the same filesystem. st_dev is an anonymous
+        // per-mount device number on ZFS/btrfs and changes across reboot/remount, so a
+        // (device,inode) pin falsely holds the exact same directory after a cold restart.
+        // The stable on-disk object facts are the creation (birth) time and the inode; the
+        // mount-scoped fileKey remains only as an intra-run consistency check in at().
+        rootObjectIdentity = objectIdentity(listOf(attributes.creationTime().toInstant().toString(),
+            "ino=" + stableInode(attributes.fileKey())))
     }
     /** Opaque adapter observation of the held directory object, not a logical owner or a lease. */
-    fun rootIdentity(): Digest = at(emptyList()) { identity(rootKey) }
-    private fun identity(key:Any)=Digest.of(("writhelm.import-file-object.v1\u0000"+key.toString()).toByteArray(Charsets.UTF_8))
+    fun rootIdentity(): Digest = at(emptyList()) { rootObjectIdentity }
+    /** Inode extracted from the JDK's opaque fileKey. The mount-scoped device number inside the
+     *  same string is deliberately discarded (anonymous per-mount on ZFS/btrfs). An unknown
+     *  fileKey representation holds the adapter instead of guessing an object identity. */
+    internal fun stableInode(fileKey: Any): Long {
+        val match = Regex("^\\(dev=[0-9a-f]+,ino=([0-9]+)\\)$").find(fileKey.toString()) ?: throw ImportSourceUnavailable()
+        return match.groupValues[1].toLong()
+    }
+    internal fun objectIdentity(parts: List<String>): Digest =
+        Digest.of(("writhelm.import-file-object.v2\u0000" + parts.joinToString("\u0000")).toByteArray(Charsets.UTF_8))
     private fun parts(relative: String, allowRoot: Boolean = false): List<String> {
         if (relative.isEmpty() && allowRoot) return emptyList()
         importRequire(relative.isNotEmpty() && relative.length <= 4096 && !relative.startsWith("/") &&
@@ -98,7 +114,10 @@ internal class ImportSourceAccess(private val root: Path, private val maxEntries
                 importRequire(before.fileKey() != null && before.fileKey() == after.fileKey() &&
                     before.size() == after.size() && before.lastModifiedTime() == after.lastModifiedTime() &&
                     bytes.size.toLong() == after.size(), ImportProblem.SOURCE_CHANGED)
-                ImportObservedFile(relativePath, bytes,identity(after.fileKey()))
+                // Same remount-stable object observation as the root identity: birth time plus
+                // inode, never the anonymous per-mount device number.
+                ImportObservedFile(relativePath, bytes, objectIdentity(listOf(before.creationTime().toInstant().toString(),
+                    "ino=" + stableInode(before.fileKey()!!))))
             }
         }
     }

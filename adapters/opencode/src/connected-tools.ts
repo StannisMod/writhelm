@@ -268,7 +268,7 @@ export async function registerConnectedWorkTools(ctx: Plugin.Context, resolver: 
            const reply = await channel.send(route, raw, actual.signal,before)
            if(route==="commands")await afterCommand?.(original,reply,actual)
           return { content: reply }
-         } catch(error) {
+          } catch(error) {
            if(error instanceof OwnerOrderHold)return {content:JSON.stringify({kind:"error",code:error.code,
              hint:"Launch is held for the exact native owner order. Do not bypass with another command, key, chat or latest version."})}
            if(error instanceof ModelReadFault)return {content:`Writhelm read held: ${error.code}\nNo source content returned; no reference was refreshed.`}

@@ -452,7 +452,10 @@ internal class H1JointReduction {
         if(assigned!=null && command.operation is CRecordEvidenceOperation) {
             val allowed=(listOf(assigned.task,assigned.manifest)+assigned.retainedOwnContinuation+
                 assigned.reviewSubjects+assigned.retainedOwnResults+assigned.retainedOwnReports).flatMap { r ->
-                    listOf(WorkReference(r.identity,r.digest))+r.references
+                    // Own continuation also contains mutable trackers. Their current
+                    // selectors are not immutable evidence inputs; retain only their
+                    // explicitly linked immutable references, never fabricate a ref.
+                    (if(r.identity.family.mutable)emptyList() else listOf(WorkReference(r.identity,r.digest)))+r.references
                 }.toSet()
             val data=command.operation.value.data
             val sources=data.subjects+data.significantInputs.map { it.source }+data.clauseCases.map { it.clause }

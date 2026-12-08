@@ -101,14 +101,18 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         assertEquals(200,reply.statusCode());return StrictJson.decode(reply.body())
     }
     fun start():String {
-        assertFalse(Files.exists(workspace.resolve(".git")),"This scenario starts with an empty, non-Git project")
+        assertTrue(Files.isDirectory(workspace.resolve(".git")),"Candidate-check fixture requires its explicitly seeded Git base")
         // Actual launcher preparation primitive, before the first native project discovery.
         prepareAutomaticClientProject(workspace,privateRoot,git,Digest.of(Files.readAllBytes(git)))
         val cliHash=java.security.MessageDigest.getInstance("SHA-256")
         Files.newInputStream(cli).use {input->val buffer=ByteArray(65536);while(true){val n=input.read(buffer);if(n<0)break;cliHash.update(buffer,0,n)}}
         assertEquals("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050",cliHash.digest().joinToString(""){"%02x".format(it)})
         for(name in listOf("home","config/opencode","data","state/opencode","cache","runtime","plugin/build/src"))LinuxConnectedCustody(root.resolve(name))
-        Files.list(build.resolve("src")).use {paths->paths.forEach {if(Files.isRegularFile(it))Files.copy(it,plugin.resolve("build/src").resolve(it.fileName))}}
+        Files.walk(build.resolve("src")).use {paths->paths.forEach {
+            val target=plugin.resolve("build/src").resolve(build.resolve("src").relativize(it))
+            if(Files.isDirectory(it))Files.createDirectories(target)
+            else if(Files.isRegularFile(it))Files.copy(it,target)
+        }}
         Files.createSymbolicLink(plugin.resolve("node_modules"),build.parent.resolve("node_modules"))
         Files.writeString(plugin.resolve("package.json"),"""{"name":"writhelm-composition-test","type":"module","exports":{".":"./build/src/composition-probe.js","./tui":"./build/src/primary-tui.js","./bootstrap":"./build/src/primary-bootstrap.js"}}""")
         val requestFile=StrictJson.encode(str(root.resolve("tool-request.json").toString())).decodeToString()
@@ -116,10 +120,12 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         val provenanceRoot=root.resolve("tool-provenance");LinuxConnectedCustody(provenanceRoot)
         val provenanceDirectory=StrictJson.encode(str(provenanceRoot.toString())).decodeToString()
         Files.writeString(plugin.resolve("build/src/composition-probe.js"),"""
-            import primary from './primary-server.js';import fs from 'node:fs/promises';import {AsyncLocalStorage} from 'node:async_hooks';
+             import {promisePrimaryServer as primary,nativePrimaryPlugin} from './primary-server.js';
+             import contextServer,{registerAutomaticControllerContext} from './context-server.js';import {Effect} from 'effect';
+             import fs from 'node:fs/promises';import {AsyncLocalStorage} from 'node:async_hooks';
             import {NativeCredentialRegistry} from './native-credentials.js';import {NativeRuntimeClient} from './native-runtime-client.js';
             const callScope=new AsyncLocalStorage(),events=[];let instrumented=false;
-            export default {...primary,async setup(ctx){
+             const probe={...primary,async setup(ctx){
               await ctx.session.hook('model.request',async()=>{
                 await fs.appendFile(${StrictJson.encode(str(root.resolve("model-request-attempts.log").toString())).decodeToString()},'blocked\n',{mode:0o600});
                 throw Error('Test-only no-inference boundary');});
@@ -200,7 +206,9 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                   last=q.requestId;await fs.writeFile($resultFile,JSON.stringify({id:q.id,requestId:q.requestId,syntheticCallContext:true,knownReadHolds:failures.length+structuredHolds,value}),{mode:0o600});
                 }catch(e){if(q&&e?.code!=='ENOENT'){last=q.requestId;await fs.writeFile($resultFile,JSON.stringify({id:q.id,requestId:q.requestId,held:true,status:Number.isInteger(e?.status)?e.status:null,
                   frames:typeof e?.stack==='string'?e.stack.split('\n').filter(s=>/^\s+at /.test(s)&&!s.includes('http')).slice(0,8):[]}),{mode:0o600});}}
-                finally{busy=false}},100);return async()=>{clearInterval(timer);await close?.()};}};
+                 finally{busy=false}},100);return async()=>{clearInterval(timer);await close?.()};}};
+             export default nativePrimaryPlugin(probe,ctx=>contextServer.effect(ctx),
+               ctx=>registerAutomaticControllerContext(ctx,process.env.WRITHELM_PRIMARY_ROOT).pipe(Effect.orDie));
         """.trimIndent())
         val provision=obj("root" to str(privateRoot.toString()),"forbiddenAreas" to JArray(listOf(str(workspace.toString()))),
             "storeId" to uuid(instance.storeId),"serviceOrigin" to str(serviceOrigin),"nativeOrigin" to str(nativeOrigin),

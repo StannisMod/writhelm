@@ -9,7 +9,9 @@ import type { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 const keyJSON='{"profileId":"MOCK-profile","projectId":"MOCK-project","revision":0}'
 const profile=JSON.stringify({family:"profiles",key:JSON.parse(keyJSON),payload:{platform:"linux",nativeProfileId:"MOCK-native",compactionPolicyId:"MOCK-policy",contextTokens:1000}})
 const policy=JSON.stringify({formatVersion:1,profileKeyJSON:keyJSON,policyId:"MOCK-policy",nativeProfileId:"MOCK-native",auto:true,background:false,keepTokens:100,bufferTokens:200})
-const entries=():ConfigEntry[]=>[{type:"document",info:{compaction:{auto:true,keep:{tokens:100},buffer:200},experimental:{background_compaction:false}}}]
+// Retained 2.2.5 DTO fixture: 2.4.2's declarations omit the legacy background flag.
+// Keep its runtime acceptance/refusal checks rather than erase old-version coverage.
+const entries=():ConfigEntry[]=>[{type:"document",info:{compaction:{auto:true,keep:{tokens:100},buffer:200},experimental:{background_compaction:false}}}] as unknown as ConfigEntry[]
 
 test("foreground policy requires explicit matching native keep/buffer/auto and never accepts inherited defaults or background",()=>{
   assert.doesNotThrow(()=>assertNativeContextPolicy(entries(),profile,policy))
@@ -24,6 +26,16 @@ test("foreground policy requires explicit matching native keep/buffer/auto and n
   for(const change of [{profileKeyJSON:"another-profile"},{nativeProfileId:"another-native"},{policyId:"another-policy"},{bufferTokens:900},{auto:false},{background:true}])
     assert.throws(()=>assertNativeContextPolicy(entries(),profile,JSON.stringify({...JSON.parse(policy),...change})))
   assert.throws(()=>assertNativeContextPolicy(entries(),JSON.stringify({...JSON.parse(profile),payload:{...JSON.parse(profile).payload,platform:"windows"}}),policy))
+})
+
+test("2.4.2 normalized entries declare foreground compaction via compaction.background when the experimental flag no longer exists",()=>{
+  const entries242=():ConfigEntry[]=>[{type:"document",info:{compaction:{auto:true,background:false,keep:{tokens:100},buffer:200}}}] as unknown as ConfigEntry[]
+  assert.doesNotThrow(()=>assertNativeContextPolicy(entries242(),profile,policy))
+  assert.throws(()=>assertNativeContextPolicy([{type:"document",info:{compaction:{auto:true,background:true,keep:{tokens:100},buffer:200}}}] as unknown as ConfigEntry[],profile,policy))
+  assert.throws(()=>assertNativeContextPolicy([{type:"document",info:{compaction:{auto:true,keep:{tokens:100},buffer:200}}}] as unknown as ConfigEntry[],profile,policy))
+  // A stale background declaration in either representation refuses even when the other agrees.
+  assert.throws(()=>assertNativeContextPolicy([{type:"document",info:{compaction:{auto:true,background:false,keep:{tokens:100},buffer:200},
+    experimental:{background_compaction:true}}}] as unknown as ConfigEntry[],profile,policy))
 })
 
 test("native policy probe uses the exact current location, performs only reads and never projects provider secrets",async()=>{

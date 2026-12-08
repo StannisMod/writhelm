@@ -60,12 +60,16 @@ export const ImportInputs={
   cleanup:closed(Schema.Struct({session:Session,sourceId:uuid,version:text(19),recover:Schema.Boolean})),
   checkpoint:closed(Schema.Struct({session:Session,version:text(19)})),
   decline:closed(Schema.Struct({session:Session,warningDigest:digest,version:text(19)})),
+  freeze:closed(Schema.Struct({session:Session,version:text(19),targetControllerId:uuid,targetSessionId:text(256),hostId:uuid})),
+  activate:closed(Schema.Struct({session:Session,version:text(19)})),
 }
 export const ImportPresentation=Ipc.define({id:"writhelm-opencode.import",methods:{
   view:{input:ImportInputs.view,output:Reply},start:{input:ImportInputs.start,output:Reply},
   answer:{input:ImportInputs.answer,output:Reply},
   cleanup:{input:ImportInputs.cleanup,output:Reply},checkpoint:{input:ImportInputs.checkpoint,output:Reply},
+  recoverCheckpoint:{input:ImportInputs.checkpoint,output:Reply},
   decline:{input:ImportInputs.decline,output:Reply},
+  freeze:{input:ImportInputs.freeze,output:Reply},activate:{input:ImportInputs.activate,output:Reply},
 }})
 /** Native GUI/main only. A rendered acknowledgement does not submit an owner decision. */
 export const PresentationRequest=closed(Schema.Struct({session:Session,

@@ -7,15 +7,30 @@ import { ClientAdmission } from "./primary-rpc.js"
  * to it, so the server's automatic enrollment can run before any prompt. This UI issues no grants,
  * sees no Writhelm secrets and never claims that worker/execution admission is ready. */
 export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)=>Promise<void>|void){
-  if(ctx.app.version!=="2.2.5")throw Error("Writhelm test-client UI version is not qualified")
+  if(!["2.2.5","2.4.2"].includes(ctx.app.version))throw Error("Writhelm test-client UI version is not qualified")
   type Intent={sessionID:string;directory:string}
   // Ephemeral per-view pointer survives plugin reload only. Required original-effect state is
   // retained server-side by exact future chat ID; views never share a project-wide pending slot.
   let action:ReturnType<typeof ctx.storage.memory<{pending:null|Intent}>>|undefined
   let closed=false,held=false,pending:Promise<void>|undefined,lastStage="location"
+  // OpenCode 2.4.2 can serve the first location-scoped request before the location's server
+  // plugin registered its admission RPC (2.2.5 served it synchronously). Retry the identical
+  // call — same chat ID, no second native effect — until the settled host registers it or the
+  // bounded deadline refuses. Any other error stays a hard admission failure.
+  const settledAdmission=async<T>(call:()=>Promise<T>):Promise<T>=>{
+    const deadline=Date.now()+30000
+    for(;;){
+      try{return await call()}
+      catch(error){
+        const text=String((error as {message?:unknown})?.message??"")
+        if(Date.now()>=deadline||!text.includes("RPC is unavailable"))throw error
+        await new Promise(resolve=>setTimeout(resolve,250))
+      }
+    }
+  }
   const admit=async(sessionID:string,location:{directory:string})=>{
     lastStage="server-admission"
-    const admitted=await ctx.client.rpc(ClientAdmission).admitController({sessionID},{location,signal:AbortSignal.timeout(30000)})
+    const admitted=await settledAdmission(()=>ctx.client.rpc(ClientAdmission).admitController({sessionID},{location,signal:AbortSignal.timeout(30000)}))
     if(!admitted||typeof admitted!=="object"||Object.keys(admitted).sort().join(",")!=="kind,projectId,role,sessionID"||
       (admitted as {kind?:unknown}).kind!=="governed-planning"||(admitted as {role?:unknown}).role!=="controller"||
       (admitted as {sessionID?:unknown}).sessionID!==sessionID||typeof (admitted as {projectId?:unknown}).projectId!=="string")
@@ -48,7 +63,7 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
       lastStage="native-session"
       // Retried RPC uses the same chat ID. Only the server journal can authorize original create;
       // a retained uncertain request is observed, never turned into a second native effect.
-      const admitted=await ctx.client.rpc(ClientAdmission).createController({sessionID:intent.sessionID},{location,signal:AbortSignal.timeout(30000)})
+      const admitted=await settledAdmission(()=>ctx.client.rpc(ClientAdmission).createController({sessionID:intent.sessionID},{location,signal:AbortSignal.timeout(30000)}))
       if(!admitted||typeof admitted!=="object"||Object.keys(admitted).sort().join(",")!=="kind,projectId,role,sessionID"||
         (admitted as {sessionID?:unknown}).sessionID!==intent.sessionID||
         (admitted as {kind?:unknown}).kind!=="governed-planning"||(admitted as {role?:unknown}).role!=="controller"||

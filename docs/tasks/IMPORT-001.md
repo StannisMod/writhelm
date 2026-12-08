@@ -1,6 +1,6 @@
 # IMPORT-001 — Импорт агентских знаний и канонические этапы задачи
 
-Ревизия задачи: 38. Статус: реализация в работе; принятые ниже решения — требования к
+Ревизия задачи: 112. Статус: реализация в работе; принятые ниже решения — требования к
 будущей реализации, не утверждение готовности реализации или принятия полного дизайна.
 Исполнитель: планировщик текущего чата, без делегирования.
 Ветка: `feature/import-docs`.
@@ -1814,3 +1814,3661 @@ Generated model-contract reproducibility check также прошёл.
 Полный просмотр staged diff и publication boundary — обязательные условия коммита;
 push не разрешён. После локальной фиксации продолжить importer continuity,
 ownership UI/retry campaigns, T4 native boundaries/consumers и installed acceptance.
+
+## Реализация — checkpoint 15: owner handoff и повторные поколения
+
+Source checkpoint 14 зафиксирован локально как `7a435cd7`; после коммита
+`git status --short` был пуст. Push не выполнялся.
+
+Добавлены native-main IPC и явные owner controls для freeze и fencing/activation.
+Целевой controller/session/host предъявляются отдельно; в целевом чате видна его
+trusted binding. Только целевой точный чат может запросить activation. Команды и
+исходный transfer сохраняются до отправки; повтор после потерянного successful reply
+не создаёт второй переход и не меняет target. Неизвестный native Git writer удерживает
+activation. Ни freeze, ни fencing/activation не запускают recovery pending intent.
+
+Измерения Linux/model-free:
+- TypeScript compilation прошла.
+- Расширенный adapter batch: **102 tests passed, 0 failed/skipped**.
+  Включены owner lost freeze/activation replies, отказ другого target chat, HELD
+  native writer и DOM explicit-click checks. Это synthetic UI, не installed Desktop.
+- GUI Vite build прошёл.
+- Actual protected HTTP/H1/publisher/packaged-helper suite:
+  **12 tests, 0 failures/errors/skipped**, BUILD SUCCESSFUL in 2m48s.
+  Новый owner-driver journey проходит freeze → publisher restart → native fencing
+  → activation → отдельное pending recovery. Второй новый journey сохраняет pending
+  intent через два поколения/cold audit до explicit recovery; old request остаётся STALE.
+- C production/test synthetic suite: **15 tests passed**, включая repeated-generation
+  recovery с неизменными original request/before и exact remainder.
+
+Следующий разрыв подтверждён чтением реального lifecycle: importer compaction
+по-прежнему маршрутизируется в `NativeControllerCompaction`, где требуется обычный
+governing task и непустой task frontier (`NativeControllerContext.basis`).
+Существующий `ImportProgress` хранит nextStep/remaining/pending requests/effects/questions,
+но не native source cut, extraction profile и структурированный residual provenance.
+Нельзя исправить это фиктивной ordinary task, generic summary или отказом от проверки
+сохранения уникальных operational facts. Task-free importer continuation требует
+отдельного точного schema/admission решения; это не разрешение live/paid extraction.
+
+Открытые T4 native clean-boundary/review/resume gates, abnormal Git recovery,
+legacy custody migration, полное installed onboarding/discovery и platform gates
+не закрыты этими тестами. IMPORT-001 остаётся в работе.
+
+## Реализация — checkpoint 16: T4 boundary/result/resume проверки
+
+Продолжение T4 не ожидало schema-решения task-free importer compaction.
+
+- Добавлен actual Linux Git/worktree/private-HTTP тест `stage-boundary-proof`:
+  exact clean committed snapshot принимается; без private proof, при неверном
+  execution/tree, untracked или изменённых tracked bytes — отказ. Уже retained
+  historical result ref не заменяет fresh worktree observation. Source HEAD не меняется.
+- Добавлен MOCK same-incarnation staged ACTIVE restart: восстановление не повторяет
+  model wake, cached tools удерживаются до установки canonical next-stage context.
+  Это restart/context evidence, не полная staged compaction qualification.
+- Final-stage handoff проверяется общей функцией: полное покрытие stages, точные
+  artifacts без дублей и immutable checkpoint reference в retrospective. Подмена
+  checkpoint digest, неполный prefix или другие artifacts отвергаются.
+- Original-H boundary validator теперь повторно проверяет immutable stage prefix
+  и result → retrospective → exact final checkpoint, не только структурный граф
+  текущего состояния. Skip/переписывание завершённых stageResults не допускаются.
+- Найден разрыв: одного `retainedSnapshots` недостаточно для fresh stage admission.
+  Добавлен отдельный внутренний `WorkStageBoundary`, привязанный к assignment,
+  execution, stageId и snapshots. Producer выдаёт его только после отдельной current
+  native boundary proof и exact retained receipt. Reducer требует этот факт при
+  добавлении нового stage result. Публичный wire-формат не менялся.
+
+Измерения после исправлений:
+- TypeScript compilation прошла.
+- Native initial/passive-worker suites: **41 passed, 0 failed/skipped**. Git/worktree/
+  private HTTP реальны; service/native session projection в этих тестах MOCK.
+- Native context-source/restoration suite: **4 passed, 0 failed/skipped**.
+  Recovery сохраняет exact stageResults как residual-not-norms и не превращает
+  producer self-check в acceptance; actual source custody/HTTP сочетаются с MOCK SDK.
+- JVM TaskStages/H1JointBinding/NativeContextFacts/NativeControllerContext:
+  **52 tests, 0 failures/errors/skipped**, BUILD SUCCESSFUL in 1m32s.
+  Первый новый handoff fixture использовал неверный kind ключа checkpoint; исправлен
+  на immutable WorkKey.Id. После server restart повторён прерванный прогон.
+- `git diff --check` прошёл после финальных изменений.
+
+`taskReady` для staged execution остаётся `NOT_READY`. Эти результаты не заменяют
+полный staged publisher → retained native boundary → cold audit → result/review
+consumer → compaction/resume campaign. Следующий участок — durable native boundary
+originals и их проверка на original H, затем сквозная staged qualification; не снимать
+gate по одним pure/MOCK tests. Task-free importer schema-решение по-прежнему отдельно.
+
+## Реализация — checkpoint 17: retained native stage-boundary originals
+
+Добавлены private native retain/original операции. Current retain делает fresh
+Git/worktree observation и сохраняет create-once запись с точными requestKey,
+command fingerprint, assignment/generation, execution, stageId, snapshot, task,
+controller/host и preparation/diff digests. Вход копируется до asynchronous reads.
+Повтор сохраняет исходные bytes; изменённый stage при той же command identity
+не заменяет original. Retain не публикует checkpoint и не разрешает execution.
+
+Original read не наблюдает worktree и не вызывает сервис/native effects. Поэтому
+после удаления worktree и создания нового adapter/custody instance исходная запись
+остаётся доступна для cold audit. Fresh retain на dirty worktree всё ещё отказывается,
+даже если historical original уже существует.
+
+JVM producer требует совпадения retained reply с отдельно прочитанным protected
+original и exact logical binding. Один boolean stage proof больше не создаёт
+WorkStageBoundary. Original-H checkpoint validation использует ту же проверку;
+installed service читает original из protected controller custody без online peer.
+Отсутствующий/нечитаемый original не заменяется повторным наблюдением.
+
+Измерения:
+- TypeScript compilation прошла.
+- Native/context/initial batch: **45 passed, 0 failed/skipped**; после final input-copy
+  изменения повторён focused actual Git/private HTTP/cold-original test — passed.
+- Generated model-contract reproducibility check — PASS.
+- JVM TaskStages/H1JointBinding/no-Git launcher прогон завершился BUILD SUCCESSFUL
+  in 2m13s; добавлены negative logical binding и protected offline-original checks.
+- Расширенный JVM TaskStages/H1JointBinding/ConnectedWork/NativeRemediation regression
+  завершился BUILD SUCCESSFUL in 10m19s (до расширения нового consumer fixture).
+- После расширения publisher/result/reviewer fixture повторены TaskStages/H1JointBinding:
+  **51 tests, 0 failures/errors/skipped** по XML. Реальные H1 publication/cold audit
+  сочетаются с явно synthetic native facts; это не installed/native qualification.
+- Без original checkpoint отклоняется; точный original допускает publication/cold open;
+  отсутствующий либо подменённый stage original запрещает cold open. Cold audit не
+  вызывает current retain. Context-only checkpoint не создаёт второй stage original.
+- Result обязан ссылаться через retrospective на completed-stage checkpoint. После
+  изменения assignment checkpoint pointer immutable result provenance сохраняется.
+  Active reviewer читает именно этот checkpoint, также после cold open; producer memory,
+  source cut и более поздний checkpoint остаются запрещены.
+
+Reviewer protected closure дополнен только completed-stage checkpoints выбранных
+result/retrospective provenance. Транзитивный доступ к memory/source cuts не добавлен.
+
+Дополнительные Linux/model-free измерения:
+- TaskStages/NativeContextFacts/NativeControllerContext/ReviewSubmission:
+  **16 tests, 0 failures/errors/skipped**. Offline custody filename совпал с отдельно
+  вычисленным Node `contextJSON`/SHA-256 fixture.
+- Actual JVM/HTTP/Node cooperative checkpoint → pause → same-binding resume:
+  **1 test passed, 0 failures/errors/skipped**, nativeComponentTest in 54s.
+  Это существующий non-staged component journey с MOCK SDK, не staged qualification.
+  Первый вызов обычного `test` не нашёл этот исключённый из него component test;
+  повтор выполнен правильной задачей `nativeComponentTest`.
+- Context filter/source/policy batch: **10 passed, 0 failed/skipped**.
+- Добавлен staged context publisher/coordinator fixture с real protected filesystem
+  custody и MOCK service/extraction: lost committed reply → новый custody/publisher
+  instance → exact retained command retry не создаёт второй logical effect и не
+  меняет stageResults. Foreground coordinator публикует/подтверждает checkpoint до
+  установки result; late native inputs запрещают replacement. Никакого provider/model
+  запроса нет. После расширения source suite: **5 passed, 0 failed/skipped**;
+  TypeScript compilation прошла.
+- Расширенный adapter regression: **60 passed, 0 failed/skipped**.
+- Новый `nativeComponentTest` staged publisher → новый Node peer → restoration →
+  cold service open прошёл, **1 test, 0 failures/errors/skipped**, final run in 28s.
+  Git/H1/HTTP/Node/protected source custody и canonical source/checkpoint publication
+  реальны; ACTIVE genesis/completed first-stage testimony, SDK и extraction synthetic.
+  Проверены exact completed prefix, выбор второго stage и исключение первого из
+  remaining obligation IDs до/после publisher и peer restart; restoration не делает
+  wake. Context-only publication не требует нового stage-boundary original.
+  Это не новый stage execution, installed host или native initial admission.
+  При подготовке fixture исправлены mutable-key reference и private directory modes;
+  production checks не ослаблялись.
+- Тот же staged component journey расширен actual foreground dispatcher/compaction,
+  exact residual-stage restoration, late-input replacement refusal, затем actual
+  Git worktree/clean second-stage commit → production result retention → private
+  stage-boundary retain/original → JVM checkpoint publication → removal of owned
+  worktree → offline original-H service cold audit. Final focused run:
+  **1 passed, 0 failures/errors/skipped**, in 49s. Source HEAD остался прежним.
+  Preparation SDK/current-preparation projection и исходная ACTIVE admission
+  synthetic; запуск stage/model и физическое fencing этим не квалифицированы.
+  Component stdout теперь использует contextJSON вместо JSON.stringify, чтобы
+  lossless numeric wrappers не меняли restored self-check criterion wire shape.
+- До этого последнего расширения полный NativeBridgeJourneyTest прогон завершился
+  BUILD SUCCESSFUL in 4m9s; требуется повтор после final helper/fixture edits.
+- Focused actual Git/private boundary test повторён с async caller-mutation barrier:
+  request/stage/snapshot копируются до observation и не переназначаются caller mutation;
+  **1 passed, 0 failed/skipped**. TypeScript compilation прошла.
+
+`NOT_READY` не снят. Полный staged native/result/review/resume/compaction campaign
+и task-free importer continuation остаются открытыми; текущие source изменения
+после `7a435cd7` не закоммичены и не pushed.
+
+## Реализация — checkpoint 18: installed no-Git onboarding/discovery
+
+Model-free installed acceptance продолжена с изолированным pinned Linux CLI 2.2.5,
+проверенным по npm distribution integrity и `--version`. User-wide configuration,
+credentials и основной native service не изменялись. Все client/store/source
+директории disposable/synthetic; ни один provider/model request не отправлен.
+
+Новый installed путь проверяет native service/plugin, actual registered tools,
+protected owner profile и канонический сервис:
+- offer → explicit refusal открывает planner без изменения source-документа и без
+  `.git`; code preparation для no-Git явно held, а не fabricated readiness;
+- explicit reopen + consent в том же чате открывает importer; повтор точных consent
+  команд не создаёт нового перехода;
+- actual native glob/grep находят synthetic agent source в произвольной подпапке
+  без Git; importer читает canonical state, публикует exact source bytes/digest и
+  повторяет original source command без второго canonical effect;
+- native history остаётся без inference messages; после теста штатно останавливается
+  только собственный disposable installed service.
+
+Owner clicks/tool call contexts в этой проверке явно synthetic. Это не Desktop
+rendering/IPC qualification, semantic extraction или полный cleanup journey.
+Запись source не создаёт rule scope/trigger, не отвечает за владельца, не выдаёт
+исторические статусы за выполненную работу и не финализирует импорт.
+
+Installed проверка выявила действующий разрыв: importer tool set разрешал glob/grep,
+но native fallback policy и оба permission hooks продолжали их запрещать.
+Добавлен только read-only discovery allow в native policy; hooks допускают glob/grep
+лишь при текущей importer role. Planner/held по-прежнему получают deny; shell/edit/
+subagent/execute и external-directory restrictions не ослаблены. Existing project
+configuration не переписывается. Старый несовместимый protected policy profile
+должен fail closed, а не silently терять governance.
+
+Устаревший UI acceptance helper требовал автоматического source `git init`;
+теперь проверяет сохранение исходного Git-состояния. Для code-preparation сценария
+Git создаёт fixture-owner до запуска; отдельный no-Git сценарий этого не делает.
+
+Измерения:
+- TypeScript compilation прошла.
+- Final adapter primary/initial/passive/context/owner/panel regression:
+  **99 passed, 0 failed/skipped**.
+- Installed no-Git reopen/discovery/source-retention/replay:
+  **1 passed, 0 failures/errors/skipped**, final focused run in 25s.
+- Installed refusal + unified launcher/restart/parallel TUI:
+  **2 passed, 0 failures/errors/skipped**, in 1m (до final discovery permission fix).
+- Actual installed two-project automatic activation without model requests:
+  **1 passed**, in 11s. Первый запуск имел неверный adapter-directory selection;
+  исправлен на compiled build, не изменением production admission.
+- Staged actual-Git component дополнен real diff bytes → production diff proof →
+  canonical result → immutable review-checkpoint selection; **1 passed**, in 1m7s.
+  Initial/preparation qualification остаётся synthetic; `NOT_READY` не снят.
+
+Полная task-free importer continuity всё ещё требует отдельного schema approval.
+Другие открытые gates: staged initial/installed execution qualification, complete
+installed import/cleanup/GUI journey, abnormal Git-writer recovery, legacy custody
+migration и отдельно Windows/macOS/power-loss/cross-filesystem qualification.
+Никакой из этих gates не закрыт компонентным или MOCK свидетельством.
+
+### Дополнение к checkpoint 18 — installed полный synthetic no-Git import
+
+Добавлен scripted путь на actual isolated native 2.2.5:
+explicit refusal → reopen/consent → actual glob/grep → exact source retention →
+canonical document proposal → обязательный RULE_SCOPE вопрос и explicit fixture-owner
+ответ → mapping/inherited rule → survey/reconciliation → packaged owned cleanup →
+no-Git checkpoint → finalize → fresh planner role → native/service restart/cold audit.
+
+Source оригинал остаётся доступен после удаления; unrelated application file сохраняет
+точные bytes. Scope/trigger не выводятся глобально. После finalize cached importer
+read и discovery permission отвергаются. История native session не содержит inference
+messages. Extraction/owner clicks/tool contexts deterministic synthetic, не семантическая
+приёмка произвольного корпуса и не Desktop owner IPC evidence.
+
+Измерения final combined run: **5 tests, 0 failures/errors/skipped**, 2m10s:
+three installed no-Git cases, unified launcher/restart/parallel TUI, staged actual-Git
+publisher/compaction/result/cold-audit component. После добавления explicit cached-tool
+negative assertions повторён полный installed no-Git путь: **1 passed**, in 35s.
+Rate-limit в scripted owner driver обрабатывается bounded retry точных original bytes,
+без нового requestKey; production admission/limiter не ослаблялись.
+
+## D27 — Исходный importer-only draft; заменён общим требованием владельца
+
+2026-11-26 владелец уточнил: compaction в общем случае должна работать без задачи,
+включая planner. Нет задачи — нет task-bound секции, но «что сделано» сохраняется
+всегда. При наличии canonical records используются exact references; при отсутствии
+допустим содержательный пересказ истории, без выдуманных canonical references.
+Он не объявляет пересказанное действие verified/approved и не заменяет обязательный
+exact нормативный текст. Сохраняются также remaining work, решения/вопросы/гипотезы,
+неизвестные эффекты и их исходный evidence/status.
+
+Это общий chat-bound continuation requirement, не importer-specific workaround.
+Отсутствие governing task или canonical records само по себе не блокирует compaction.
+Обязательная связь «что сделано / что осталось» не исчезает вместе с task sections.
+Shared wire/storage schema и конкретная реализация пока не утверждены.
+Предложение A как достаточное importer-only решение снято; первоначальный draft
+ниже сохранён для provenance, а не как действующий accepted implementation plan.
+
+### Продуктовое поведение и выбор хранения
+
+Проблема: существующий progress сохраняет nextStep/remaining и ссылки на pending
+requests/effects/questions, но не связывает оставшиеся операционные знания с точным
+native history cut и extraction profile. Ordinary controller compaction требует
+governing task/непустой task frontier. Для начального импорта задачи может не быть.
+Текущий безопасный исход — отказ compaction, не незаметная потеря контекста.
+
+Пример требуемого поведения: после исследования двадцати файлов importer сохраняет
+не только перечень уже внесённых source/mapping, но и относящееся к оставшейся работе
+обнаруженное противоречие, отрицательный результат поиска, неподтверждённую гипотезу
+и открытый scope-вопрос со ссылками на оригиналы. После compaction/restart остаётся
+тот же importer того же чата. Уже записанное не импортируется повторно; cleanup и
+owner answers не повторяются автоматически. Гипотеза не превращается в норму.
+
+Два допустимых варианта реализации:
+- **A, рекомендуется:** optional extension существующего `ImportProgress`, атомарно
+  связанное с import-state transition. Историю предыдущих значений уже сохраняет
+  canonical Git/journal; отдельная сущность не нужна. Меньше новых records/read APIs
+  и связей для original-H audit. Запись может увеличиться; bounded packet, который
+  не помещается, удерживает compaction без обрезки.
+- **B:** отдельная immutable `ImportContinuations` сущность и exact pointer из
+  progress. Даёт отдельную адресуемую цепочку продолжений, но требует нового family,
+  codecs/read/disclosure/publication/history связей. Не даёт большей семантической
+  полноты extraction само по себе; сейчас нет подтверждённого потребителя, которому
+  нужна эта дополнительная сущность.
+
+Предлагаемый ниже D27 — вариант A. Отсутствие изменения оставляет импорт безопасно
+held при необходимой task-free compaction и не выполняет требуемую continuation.
+Фиктивная ordinary task или generic summary не являются предлагаемыми обходами.
+
+В каноне остаются targeted residual facts/status/provenance, exact references и
+safe profile descriptor; native messages/source-cut originals остаются в protected
+custody. Не предлагается экспортировать весь transcript, credentials или private
+corpus. Profile фиксирует фактический выбранный native model/route/options, а не
+требует ручного ввода hashes пользователем.
+
+Гарантия ограничена структурной связностью, exact sources и отказом при известных
+gaps/изменении прав или bindings. Схема не доказывает, что extraction поняла любое
+произвольное содержание. Native policy/readiness остаются отдельными проверками.
+Это согласование не разрешает live/paid вызовы в текущей работе и не заменяет
+installed/other-platform qualification.
+
+Предлагается:
+1. Расширить `ImportProgress` одним необязательным `nativeContinuation` formatVersion 1.
+   При отсутствии поля сохранить прежние bytes/decoding; не выполнять скрытую миграцию.
+   Наличие старого progress само по себе не разрешает lossy compaction.
+2. В расширении хранить exact native source-cut identity/digest, original message IDs/
+   digests и pending suffix, packet/rendered-request digests, exact safe extraction-profile
+   descriptor/digest и structured residual entries/gaps. Profile фиксирует actual native
+   model/variant/route/effort/options, context/reserves и foreground policy; credentials,
+   arbitrary headers и provider secrets в каноническую запись не попадают.
+3. Каждая residual entry содержит stable ID, исходный status
+   (`reported/observed/inferred/hypothesis/proposed`), text/uncertainty, source message IDs,
+   exact import source/question/effect/request references и необходимое remaining-work
+   покрытие. Это testimony/provenance, не новое нормативное предписание или approval.
+   Exact fragments ссылаются на retained original, а не переписывают source.
+4. Source cut и progress связать с точными store/project/import/rootBinding,
+   controller/session/ownership generation, basisVersion и fingerprint исходной команды.
+   Protected original проверяется при publication и original-H/cold audit; новый
+   native lookup не заменяет утраченный original.
+5. Дать importer отдельный task-free foreground coordinator/context reader/restorer.
+   Он восстанавливает exact current import state, instruction/scope obligations и весь
+   discovery/mapping/question/effect frontier, не требует governing task, WorkAssignment
+   или непустого ordinary task frontier. Ordinary planner/worker схемы не заменяются.
+6. Canonical publication/confirmation предшествует context replacement. Exact original
+   IDs/commands переживают lost reply. Late native inputs остаются pending; gaps,
+   profile/role/binding/source changes удерживают replacement. Freeze/transfer не
+   продолжают cleanup, owner-answer или неизвестный эффект автоматически.
+7. Restore повторно проверяет текущие READ/role/ownership и native policy; неизвестное
+   состояние не даёт fallback на generic summary, fake task или extra model wake.
+   Невмещающийся exact packet удерживается, а не сокращает обязательства.
+8. Реализация и qualification сначала model-free Linux: native cut/custody, real
+   H1/HTTP publication/cold audit, mocked extraction, source changes/late input,
+   lost reply/restart, proposals not norms и transfer/freeze negatives.
+   Live/paid model calls, imported real corpora и другие OS этим не разрешаются.
+
+Точные wire поля/bounds оформляются в существующем import protocol и generated
+contracts; это не разрешение дополнительных publication paths или push. До explicit
+owner approval расширение и task-free coordinator не реализуются.
+
+## Реализация — checkpoint 19: installed staged initial native boundary
+
+Независимо от D27 добавлен
+`installedStagedInitialHoldsBeforeProviderAndRestoresWithoutAnotherPrompt`.
+На isolated actual Linux native 2.2.5 проверены production NativeInitialAdapter,
+реальные native prompt/context/model-request hooks, instruction storage и permission
+engine. Original initial prompt достигает held context boundary с deny-all;
+tool admission до synthetic ACTIVE observation запрещён. После release actual native
+context содержит exact first-stage descriptor и доходит до primary model-request
+boundary, где test-only hook явно прерывает запрос до provider.
+
+Повтор original delivery не создаёт второй native prompt. Изменение stage descriptor
+удерживает stale tool admission. Новый экземпляр adapter восстанавливает exact
+retained original, но не выдумывает наблюдение следующего stage. Actual native policy
+допускает только заявленный read, запрещает shell/edit/execute/subagent/external
+directory. Добавленная fixture-owner read restriction не перезаписывается release
+reconciliation.
+
+Измерение final focused nativeComponentTest: **1 test, 0 failures/errors/skipped**,
+BUILD SUCCESSFUL in 14s; XML test time 1.151s. Private synthetic receipt:
+`normalPrompts=1`, `providerRequests=0`, `preProviderCuts=1`,
+`heldBeforeActive=true`, `stagePacketObserved=true`, `staleStageHeld=true`,
+`coldAdapterHeld=true`, `nativePolicyRestricted=true`,
+`ownerRestrictionPreserved=true`, `syntheticCanonicalFrames=true`.
+Собственный isolated native service штатно остановлен, registration отсутствует.
+
+При подготовке fixture исправлены stdin reader, выбор отдельного native port и
+использование полного installed SDK для inbox (Plugin.Context.session не имеет
+того же полного surface). Shutdown runner сделан asynchronous: synchronous child
+stop блокировал reaping собственного native child. Production checks не менялись;
+чужой native service и user-wide configuration не трогались.
+
+Это qualification native initial layer, НЕ canonical staged launch или model/code
+execution: canonical assignment/profile/ACTIVE/stage projections в этом fixture
+явно synthetic; provider/model не вызывался, code tools не выполнялись.
+`taskReady=NOT_READY` сохраняется. Следующий независимый acceptance gap —
+joint canonical staged initial/installed execution и переход между stages через
+реальный native tool/context loop; D27 по-прежнему не утверждён.
+
+## Реализация — checkpoint 20: installed initial tool-snapshot blocker
+
+Добавлен отдельный
+`installedStagedToolLoopRefreshesTheNextStageWithOnlyALocalResponseFixture`.
+Его единственный HTTP responder находится на собственном loopback socket и отдаёт
+заранее заданный synthetic tool call; реального model/provider и платного inference
+нет. Второй native primary request прерывается test-only hook до HTTP. Fixture tool
+меняет только synthetic stage projection, не код/канон/effects; его native permission
+явно `read`. Production permissions и `taskReady` не менялись.
+
+**Acceptance не прошла.** На actual native 2.2.5:
+- первый context hook получает `tools=[]` при пассивном deny-all;
+- после original release первый outgoing chat-completions request всё ещё не содержит
+  поле `tools` (keys: model/messages/stream/stream_options/max_completion_tokens);
+- следующий context видит `read` и `writhelm_stage_fixture_checkpoint`, но fixture
+  tool не был исполнен: `stageToolCalls=0`, `toolAttempts=[]`;
+- original normal prompt остаётся единственным. Произошёл один запрос только к
+  локальному deterministic responder, не к настоящей модели.
+
+Дополнительный bounded probe добавлял exact заранее зарегистрированный fixture
+descriptor в mutable context после held release: hook видел descriptor, но outgoing
+request всё равно не имел tools. Этот probe удалён из acceptance fixture; он не стал
+workaround и не маскирует отсутствующий executable snapshot.
+Официальный server plugin contract описывает captured executable tool snapshots:
+later transforms/reloads не заменяют уже захваченные executors.
+
+Final command:
+`nativeComponentTest --tests '*NativeWorkerPreparationJourneyTest.installedStagedInitialHoldsBeforeProviderAndRestoresWithoutAnotherPrompt' --tests '*NativeWorkerPreparationJourneyTest.installedStagedToolLoopRefreshesTheNextStageWithOnlyALocalResponseFixture'`
+завершился **BUILD FAILED in 19s: 2 tests, 1 passed, 1 failed, 0 skipped**.
+Ошибка второго теста:
+`Installed initial tool snapshot was captured under deny-all: first native request has no stage fixture tool`.
+Это retained failing qualification, не skipped test или подтверждённая готовность.
+Оба собственных isolated service остановлены штатно; unknown/shared native процессы
+не останавливались.
+
+Безопасное продолжение требует native integration/initial-contract решения:
+поддерживаемого обновления executable tool snapshot после release до первого model
+request либо пересогласованной initial boundary. Временно открывать native permissions
+до разрешённого ACTIVE, добавлять фиктивный prompt/пустую модельную итерацию или
+снимать `NOT_READY` не разрешено и не реализовано. Изменение pinned host/protocol
+не подменяется локальным тестовым callback. Это отдельный от D27 blocker.
+
+### Checkpoint 20 — primary native source investigation и D28 proposal
+
+Исследована исполняемая distribution `@opencode/cli-linux-x64@2.2.5`, а не только
+ошибка теста/документация. В её `SessionModelRequest.prepare` до context hook строятся
+две таблицы из captured `a.tools.definitions`: descriptor-object → executable
+definition и original name → executable definition. После hook допускаются только
+элементы, найденные в одной из этих original таблиц. Именно из полученного набора
+строятся outgoing request tools и `executeTool(...definitions)`.
+Следовательно, descriptor, которого нет в captured executable set, не может добавить
+executor посредством context mutation. Reload меняет будущие registry reads, а не
+эти локальные captured таблицы. Это согласуется с отдельным actual native probe.
+Distribution не модифицировалась, её код в репозиторий не копировался.
+
+Fixture уточнён: stage-only test tool использует native permission `read`, поэтому
+после release следующий context действительно содержит **и read, и fixture tool**.
+Final retained failure не объясняется отсутствием регистрации или случайным отказом
+permission: первый captured set пуст, первый outgoing request tools отсутствуют,
+native tool execution ещё не начиналось.
+
+**D28 — scope утверждён владельцем 2026-11-26 («D28 — ок»):** добавить/квалифицировать поддерживаемую
+native-host возможность переcобрать held **executable request snapshot** после
+изменения permissions и до первого provider dispatch. Это не добавление JSON tool
+descriptor в уже захваченный request.
+
+**Позднейшее уточнение владельца, D32:** refresh как необходимое решение снят.
+Причина blocker — неверный порядок нашей интеграции: execution нельзя запускать
+до завершения подготовки. Исправляется prepare-before-launch без fork OpenCode.
+Ниже требования/исследование D28 сохранены как исторический provenance.
+
+Требования к такой native операции:
+- точная связь с текущими session/original message/request и наблюдаемой permission
+  revision; чужой/сменившийся request не обновляется;
+- действующий canonical ACTIVE и original native held witness остаются отдельными
+  service admission checks; до ACTIVE сохраняется native deny-all;
+- native host повторно вычисляет effective permissions, executable registry snapshot,
+  tool-dependent instructions и request accounting; owner restrictions не обходятся;
+- один original normal prompt, без нового inbox input, synthetic continuation,
+  пустой модельной итерации или provider request ради обновления tools;
+- обновление выполняется до dispatch целиком либо request остаётся held; не
+  допускается модельный descriptor без соответствующего captured executor;
+- текущая модель/profile/route, stage и source/admission bindings повторно проверяются;
+  stale/unknown состояние не даёт fallback.
+
+Последствия: потребуется изменение/отдельная qualification native-host интеграции
+и нового pinned build/profile, а не только Writhelm adapter. Наличие такого API
+в другой версии ещё не установлено. Реализация в стороннем checkout и смена
+production version pin не разрешаются этим proposed текстом. Native deny-all не
+ослабляется как локальный обход.
+
+Согласован описанный scope native integration и model-free qualification, не
+готовность API или результата. Отдельный сторонний checkout, изменение production
+pin и live/paid calls этим не разрешены (ограничение выше сохраняется).
+D27 остаётся отдельным вопросом; snapshot blocker от него не зависит.
+
+### Checkpoint 20 — available-version и interrupt/resume research
+
+Проверен npm registry: latest `@opencode/cli` = **2.4.1**. Linux x64
+distribution скачана только в изолированный test tools directory, проверена по
+registry SHA-512 integrity; `--version` вывел `opencode v2.4.1`.
+SHA-256 executable:
+`ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152`.
+Production pin, пользовательская конфигурация и shared service не изменялись.
+В embedded `SessionModelRequest.prepare` этой версии по-прежнему видны captured
+executable definitions, descriptor map до hook и фильтрация hook tools через
+original maps. Это source observation, **не installed qualification 2.4.1** и
+не доказательство отсутствия других безопасных API.
+
+Добавлен model-free installed research test
+`installedSnapshotInterruptResumeProbeNeverDispatchesToAProvider`.
+На pinned 2.2.5 после ACTIVE/release и test-only pre-provider отказа первого
+request вызван публичный `session.interrupt({sessionID,resume:true})`, затем
+`session.wait`. Измерено: `interrupted=false`, cuts **1 → 1**,
+`nativeContextTools=[[]]`, normal prompts **1**, provider requests **0**.
+Следовательно, **этот конкретный post-failure idle путь** не пересобирает request.
+Он не проверяет interrupt во время held request; возможность такого пути остаётся
+открытым исследованием, а не доказанным требованием менять host.
+Research receipt явно содержит `snapshotRefreshQualified=false`.
+
+Команда `nativeComponentTest` с этим probe и
+`installedStagedInitialHoldsBeforeProviderAndRestoresWithoutAnotherPrompt`
+завершилась **BUILD SUCCESSFUL in 19s**. Обе проверки выполнены на actual isolated
+Linux native 2.2.5, без настоящей модели. Это не закрывает retained failing tool-loop
+acceptance, canonical staged execution или остальные IMPORT-001 gates.
+D28 остаётся предложением; считать дальнейшее исследование заблокированным
+отсутствием owner approval пока оснований нет.
+
+### Checkpoint 20 — interrupt непосредственно в held context после ACTIVE
+
+Добавлен отдельный installed research test
+`installedHeldSnapshotInterruptResumeProbeNeverDispatchesToAProvider`.
+На actual isolated Linux native 2.2.5 первый context после исходного
+ACTIVE/release удерживается test-only latch **до model.request**.
+При `cuts=0` вызывается публичный
+`session.interrupt({sessionID,resume:true})`; только после ответа interrupt снимается
+latch. Затем ожидаются native idle и завершение исходного delivery.
+Каждый возможный model.request по-прежнему прерывается до HTTP.
+Production adapter/protocol не изменён.
+
+Два запуска дали одинаковый наблюдаемый результат:
+`interrupted=true`, `preProviderCuts=0`, `nativeContextTools=[[]]`,
+`normalPrompts=1`, `providerRequests=0`.
+Interrupt завершил текущую execution, но **не создал следующий context/snapshot**.
+Protected original witness до/после совпадает; original message присутствует ровно
+один раз, session permissions не изменились. Actual native permission checks для
+shell/edit/execute/subagent/external_directory остались deny.
+Это отрицательная проверка данного supported API пути, не qualification snapshot
+refresh и не доказательство невозможности других native операций.
+
+Финальный batch этого probe, post-failure probe и initial-boundary regression:
+**BUILD SUCCESSFUL in 17s**, три выполненных теста.
+Research receipt явно сохраняет `snapshotRefreshQualified=false`; retained failing
+installed tool-loop acceptance и `NOT_READY` не сняты.
+
+### Checkpoint 20 — public original retry после interrupt
+
+Изучены public API/SDK и actual pinned `Session.prompt`: reconciliation того же
+message ID возвращает исходный inbox item, после чего вызывается `wake`. Проверен
+кандидат без нового input: после held interrupt и native idle повторён точный
+`session.prompt` с original id/text/metadata/delivery/resume.
+Добавлен тест
+`installedInterruptedOriginalRetryProbeNeverDuplicatesInputOrDispatchesToAProvider`.
+
+На actual isolated Linux 2.2.5 два запуска дали отрицательный результат:
+original retry вернул `msg_installed_staged_original`, inbox до/после совпал,
+но нового context не было: `nativeContextTools=[[]]`, `preProviderCuts=0`.
+Сохранились один prompt, один original message, ноль HTTP/provider запросов,
+неизменные protected witness и permissions; actual denied actions проверены.
+Это корректный idempotent retry, **не возобновление interrupted execution**.
+
+В том же тесте прочитан `/openapi.json` собственного isolated native service.
+У pinned host нет public operation `session.resume`. Его описание interrupt явно
+ограничивает `resume=true` pending steering inputs и control items (compaction/move);
+queued prompts остаются parked. `session.inbox.update` меняет только pending item;
+`background` переносит действующие backgroundable tools и для idle является no-op.
+`experimental.session.skill` возобновляет execution **добавлением skill message**.
+Добавление skill/synthetic/user input либо compaction/move ради wake не сохраняет
+требуемый исходный initial protocol и не принято как workaround.
+Public API inventory сохранён только в private test receipt, не экспортирован.
+Внутренняя native `Session.resume` найдена в distribution, но это не public SDK/API
+контракт; private/internal вызов не стал production зависимостью.
+
+Финальный batch original-retry probe, held-interrupt probe и initial-boundary
+regression: **BUILD SUCCESSFUL in 19s**, 3 tests, zero failures/errors/skips.
+Production adapter, permission release и version pin не изменены.
+Ни один исследованный public путь не дал требуемый новый executable snapshot;
+`snapshotRefreshQualified=false`, installed staged tool-loop остаётся failing.
+Для реализации предложенного нового native-host refresh/resume механизма требуется
+отдельное принятие D28; это не утверждение, что независимые IMPORT-001 gates
+заблокированы или что все мыслимые native реализации невозможны.
+
+## Реализация — checkpoint 21: изолированная Electron owner IPC проверка
+
+Независимо от D27/D28 выбран незакрытый owner UI/IPC gate: отказ неизвестному
+окну и неверной exact chat/project binding без owner dispatch.
+В `import-panel.test.ts` добавлен явный opt-in operational test
+`real Electron owner IPC rejects foreign windows and stale bindings without owner dispatch`.
+Он запускается только при заданном `WRITHELM_ELECTRON`; обычный DOM-only запуск
+не считается выполнением этого operational gate.
+
+На Linux/X11 использован изолированный Electron **44.9.1** из official distribution,
+не пользовательский OpenCode процесс. ZIP SHA-256 сверен с checksums установленного
+package `electron@44.9.1`:
+`994bc3664cc3ac55b50c21a58d345cf8322003d37f5439a81801e3267e6145e2`.
+Оба BrowserWindow, user/session data, work root и пустое protected enrollment
+пространство принадлежат только fixture. Sandbox включён, context isolation включён,
+Node integration выключен; `--no-sandbox` не использован.
+
+Проверены **реальные Electron renderer → preload/contextBridge → ipcRenderer →
+ipcMain → production main handlers**. Caller window извлекается main-процессом
+из actual `event.sender`, не из renderer input. IPC shim, window registry,
+OpenCode app-version declaration и native session/project client — явные synthetic
+fixtures. Это **не** установленный OpenCode Desktop и не квалификация его SDK IPC
+routing/window registry или канонической service publication.
+
+Измеренный результат 7 IPC обращений:
+- unknown window, wrong server и wrong project root → `FORBIDDEN`;
+- wrong chat/session key → `STALE_VIEW`;
+- renderer-supplied extra caller field → отказ;
+- valid fixture chat без enrollment и activation без enrollment → отказ;
+- **0 owner fetches**, renderer `require`/`process` недоступны; preload экспортирует
+  только test invoke, не credentials;
+- unrelated `owner.txt` сохранил точные байты, source `.git` не создан.
+
+Команда из `adapters/opencode` с `WRITHELM_ELECTRON` и
+`WRITHELM_NATIVE_TEST_ROOT`:
+`node --max-old-space-size=128 --conditions=browser --test --test-concurrency=1 build/tests/import-panel.test.js build/tests/native-import-owner.test.js build/tests/gui-owner-order.test.js`
+завершилась **10 tests, 10 passed, 0 failed/cancelled/skipped**, ~1.5s.
+TypeScript compilation также выполнена успешно.
+Смежный built-GUI fixture сначала выявил `document.baseURI=null` в Linkedom;
+он исправлен точным file URL GUI bundle, как у реального Electron document.
+Production GUI/main/initial protocol не изменены.
+
+Закрыт только этот ограниченный rejection sub-check. Full installed Desktop rendering,
+настоящий OpenCode SDK IPC, положительный owner consent/freeze/fence/activation с
+канонической публикацией, lost reply и recovery UI остаются открытыми.
+Staged `NOT_READY` не снят; IMPORT-001 не завершён.
+
+## Реализация — checkpoint 22: положительный Electron panel → canonical publisher
+
+Добавлен отдельный model-free сценарий
+`H1ImportCleanupPlansTest.real Electron owner panel consents transfers and cold audits without automatic cleanup`.
+Расширен существующий synthetic owner driver: при явном GUI profile он собирает
+production `importPanel` и запускает его в isolated Electron 44.9.1 renderer
+с sandbox/context isolation и без Node integration. Через actual contextBridge/
+ipcRenderer/ipcMain вызывается production `NativeImportOwner`, а тот использует
+настоящие private HTTP endpoints, H1 authority, Git publication и packaged native
+ownership fencing. Owner credentials/proofs остаются в main, renderer получает
+только точную session binding и presentation data.
+
+Цепочка: onboard открывает warning, mount/poll не мутируют канон; consent button
+изначально disabled, fixture-owner отдельно отмечает closed-editors checkbox и
+нажимает Begin; после подготовки cleanup fixture-owner заполняет target binding
+и нажимает Freeze; publisher закрывается/открывается; отдельное Electron окно
+новой incarnation нажимает Fence/Activate. Это **явная same-chat передача
+generation 0 → 1**, не квалификация distinct-target-chat GUI.
+Старый cleanup request проверяется реальным helper и возвращает `STALE`.
+
+Дополнены проверки exact store/project/controller/session/host binding в private
+GUI receipts; native fencing вызывается только на activation, cleanup/recovery
+не вызываются. Canonical cleanup остаётся неподтверждённой; исходный `AGENTS.md`,
+unrelated application bytes и отсутствие source `.git` проверяются отдельно.
+После activation выполняется cold publisher audit без нового GUI/cleanup, с
+неизменным canonical HEAD, actor generation и source-root enrollment binding.
+
+Граница evidence: реальные Electron IPC, production panel/owner и canonical
+service publication; host routing, known caller/session registry и начальная
+authority/source campaign — test fixture. Этот положительный сценарий **не**
+проходит через production `main.ts` AutomaticApprovalClients enrollment и настоящий
+OpenCode Desktop SDK IPC routing. Он не закрывает full installed Desktop gate.
+Production initial protocol/version pin не менялись.
+
+Первый focused campaign завершился `BUILD SUCCESSFUL in 21s`.
+После добавления exact operation/binding receipts выполнен полный
+`test --tests '*H1ImportCleanupPlansTest'` с explicit Node/native-driver/Electron:
+**BUILD SUCCESSFUL in 2m55s; XML: 13 tests, 0 failures/errors/skips**.
+Private receipts финального прогона подтверждают:
+- consent: `open_import`, `import_begin_import`; RECONSTRUCTING, generation 0;
+- freeze: только `import_freeze_ownership`; held, CLEANING, generation 0;
+- activation: единственный native `import-ownership-fence`, затем
+  `import_activate_ownership`; importer, CLEANING, generation 1;
+- каждый этап: `cleanupInvocations=0`, одинаковые store/project/controller/session/host.
+Дополнительно выполнен literal scan renderer.js/index.html/preload.cjs первого
+успешного campaign по четырём credential/proof полям fixture: совпадений нет.
+Это bounded literal check, не общий security audit.
+TypeScript compilation прошла; смежные panel/owner/built-GUI проверки прошли:
+**10 tests, 10 passed, 0 failed/cancelled/skipped**.
+
+## Реализация — checkpoint 23: distinct-controller/session Electron handoff
+
+Добавлен отдельный GUI campaign
+`distinct Electron owner chats transfer across cold restart and reject the old owner without cleanup`.
+Старый production panel явно заполняет **другие** controller UUID/session ID.
+Target controller регистрируется реальной AUTH3 публикацией с отдельным credential;
+его private driver configuration создаётся сразу с mode 0600.
+Original/target source-root enrollment bindings сохраняются раздельно, а не
+подменяются одной «общей» chat identity.
+
+После freeze останавливается собственный native transport, publisher закрывается
+и открывается cold. Оба controller enrollment восстанавливаются; native transport
+запускается с target credential/binding. Другой isolated Electron incarnation
+монтирует production panel целевого чата и по explicit click вызывает
+fence → canonical activation. Целевой actor становится generation 1; canonical
+transfer сохраняет точные from/target actors и protected fence evidence.
+
+Затем старое Electron окно через свой IPC/production owner пытается activate:
+отказ до native fence/publication. Дополнительно старому controller отказано
+в cleanup-plan API, новому план доступен **без исполнения**. Original helper
+request возвращает `STALE`. Эти проверки повторно не открывают очистку.
+Второй cold publisher restart сохраняет canonical HEAD/transfer/owner и оба
+enrollment bindings; старый cleanup-plan по-прежнему запрещён.
+`AGENTS.md`, unrelated application bytes и отсутствие source `.git` проверяются.
+
+Первый focused прогон: **BUILD SUCCESSFUL in 37s**.
+После усиления private receipt/cold-transfer assertions запущен полный
+`test --tests '*H1ImportCleanupPlansTest'`:
+**BUILD SUCCESSFUL in 3m24s; XML: 14 tests, 0 failures/errors/skips**.
+Финальные receipts подтверждают смену `ses_import_cleanup_h1`/controller 60 →
+`ses_replacement_import`/controller 2991; только target сделал один native fence
+и одну activation publication. Stale-owner receipt: `rejected=true`, native/
+publication списки пусты. Во всех четырёх GUI этапах `cleanupInvocations=0`.
+Смежные adapter проверки уже выполнены: **10 passed, 0 failures/skips**;
+TypeScript compilation прошла.
+
+Evidence boundary остаётся прежней: настоящие Electron IPC, production panel/owner,
+AUTH/H1/Git publisher и packaged native fence; test-only host routing и renderer
+session mounting. Это не installed OpenCode Desktop SDK/AutomaticApprovalClients
+acceptance. Staged initial-протокол не менялся; IMPORT-001 остаётся NOT_READY.
+
+## Реализация — checkpoint 24: настоящий Desktop SDK IPC и production main enrollment
+
+Выполнен новый
+`installedDesktopOwnerUsesProductionMainEnrollmentAndSDKIPCWithoutCleanup`.
+Официальный Linux amd64 Desktop **2.2.5** скачан из immutable release v2.2.5,
+digest сверён с release asset:
+`c827e714220de744c829fdea55540ed814b1372061e7a905fde0978f9f819de8`.
+DEB только распакован в isolated test tools directory; системный Desktop 2.3.2
+не заменялся и не запускался для этого campaign.
+Проверен package version и native `OPENCODE_DESKTOP_TEST_ROOT` isolation contract:
+отдельные desktop/session/XDG data/config/cache/state, single-instance profile и
+уже поднятый собственный native service.
+
+Это не прежний custom IPC shim: официальный packaged Desktop загружает production
+GUI bundle из своего sidecar, предоставляет настоящие SDK window registry,
+`ctx.main(ImportPresentation)` и main-process caller. Работают production
+`main.ts`, `AutomaticApprovalClients`, protected enrollment files и private
+enrollment endpoints. Automation через loopback-only CDP выполняет обычный anchor
+click по exact native chat route (route builder прочитан в pinned distribution),
+затем native command palette и DOM owner clicks. Router, SDK, main context,
+window IDs и `AutomaticApprovalClients` не заменяются и не monkey-patch-ятся.
+
+Installed acceptance выявила и исправила два production integration defects:
+1. Module-scope CLI guard в `primary-bootstrap.ts` ломал GUI renderer (`process`
+   отсутствует) и native main evaluator (`__filename` отсутствует в rewritten
+   import.meta.url). Guard теперь отказывает CLI side effects в неподходящем
+   realm. Direct ESM provisioning CLI по-прежнему выполнен отдельным regression
+   test; не требуется Node global в renderer.
+2. Import owner использовал legacy `wire.http`/ordinary service schema, которая
+   не содержит `read_import`: настоящий panel получал `INTEGRITY`.
+   Выделен прежний bounded loopback HTTP transport `httpRaw`; обычный `http`
+   сохраняет прежнюю service-schema validation. Importer отвергает non-2xx,
+   использует свой exact envelope parser; дополнительно проверяет command
+   project/request/operation и read project/import identities.
+   Negative tests отвергают чужой success receipt и подменённый import read.
+
+Измеренная цепочка: checkbox/explicit consent → canonical Begin → explicit
+same-chat Freeze → native fence → canonical activation generation **0 → 1**.
+После GUI независимо выполнен authenticated service `read_import`:
+exact controller/session, generation 1, unfrozen ownership и non-null fence.
+Protected enrollment binding/profile bytes до/после совпали; retained owner
+commands — ровно Begin/Freeze/Activate. Cleanup commands отсутствуют, canonical
+cleanup пуст, source agent document/unrelated bytes сохранены, source Git не создан.
+Native session context пуст; installed test hook запрещает все model requests,
+attempt marker отсутствует. Реальная модель/paid inference не запускалась.
+
+Проверки после исправлений:
+- `nativeComponentTest` с этим Desktop campaign и
+  `installedNoGitImportCompletesOwnedCleanupAndColdAuditWithoutModelCalls`:
+  **BUILD SUCCESSFUL in 54s; XML 2 tests, 0 failures/errors/skips**.
+- Adapter primary/import-owner/panel/built-GUI/initial regression:
+  **85 tests, 85 passed, 0 failed/cancelled/skipped**, включая direct provisioning CLI.
+- TypeScript compilation и production GUI Vite build с native config loader прошли.
+Новый Desktop campaign включается явно через `WRITHELM_DESKTOP`; обычная
+native-only среда без Desktop не считается его квалификацией. После добавления
+этого opt-in условия повторный explicit Desktop run завершился
+**BUILD SUCCESSFUL in 33s**, без пропуска теста.
+
+Смежный cold no-Git fixture выявил startup race: tool registry может появиться
+до per-chat runtime admission. Fixture теперь ожидает настоящий runtime в пределах
+существующего bounded deadline, не записывает преждевременный false-ready/отказ;
+production admission не менялась. Итоговый no-Git cold regression прошёл.
+
+Граница квалификации: Linux/X11, свежий isolated official Desktop 2.2.5,
+same-chat owner handoff без pending cleanup. Server-side synthetic provider
+fixture только запрещает inference; canonical AUTH/Git publisher, source enrollment,
+Desktop rendering/main/enrollment/SDK IPC настоящие.
+Distinct-chat **installed Desktop**, Desktop restart/lost reply/pending recovery,
+другие OS и полный product acceptance ещё открыты.
+Initial protocol не менялся; D27/D28 остаются pending, staged NOT_READY не снят.
+
+## Реализация — checkpoint 25: installed distinct-chat/cold-restart campaign
+
+Добавлен explicit-Desktop test
+`installedDistinctDesktopOwnerTransfersAcrossColdRestartAndHoldsOldChat`.
+Создаются два actual native session/controller enrollment в одном source project.
+Target binding сначала читается из production панели целевого чата через настоящий
+SDK IPC; source panel затем получает именно эти controller/session/host значения
+для explicit consent/freeze. В driver выделены отдельные фазы freeze,
+old-refusal, activate и old-held; host routing/IPC/main не заменяются.
+
+После freeze fixture закрывает Desktop, собственные native service и publisher;
+новая `LinuxAutomaticTestClient.start` открывает retained store/native session state.
+Проверяется byte-exact canonical frozen state до любых owner actions. Старый чат
+пытается activation и должен получить отказ без canonical mutation; целевой чат
+должен сделать отдельную activation. Затем старый чат должен оставаться held,
+без start/freeze/activate UI, с denied native read permission; target read должен
+оставаться allowed. Оба enrollment binding/profile byte sets проверяются отдельно,
+как и retained command lists, source bytes, пустые native histories и отсутствие
+model-request attempt marker/cleanup.
+
+Первый прогон дошёл до реального GUI freeze, но независимое read-only audit
+обращение получило ingress `429` из-за concurrent Desktop polling. Audit теперь
+ограниченно повторяет только этот read (до четырёх повторов с паузой 1100ms),
+не owner commands/effects.
+
+Повторный campaign выявил два missing passive-startup integration paths:
+- Production `main.ts` owner view/actions не поднимали native runtime восстановленного
+  чата: enrollment был доступен, но native ownership plan даже не запрашивался.
+  Теперь после проверки actual window/protected binding вызывается существующий
+  model-free `ClientAdmission.admitController` с **точной location.directory**,
+  проверяются returned project/session/role, затем binding повторно проверяется.
+  Нет prompt/tool/synthetic input и нет замены SDK RPC routing.
+- Private `connect` пытался запустить ordinary engine для `held` controller; его
+  `IMPORT_IN_PROGRESS` отказ отравлял startup promise. Для authenticated READ
+  held-controller endpoint теперь возвращает существующий typed `runtime-held`,
+  не вызывает ordinary `onConnect` и не блокирует отдельно проверяемый native fence.
+  Current importer/planner connection behavior оставлено прежним; ни permissions,
+  ни command/effect admission не ослаблены.
+
+Новый focused service test
+`held import keeps native transport without starting the ordinary work engine`
+измеряет current importer connect и отказ запуска engine после freeze.
+Built-GUI negative check также проверяет exact RPC location и отказ при
+несовпадающем returned native session; VM fixtures используют actual shared RPC
+definition и объекты своего decoding realm.
+
+**Финальные проверки:**
+- Без диагностического fetch wrapper: installed distinct/cold и same-chat Desktop
+  batch — **BUILD SUCCESSFUL in 1m09s; 2 tests, 0 failures/errors/skips**.
+- Held/connect/private-host/auth/read service batch — **BUILD SUCCESSFUL in 37s;
+  6 tests, 0 failures/errors/skips**.
+- Primary/import-owner/panel/built-GUI/initial adapter regression —
+  **85 passed, 0 failures/cancelled/skipped**.
+- TypeScript compilation и GUI Vite build прошли.
+
+Финальный distinct campaign подтвердил реальные source/target controller/session/
+host bindings из GUI, canonical activation generation 1, отказ old-source activation
+после cold restart без изменения frozen state, old held UI после activation,
+native read **old=deny / target=allow**, byte-exact обеих enrollment binding/profile,
+exact retained command lists и отсутствие cleanup/model dispatch.
+Сравнивались полные import-state bytes до/после cold и отказов, а не утверждение
+о неизменности всего глобального HEAD при восстановлении остальных native metadata.
+Source agent document/unrelated bytes сохранены; source Git не создан.
+
+Отдельный status regression
+`NativeRuntimeEndpointTest.activePermitDoesNotCascadeIssuerDispatchRevocationIntoWorkerAuthority`
+остаётся failing: `active=false` вместо true на первой проверке строки 69.
+Он **повторно выполнен с исходным connect-handler без этой правки** и упал так же
+(`BUILD FAILED in 18s`). Это воспроизведение на текущем остальном working tree,
+не заявление о clean-HEAD baseline. Его тест/ожидание не ослаблены; failure остаётся
+открытым. Полный первоначальный service batch был 7 tests / 1 failure; не выдаётся
+за полностью прошедшую regression.
+
+Scope qualification: actual isolated Linux/X11 Desktop 2.2.5 и реальные main,
+AutomaticApprovalClients enrollment, SDK IPC, AUTH/H1/Git publisher/native fence;
+полный cold restart, **без pending cleanup**. Pending/unknown writer recovery,
+task-free context continuity, staged native tool-loop, другие OS и полный
+IMPORT-001 acceptance остаются открытыми; NOT_READY сохранён, D27/D28 не приняты.
+
+## Реализация — checkpoint 26: installed pending cleanup / lost AFTER reply
+
+Добавлен
+`installedDistinctDesktopRecoversOriginalPendingCleanupOnlyAfterExplicitClick`.
+Проверяемый fault cut — **потеря ответа после настоящего packaged-helper APPLY**,
+до owner observe/confirmation publication. Это pending canonical cleanup при
+durable native AFTER proof, не доказательство termination неизвестного writer.
+
+Actual Desktop consent происходит через прежние production panel/main/enrollment/
+SDK IPC. Затем deterministic extraction fixture использует настоящий registered
+import writer: source retention, exact document proposal, обязательный RULE_SCOPE
+вопрос/fixture-owner ответ, mapping/inherited origin, survey/reconciliation и
+prepare_cleanup. Это synthetic source understanding, не inference.
+Fixture extraction request удаляется до restart и не может повториться автоматически.
+
+Owner явно нажимает обычный Cleanup. Test-only response fault в native Node
+process обрывает **один** `/native/v1` ответ с фактическим `AFTER`; native handler,
+admission, pinned packaged helper и durable native journals исполняются штатно.
+Не создаются fake receipts/intent records; нет замены helper binary или
+предположения об успешном APPLY. Наблюдаемый AFTER/receiptDigest сохраняется
+отдельно, original source действительно исчезает только после этого explicit click,
+а canonical confirmedEvidence остаётся null.
+
+После explicit freeze, полного cold restart и distinct-target activation проверены:
+- тот же canonical intentId/sourceId, confirmation ещё отсутствует;
+- retained original intent/dispatch/AFTER receipt bytes неизменны;
+- retained APPLY dispatch ровно **один**, restart/transfer не добавляют APPLY;
+- старый чат held, его cleanup/recovery controls отсутствуют;
+- обе enrollment binding/profile byte sets неизменны.
+
+Только отдельный target **Recovery** click вызывает production owner recovery.
+Публикуется `import_observe_cleanup_effect` в generation 1 с **тем же** intent и
+исходным receipt digest. Recovery использует retained AFTER proof и не запускает
+новый APPLY: dispatch count остаётся 1, originals остаются byte-exact.
+Canonical source bytes и packaged helper protected `before` original сохранены;
+unrelated application bytes неизменны, source Git не создан. Native histories
+пусты; native model-request trap не сработал.
+
+Первый focused installed run: **BUILD SUCCESSFUL in 1m19s; XML 1 test,
+0 failures/errors/skips**. Private receipt:
+`pendingRecovery=true`, `coldRestart=true`, `automaticCleanupInvocations=0`,
+`nativeApplyDispatches=1`, `oldOwnerRefused=true`,
+`exactEnrollmentBindingsPreserved=true`.
+Общий nativeComponentTest batch pending + distinct/no-pending + same-chat
+Desktop + full installed no-Git import/cold audit завершился
+**BUILD SUCCESSFUL in 2m25s; XML 4 tests, 0 failures/errors/skips**.
+TypeScript compilation прошла. Production код в этом checkpoint не менялся.
+
+Это квалификация Linux/X11 Desktop 2.2.5 **pending publication/lost-reply recovery**.
+Live/unknown writer, helper crash до AFTER/power-loss и другие OS остаются отдельными
+held gates. D27/D28, staged NOT_READY и общий незавершённый IMPORT-001 не изменены.
+
+## Реализация — checkpoint 27: live cleanup writer / physical fence component
+
+Добавлен Linux x86_64 campaign
+`live unknown cleanup writer holds transfer beyond deadline until owned child is reaped then explicitly recovers`.
+Сначала отдельно выполнен unprivileged own-child ptrace capability check:
+`OWN_CHILD_PTRACE_OK`.
+
+Test supervisor запускает **неизменённый production packaged helper** на настоящем
+authorized H1 cleanup request. Через PTRACE_GET_SYSCALL_INFO он останавливает только
+свой child на syscall-entry `renameat2(...,"before")`: native recovery lock уже
+захвачен, original request durably сохранён, physical source capture ещё не выполнен.
+`/proc/<owned-child>/exe` совпадает с packaged helper. Нет заменённого helper,
+WRITHELM_TESTING cut или fabricated AFTER receipt.
+Это direct helper invocation из доверенного fixture по retained H1 plan, **не**
+installed Desktop и не первоначальный `NativeImportCleanup.execute` RPC timeout.
+
+Пока настоящий helper остаётся живым/stopped:
+- explicit owner freeze и cold publisher reopen сохраняют frozen canonical state;
+- production private native ownership-fence возвращает `HELD`, evidence=null;
+- после ещё 9100ms (дольше штатного 8s cleanup reply deadline) повторный fence
+  остаётся `HELD`; elapsed time не даёт takeover;
+- source bytes остаются `X0\n`, canonical confirmation и native AFTER proof отсутствуют.
+
+Затем fixture-owner явно направляет supervisor на прекращение **его собственного**
+writer. Supervisor посылает SIGKILL и делает `waitpid`; closed record содержит тот
+же child PID, signal=9, reaped=true. Это не вывод о termination из отсутствия PID
+или elapsed timeout. С `PTRACE_O_EXITKILL` отказ supervisor также не оставляет его
+traced child пишущим; production API произвольного kill/adoption не добавлялся.
+
+Только после измеренного waitpid native fence проходит и owner activation
+публикуется в generation 1. Explicit negative old-APPLY probe получает `STALE`.
+Отдельный `cleanupImport(originalIntent,true)` выполняет CONTINUE/RECOVER исходного
+intent, не новый APPLY. Original helper request bytes остаются immutable после
+adoption и cold audit; unrelated application bytes сохраняются.
+Canonical ObserveCleanup/Finish/owned no-Git checkpoint/Complete проходят через
+реальный AUTH/H1/Git publisher; final cold replay сохраняет тот же intent и
+confirmed cleanup. Исторический AFTER не используется как новое разрешение
+удалить recreated source.
+
+Первый focused прогон:
+**BUILD SUCCESSFUL in 52s; 1 test, 0 failures/errors/skips**.
+Private evidence содержит одинаковый owned child PID в paused/closed records,
+`heldBeforeExit=true`, `heldBeyondReplyDeadline=true`, `ownedWriterReaped=true`,
+`explicitRecovery=true`, `canonicalCompleted=true`, `unrelatedBytesPreserved=true`.
+После добавления measured hold duration/check count запущен весь
+`test --tests '*H1ImportCleanupPlansTest'` завершился:
+**BUILD SUCCESSFUL in 3m50s; XML 16 tests, 0 failures/errors/skips**.
+Measured evidence: два HELD checks, elapsed **9200ms**; closed child record
+`signal=9,reaped=true`. Final private result подтверждает canonicalCompleted,
+explicitRecovery, sameIntent и unrelatedBytesPreserved.
+
+Scope: component qualification physical lock/fence + actual native private
+transport + canonical owner publication, **same-chat generation handoff** и
+test-owned child с trusted supervisor. Это не generic recovery чужих/неизвестных
+processes, не orphan Git-writer recovery и не installed Desktop unknown-writer
+qualification. Cross-platform/power-loss gates, staged tool-loop, task-free continuity
+и status.active regression остаются открытыми. Production-код здесь не менялся;
+IMPORT-001 остаётся NOT_READY.
+
+## Checkpoint 40: current Linux manual-stand readiness
+
+На вопрос owner о готовности Linux стенда выполнен current resource check, не
+подмена actual readiness историческими тестами:
+- Linux launcher `build/install/writhelm-test-client/bin/writhelm-test-client`,
+  compiled adapter server/GUI bundle, Node и JDK21 доступны;
+- прежние pinned CLI/Desktop 2.2.5 под `/tmp/opencode` сейчас отсутствуют;
+- прежние private Linux test runtime root и Windows VM root под `/tmp` отсутствуют;
+  причина/инициатор удаления не установлены;
+- retained Linux test service registrations не найдены; running Writhelm-named
+  user service units не обнаружены. Поднятый постоянный manual stand не установлен.
+
+Retained nativeComponentTest XML содержит 3 tests, 0 failures/errors/skips:
+production deadline/cold transfer, lost-AFTER reply recovery, distinct ownership
+transfer. Это **историческое Linux qualification evidence**, не текущий smoke test
+запущенного сервиса. Полный manual end-to-end stand сейчас не объявляется ready.
+Для нового прогона требуется восстановить isolated pinned runtime и поднять
+отдельный disposable Linux stand; D27/D28/D29 и общий NOT_READY остаются открытыми.
+
+## Checkpoint 28: status.active fixture regression
+
+Воспроизведён `activePermitDoesNotCascadeIssuerDispatchRevocationIntoWorkerAuthority`:
+active=false на строке 69 до изменения authority. Причина — fixture использует
+default `UnavailableNativeRuntimeSafety`; canonical active сам по себе не разрешает
+native execution. Production status/authority checks корректно fail closed.
+
+В `ReviewAppFixture.publishedActiveApp` добавлен optional nativeSafety с прежним
+закрытым default. Только authority-isolation test задаёт bounded synthetic safety
+для своего exact assignment/generation. Проверки active до/после отзыва issuer
+TASK_DISPATCH и dispatch=false сохранены. Новый negative test проверяет, что
+без safety worker и planner получают active=false, dispatch=false.
+Production-код не менялся; это исправление неполной настройки теста, не ослабление
+authority и не qualification настоящего runtime.
+
+`./gradlew test --tests '*NativeRuntimeEndpointTest'`: **BUILD SUCCESSFUL in 31s**;
+XML **7 tests, 0 failures/errors/skips**. Status.active regression закрыт в этом
+scope. IMPORT-001 остаётся NOT_READY; D27/D28 и остальные gates не закрыты.
+
+## Checkpoint 29: installed distinct-chat live-writer campaign
+
+Добавлен `installedDistinctDesktopHoldsLiveCleanupWriterAcrossRestartThenExplicitlyRecovers`.
+Actual Desktop 2.2.5 production panel/main/enrollment/SDK IPC выполняют consent,
+Cleanup, freeze, target fence/activation и отдельный Recovery. Source extraction
+остаётся deterministic fixture из checkpoint 26, без inference.
+
+Fault instrumentation заменяет **только test-process `NativeImportCleanup.run`
+для первоначального APPLY** supervised launch неизменённого digest-checked packaged
+helper. Тот исполняет настоящий authorized request и останавливается на syscall-entry
+source capture под own-child ptrace supervisor из checkpoint 27. Test launch ждёт
+8 секунд и отказывает как unknown, не завершая helper. Это **test-supervised
+deadline**, не qualification production `run` timeout/spawn implementation.
+FENCE, CONTINUE/RECOVER, canonical admission/publication и custody остаются production.
+Исходный подход через builtin spawn interception не сработал в installed CLI:
+helper штатно завершился, поэтому тот failed run не является unknown-writer evidence.
+
+После explicit freeze target Desktop activation получает настоящий native
+`{status:"HELD",evidence:null}`; panel отображает отказ как
+`Передача удерживается: UNAVAILABLE`, поэтому fixture отдельно записывает фактический
+native fence reply. После cold restart publisher/native service/Desktop main
+тот же target повторно получает HELD. Canonical frozen bytes, source, pending intent,
+enrollment bindings, unrelated bytes и original intent/dispatch bytes неизменны.
+Нет автоматического APPLY/Recovery.
+
+Только после explicit test-owner termination supervisor делает SIGKILL/waitpid
+с тем же child PID, signal=9,reaped=true. Отдельная target activation получает FENCED
+и generation 1. Затем отдельный Recovery click выполняет production CONTINUE
+исходного intent, получает настоящий AFTER и публикует canonical confirmation.
+Retained native original request и protected `before` сохраняются; новый
+generation-qualified dispatch относится к CONTINUE, не второму APPLY.
+Test teardown также требует reaped record для удерживаемого own-child.
+
+Focused installed run: **BUILD SUCCESSFUL in 1m19s**. Один промежуточный прогон
+дошёл до реального AFTER, но assertion ожидал transient status text, который polling
+мог заменить. Driver теперь также принимает durable canonical
+`Очистка подтверждена:`; Kotlin независимо проверяет exact intent/evidence/generation.
+Добавлены assertions measured HELD после >=8000ms, native original bytes и
+run-command counts: APPLY=1, CONTINUE=0 до explicit recovery, CONTINUE=1 после.
+Усиленный focused run: **BUILD SUCCESSFUL in 1m11s**.
+Последний combined installed distinct-chat batch (live writer, lost AFTER reply,
+transfer без cleanup): **BUILD SUCCESSFUL in 2m32s; XML 3 tests,
+0 failures/errors/skips**. В live-writer evidence первый native HELD получен
+через **20576ms** после paused marker; второй HELD после cold restart,
+затем FENCED после waitpid. Native run log: **APPLY=1, CONTINUE=1**,
+до явного Recovery CONTINUE=0. Receipt: generation=1,
+automaticCleanupInvocations=0, exactEnrollmentBindingsPreserved=true.
+
+Стабильность ещё не квалифицирована: предыдущий combined batch имел **3 tests,
+1 failure** — Recovery UI не дал ожидаемого результата, native run log не содержал
+CONTINUE. Это отдельный незакрытый intermittent pre-dispatch/UI/admission incident,
+не доказанная причина и не повтор effect. Добавлен read-only DOM MutationObserver
+для сохранения transient cleanup statuses в assertion diagnostics; commands/effects
+автоматически не повторяются. Следующие focused/combined runs прошли, но сами по себе
+не устанавливают причину предыдущего отказа.
+
+Для следующего расследования в private fixture copy Desktop main добавлены
+forward-only Proxy observers: фактические ClientAdmission.admitController reply/error
+и ImportPresentation.cleanup reply ok/code записываются в private JSONL. Production
+handler исполняется один раз, caller/window/binding checks не заменяются, owner
+effect не повторяется. Никаких trace files в publication нет.
+Первый focused run с добавленным observer: **BUILD SUCCESSFUL in 1m25s**.
+Однако observer первоначально попал только в copied main.js, а actual Desktop
+исполняет bundled CJS: отсутствие private trace показало, что тот run не дал
+IPC/admission trace evidence. Серия остановилась на первом отказе (2m42s),
+до target activation control; это не воспроизведение Recovery failure.
+Observer теперь внедряется также в private copy неминифицированного GUI bundle
+с exact single-anchor assertion; все calls по-прежнему только forward.
+Driver дополнительно проверяет enabled control и синхронный disabled acknowledgement
+единственного click. Новый installed run запущен; причина incident пока неизвестна.
+
+## Checkpoint 30: retained installed IPC/admission diagnostics
+
+Forward-only fixture observers фактически включены в private Desktop CJS bundle
+(раньше copied main.js сам по себе не исполнялся в Desktop). В private JSONL
+сохраняются exact admission replies/errors, owner action reply ok/code и caught
+handler error stack до штатного fail-closed mapping. Observer не подменяет ответы
+и не повторяет admission/effects. Read-only DOM MutationObserver сохраняет transient
+cleanup statuses; driver проверяет enabled button и synchronous disabled acknowledgement
+одного click.
+
+Последующая серия: два passed runs (1m22s, 1m10s), третий failed (55s) на assertion
+**два HELD records, фактически один**, ещё до Recovery. Actual IPC/admission
+показали штатные held activation replies. Native run/fence logs после cold reopen
+не дополнялись: process-global instrumentation marker блокировал обёртки на новом
+module/prototype instance. Marker исправлен на prototype-local, чтобы module
+replacement не отключал наблюдение. Это дефект тестовой инструментации, а не
+доказанный production native writer defect.
+
+Driver также ждёт **новый фактический IPC reply** после единственного action click
+в instrumented campaign, а не ранее показанный/перезаписанный polling status.
+HELD подтверждается independently native reply + canonical frozen bytes, successful
+Recovery — canonical confirmation и native command log. Effects автоматически
+не повторяются. Production authority/admission/cleanup код не менялся.
+
+После этих изменений focused run: **BUILD SUCCESSFUL in 1m31s**.
+Combined distinct-chat regression batch: **BUILD SUCCESSFUL in 2m37s**.
+После добавления ожидания actual freeze/activation reply final focused run:
+**BUILD SUCCESSFUL in 1m16s**. TypeScript compilation и noEmit check прошли.
+Запущена следующая серия до трёх independent exact-IPC campaigns, stop-on-failure;
+её результат ещё не получен.
+Причина исходного pre-CONTINUE Recovery incident ещё не доказана; устранённый
+module-observer defect не считается её универсальным объяснением. NOT_READY сохранён.
+
+## Checkpoint 31: measured preparatory-read ingress contention
+
+Серия exact-IPC campaigns дала два успешных runs (1m12s, 1m19s) и failed run
+(45s). Failure теперь пойман как настоящий `freeze-reply ok=false,UNAVAILABLE`;
+caught stack указывает на non-2xx HTTP response в preparatory `NativeImportOwner.view`,
+а не на authority admission или native helper dispatch. Это воспроизведение общего
+pre-effect отказа owner action, не exact original Recovery failure.
+
+Дополнительный HTTP observer (status/route/time, без body/credentials) дал измеренные
+**два 429 на reads** в installed campaign. Остальные ответы того run были 200;
+следующие два runs также прошли. В `HttpAdmission.enter` все обычные POST используют
+единственную STATEFUL lane: concurrent polling/native activity может отказать
+preparatory read до admission. До исправления importer transport немедленно
+превращал такой 429 в UNAVAILABLE, так что effect не начинался.
+
+Исправление: отдельный `httpImport` поверх прежнего bounded `httpRaw` повторяет
+**только reads и только при 429**, максимум четыре total attempts с 1100ms между
+повторами. Origin/token/body остаются exact; каждый новый read проходит обычную
+server-side authorization. 401/403/500/503, transport exceptions и exhausted budget
+не повторяются. Commands, APPLY и RECOVER никогда не повторяются этим механизмом;
+ordinary service `http` и его schema validation не меняются.
+
+Deterministic transport regression проверяет exact request/credential bytes,
+429→200, exhausted budget, 429→403, отсутствие retries commands/authority failures/
+other errors/lost reply. `automatic-approval.test`: **11 passed, 0 failed/skipped**,
+включая существующие protected owner/delivery/answer tests. TypeScript и GUI Vite
+build прошли. Installed combined regression live writer + lost-AFTER reply +
+distinct transfer без cleanup: **BUILD SUCCESSFUL in 2m41s; XML 3 tests,
+0 failures/errors/skips**. Actual Cleanup IPC replies: первоначальный timeout
+`ok=false,UNAVAILABLE`, отдельный target Recovery `ok=true,OK`; native log
+**APPLY=1, CONTINUE=1**, generation=1, automaticCleanupInvocations=0.
+Дополнительные native-import-owner/import-panel/gui-owner-order tests:
+**10 passed, 0 failed/skipped** (synthetic/component scope, не дополнительная
+installed qualification).
+
+Это исправление измеренного read-admission contention, без ослабления authority
+и без automatic effects. В самом первом historical Recovery failure не было
+HTTP status trace, поэтому его точная ретроспективная причина не заявляется
+доказанной этим более поздним воспроизведением. D27/D28 и NOT_READY не изменены.
+
+## Checkpoint 32: unmodified production cleanup deadline component
+
+Добавлен test `production deadline leaves real helper held; reopening cannot repeat
+APPLY and explicit recovery follows reaped writer` в `native-import-cleanup.test.ts`.
+В отличие от checkpoint 29, **NativeImportCleanup.run/spawn/timer не подменяются**.
+Unprivileged own-child ptrace supervisor запускает настоящий Node process,
+следует его forks/clones/execs и останавливает только production helper на
+syscall-entry `renameat2(...,"before")`. Helper скомпилирован из неизменённого
+production C source без WRITHELM_TESTING; его bytes/digest проверяет штатный run.
+Supervisor сопоставляет `/proc/<pid>/exe` с exact helper path. Native helper получает
+обычный sanitized environment; test controls в него не инжектируются.
+
+Проверены:
+- настоящий production deadline возвращает `import cleanup outcome unknown`
+  через **8292ms** в final run (assertion >=8000ms); helper остаётся живым,
+  source bytes ещё не captured;
+- fence после timeout и после восстановления нового adapter/custody instance
+  возвращает HELD; ни timeout, ни reopen не дают takeover;
+- повтор APPLY отклонён; immutable native custody snapshot неизменён;
+  ptrace EXEC records показывают **0 новых helper execs** от duplicate APPLY;
+- до explicit termination нет native AFTER proof и source bytes не меняются;
+- supervisor получает explicit test-owner termination, выполняет SIGKILL и waitpid
+  для exact held child; paused/closed records содержат одинаковый PID и reaped=true;
+- только после этого отдельный fence даёт FENCED; сам fence source не меняет;
+- explicit `execute(originalIntent,"recover")` даёт AFTER, сохраняет exact original
+  helper request и protected `before`, устанавливает только ожидаемый remainder;
+- unrelated binary bytes неизменны, source Git не создан.
+
+Всего измерено **7 helper execs**: первоначальные FENCE/APPLY, два HELD fence probes,
+fence после reaping, recovery FENCE/CONTINUE. Новый APPLY не исполняется.
+Scope — production Node/native-cleanup component на Linux x86_64, synthetic
+canonical admission callback/prepared mixed-file plan. Reopen означает новые
+adapter/custody objects в том же traced Node process, **не cold service/Desktop
+restart**, ownership generation transfer или cross-platform evidence.
+Protected bootstrap/custody и реальный helper не заменяются. Direct component
+deadline проверен; installed production-deadline acceptance остаётся отдельным gate.
+
+Первый focused run измерил 8383ms и прошёл. После усиления exec-count/unrelated-byte
+assertions: TypeScript compilation прошла;
+`node --conditions=browser --test build/tests/native-import-cleanup.test.js
+build/tests/native-import-owner.test.js`: **9 passed, 0 failed/skipped**.
+Production-код в этом checkpoint не менялся; IMPORT-001 остаётся NOT_READY.
+
+## Checkpoint 33: installed production deadline / distinct-chat cold restart
+
+Добавлен opt-in installed test
+`installedDistinctDesktopProductionDeadlineHoldsAcrossColdRestartWithoutRunOverride`.
+Required `WRITHELM_IMPORT_EXTERNAL_TRACE` указывает на private supervisor control root.
+Test использует existing production Desktop panel/main/SDK IPC, canonical publisher,
+enrollment и pinned native CLI 2.2.5; source extraction остаётся synthetic fixture.
+
+Внешний unprivileged ptrace supervisor из checkpoint 32 запускает **весь собственный**
+Gradle/test process tree и следует fork/clone/exec до exact packaged helper path,
+выбранного trusted test installation. Ни `NativeImportCleanup.run`, ни spawn,
+deadline или helper binary не заменяются. Forward-only execute observer измеряет
+elapsed/error/result и проверяет identity неизменённого run. Supervisor удерживает
+реальный helper перед source capture; helper получает штатный sanitized environment.
+Desktop отсоединяется от tracer при exec (не является service-side helper launcher).
+Пауза wait-loop supervisor уменьшена до 100µs, чтобы не добавлять 1ms к каждому
+helper syscall; domain behavior и production timeouts не менялись.
+
+Первый полный прошедший installed run:
+**BUILD SUCCESSFUL in 1m26s; XML 1 test, 0 failures/errors/skips;
+external supervisor exit=0**. Actual evidence:
+- production APPLY deadline: **8549ms**, `import cleanup outcome unknown`,
+  `runUnmodified=true`; original helper остаётся жив;
+- отдельный explicit повтор APPLY отклонён за 31ms **без новых helper execs**,
+  native intent/dispatch и original source bytes неизменны;
+- owner freeze, полный cold publisher/native service/Desktop restart, target
+  fence: HELD до и после restart, canonical frozen bytes byte-exact;
+- timeout/cold reopen/target click не возобновляют APPLY или pending recovery;
+- explicit test-owner SIGKILL + waitpid подтверждают тот же held PID,
+  signal=9,reaped=true; только затем target fence даёт FENCED;
+- отдельная activation публикует distinct target в generation 1, old chat held;
+- отдельный Recovery исходного intent даёт настоящий AFTER (736ms),
+  `runUnmodified=true`, canonical confirmation опубликована;
+- retained cleanup dispatches=2 (original APPLY + transferred CONTINUE),
+  automaticCleanupInvocations=0, original intent/request/protected before,
+  enrollment bindings и unrelated bytes сохранены; source Git не создан.
+
+Промежуточные failed campaigns сохранили правильный HELD и встретили HTTP 429
+на **commands** при concurrent polling под tracing. Production commands/effects
+не повторяются автоматически. Test fixture теперь допускает **отдельный explicit
+owner activation/publication click** только после фактического command-429 и
+проверки неизменённого canonical state. Publication retry из retained AFTER отдельно
+проверяет отсутствие новых helper execs. Other refusal types не скрываются.
+В первом passed run command-429 не было; наблюдался только один reads-429.
+
+Supervisor воспроизводится компиляцией embedded production-deadline C fixture из
+`adapters/opencode/tests/native-import-cleanup.test.ts` в private `/tmp/opencode`,
+затем запуском `supervisor <control-root> @arm /usr/bin/bash ./gradlew
+nativeComponentTest --tests '*NativeWorkerPreparationJourneyTest.installedDistinctDesktopProductionDeadlineHoldsAcrossColdRestartWithoutRunOverride'`
+с existing pinned Desktop/CLI/Node/JDK test environment и
+`WRITHELM_IMPORT_EXTERNAL_TRACE=<control-root>`. Runtime artifacts не публикуются.
+
+TypeScript compilation прошла. Regression native-cleanup/native-import-owner:
+**9 passed, 0 failures/skips**, unchanged-run component deadline **8065ms**.
+Combined external-supervisor installed batch production deadline + lost-AFTER reply +
+distinct transfer без cleanup: **BUILD SUCCESSFUL in 3m5s; XML 3 tests,
+0 failures/errors/skips; supervisor exit=0**.
+В final batch production timeout **8181ms**, duplicate APPLY отказал за 30ms.
+HELD→cold restart→HELD→explicit waitpid→FENCED подтверждены. Recovery дал AFTER
+за 1215ms; отдельный explicit publication retry после command-429 вернул **тот же
+receiptDigest** из retained proof за 28ms, **без новых helper execs**.
+Canonical generation=1, originalIntent неизменён, retained dispatches=2,
+automaticCleanupInvocations=0, exactEnrollmentBindingsPreserved=true.
+Scope — Linux x86_64/X11 Desktop 2.2.5, trusted supervisor/test-owned writer и
+cooperative local filesystem profile. Это не arbitrary foreign-process termination,
+power-loss, other-OS qualification или полный IMPORT-001 acceptance.
+D27/D28 не приняты; NOT_READY сохранён.
+
+## Checkpoint 34: actual abnormal Git writer / recovery design blocker
+
+Добавлен `abnormal coordinator crash leaves an actual Git writer fenced and
+preserves unrelated dirt even after reaping` в `native-import-git.test.ts`.
+Unprivileged own-tree ptrace supervisor запускает настоящий Node adapter и system
+Git. На exec `git update-ref` (после durable prepared/dispatch, до ref mutation)
+supervisor удерживает настоящий Git child и аварийно завершает только его owned
+Node coordinator. Coordinator termination подтверждён waitpid; Git child остаётся
+живым. Production NativeImportGit.run/checkpoint не подменяются; prepared commit
+действительно создан Git, не fabricated receipt. Canonical admission/cleanup
+receipt inputs остаются явно synthetic component fixture.
+
+Измерено:
+- original HEAD и real index byte-exact; staged owner bytes, отличные unstaged
+  owner bytes и untracked binary bytes сохранены;
+- proof=null, safeToTransfer=false, повтор checkpoint отказывает EEXIST;
+- после **11032ms**, дольше 10s Git child timeout жившего coordinator, held
+  writer не освобождён и никаких recommit/ref/index writes не произошло;
+- после explicit supervisor SIGKILL/waitpid exact owned Git writer подтверждён
+  reaped; HEAD/index/dirt/dispatch всё ещё unchanged, readiness всё ещё held.
+  PID/executable observations здесь только diagnostics; lifecycle control относится
+  только к собственным traced children, не произвольно выбранным OS processes.
+
+Это выявило конкретную незавершённость, а не failed safety assertion:
+`NativeImportGit.exclusiveResource` использует create-exclusive directory mutex,
+а closure record сохраняется только в finally живого coordinator.
+После crash нет разрешённой native операции recovery: новый checkpoint получает
+EEXIST даже после доказанного завершения writer, `import-git-closed` отсутствует.
+Test намеренно **не удаляет mutex**, не инжектирует closed receipt и не повышает
+orphan prepared commit до published success. Поэтому explicit abnormal recovery
+не реализована и не квалифицирована.
+
+Verification: TypeScript compilation прошла; focused actual-process test прошёл;
+combined native-import-git/native-import-owner regression:
+**15 passed, 0 failures/skips**. Production-код не менялся.
+
+## D29 — Общий draft не утверждён; blanket approval request снят
+
+2026-11-26 владелец запросил конкретное новое решение и указал риск превращения
+этого предложения в sandbox. Planner снимает прежний общий пакет с согласования:
+повторное утверждение уже заданных RUN-02/04/07 гарантий не является необходимым
+product decision. Это не отказ от abnormal recovery и не утверждение конкретного
+нового native механизма. Приведённый ниже первоначальный draft остаётся provenance,
+не разрешением создавать sandbox/process-management infrastructure.
+
+Следующая работа — минимальный технический recovery plan для существующего Git
+checkpoint/resource ownership, без управления произвольными workspaces/processes,
+изоляции файловой системы, sandbox execution policy или OS-level security claim.
+Если план действительно требует нового lifecycle component, authority/API/storage
+изменения или выбора platform mechanism, на согласование выносится именно это
+конкретное изменение с альтернативами, а не повторный общий safety contract.
+
+RUN-02/04/07 (`docs/contracts/launch-recovery.md`) запрещают timeout/PID takeover,
+ambiguous lock deletion, orphan promotion и manual process selection. RUN-04
+прямо отделяет общие гарантии от конкретных operator tools/fencing sequences.
+I23 требует удерживать unknown Git writer, но не утверждает новый native recovery
+API/формат termination evidence. Реализация такого механизма является design change
+и требует explicit owner approval по AGENTS.md.
+
+Предлагается разрешить следующий scoped contract:
+1. Platform resource/lifecycle adapter владеет всем Git writer process tree и
+   exclusion recovery/normal checkpoint. Logical operation identity — exact
+   retained project/root/plan/attempt, не PID/clock/executable identity.
+2. Отдельный explicit owner Recovery через защищённый native channel требует current
+   import authority и положительное platform-controlled завершение либо надёжное
+   исключение дальнейших writes всего original writer tree. Missing/ambiguous
+   evidence остаётся held; arbitrary user-supplied writerClosed/PID не принимаются.
+3. Reconciliation использует **тот же retained prepared commit**, original base/ref
+   и exact owned index expectations. Нет повторного commit-tree, новых operation
+   keys, ref reset, add-all/stash или auto-promotion orphan objects.
+4. Только после writer exclusion и повторной current-authority/source/ref/index
+   проверки recovery может явно завершить разрешённый CAS/owned-index publication
+   либо подтвердить уже завершённый original effect. Неоднозначность оставляет held;
+   historical prepared object сам по себе не является receipt.
+5. Unrelated staged/unstaged/untracked dirt сохраняется; canonical readiness остаётся
+   закрытой, пока fresh proof не подтвердит соответствующие clean requirements.
+   Старый ambiguous directory mutex не удаляется как автоматическая миграция;
+   его recovery требует того же qualified exclusion contract.
+6. Linux qualification не объявляет Windows/macOS support; platform adapters и
+   recovery cuts/implementation order требуют отдельной фиксации и measurements.
+
+Исторический draft выше не принят и не является разрешением реализации.
+Требование безопасного recovery остаётся; конкретный technical design ещё должен
+быть сформулирован. D28 scope позднее принят, D27 уточнён до общего no-task режима.
+Cross-platform gates и общий IMPORT-001 NOT_READY остаются открытыми.
+
+## Checkpoint 35: Windows/macOS acceptance resource discovery
+
+Проверена текущая доступная execution environment, без установки VM/software,
+запуска cloud/paid runners, подключения к недекларированным remote hosts или
+исполнения команд в чужих containers:
+- native host: **Linux x86_64**;
+- Docker daemon: **linux/x86_64**, единственный configured Docker context — default;
+- два locally available образа с Windows-related именами имеют metadata
+  **linux/amd64**. Это не native Windows acceptance targets; чужие workloads
+  не изменялись, их private names/configuration сюда не экспортируются;
+- `/dev/kvm` существует и доступен read/write, но QEMU x86_64/aarch64, libvirt,
+  VirtualBox и Vagrant executables не найдены;
+- Wine/Wine64, pwsh/PowerShell, xcrun и sw_vers executables не найдены.
+  Даже Wine/cross-build не заменили бы native filesystem/process/recovery checks;
+- environment keys не объявляют Windows/macOS/WinRM/remote runner target;
+- SSH config имеет один unclassified alias, без явно назначенного Writhelm
+  Windows/macOS test target. Network login/OS probing не выполнялись: generic
+  SSH access не является разрешением использовать чужой host как disposable runner;
+- repository `.github/workflows` entrypoints не найдены.
+
+Implementation evidence отдельно от infrastructure: native import-cleanup tree
+содержит только `linux/main.c` и Linux test fixture; Gradle пакует только
+`writhelm/native/linux`; `PackagedImportCleanup.packaged()` требует os.name=Linux
+и отказывает с `Unqualified cleanup platform`. README явно сохраняет Windows/macOS
+adapters unavailable. Это inspection существующего fail-closed ограничения,
+**не выполненный native Windows/macOS test**.
+
+Доступных назначенных native Windows/macOS targets не установлено. Поэтому на
+этом шаге **не выполнено ни одного Windows/macOS recovery acceptance check**;
+Linux/container/JVM evidence не переименовано в cross-platform qualification.
+Нельзя закрыть этот gate только добавлением результатов discovery.
+
+Для продолжения именно platform acceptance нужны:
+1. Owner-designated disposable Windows и macOS target/runner с разрешённым access,
+   private test roots и реальными filesystem/process capabilities. Если unclassified
+   existing remote alias предназначен для этого, требуется явное назначение scope;
+   иначе нужны отдельные targets. Cloud/paid provisioning не авторизовано.
+2. Утверждённые platform adapter/lifecycle mechanisms и explicit implementation/
+   qualification order по RUN-03/06: Windows Job Objects лишь candidate, механизм
+   macOS не выбран. Linux-first evidence не утверждает product Linux-only.
+3. Реализация отсутствующих platform import-cleanup/Git/process/custody adapters,
+   затем native build/run, file identity/locking/sync, normal restart и abnormal
+   surviving-writer recovery campaigns отдельно на каждом OS/profile.
+4. D29 для explicit abnormal Git recovery; D27/D28 остаются отдельными решениями,
+   не следствиями доступности runners.
+
+Execution evidence discovery — successful host/tool/resource/Docker platform probes,
+read-only SSH configuration classification и source/build inspections.
+Никаких platform tests не объявлено passed. IMPORT-001 остаётся NOT_READY;
+platform acceptance явно unfinished из-за отсутствия назначенных resources и
+непринятых platform mechanism/implementation decisions.
+
+## I27 — Локальная VM и жёсткий resource budget
+
+2026-11-26 владелец разрешил самостоятельно подготовить локальную test VM:
+**не более 2 CPU и 4 GiB RAM**. Это обязательный жёсткий предел, не рекомендация.
+VM запускать последовательно, не умножая бюджет параллельными экземплярами.
+Ограничивать не только guest vCPU/RAM настройками QEMU, но и весь VM process tree
+host-side CPU/memory limits; учитывать emulator/firmware/TPM overhead внутри бюджета,
+при необходимости уменьшая guest RAM. Не запускать VM, если ограничения нельзя
+установить и проверить измерением. Не увеличивать лимиты без owner approval.
+Runtime images/disks/credentials остаются вне publication; live/paid model calls
+этим решением не разрешены.
+
+Owner предложил сам установить необходимые системные packages по предоставленной
+команде. На текущем Ubuntu 24.04 `/dev/kvm` доступен read/write; apt metadata
+подтверждает candidates `qemu-system-x86`, `qemu-utils`, `ovmf`, `swtpm`,
+но packages пока отсутствуют. Запрошена установка; VM ещё не создана/запущена.
+Это снимает требование предоставить готовый Windows runner: следующий путь —
+локальная VM в указанном бюджете после установки QEMU. Разрешение VM не является
+утверждением D27/D28/D29 или qualification platform adapters.
+
+## Checkpoint 36: installed QEMU / enforced VM budget / Windows provisioning
+
+Owner сообщил об установке packages; actual probes подтвердили QEMU/qemu-img
+**8.2.2** и swtpm **0.7.3**, `/dev/kvm` read/write доступен.
+Создан runtime-only aggregate user slice для VM и её preparation/control jobs:
+kernel `cpu.max=200000 100000`, `memory.max=4294967296`,
+`memory.swap.max=0`, TasksMax=128. Никаких persistent host/harness config изменений.
+Memory budget включает QEMU overhead; guest настроен на **3072 MiB и 2 vCPU**.
+Все QEMU threads имеют actual scheduler affinity **CPU 0–1**.
+AllowedCPUs property сама по себе не засчитана: cpuset controller files не
+делегированы user slice, поэтому проверена и установлена реальная process/thread
+affinity вместе с aggregate CPU quota.
+
+Actual paused KVM probe через QMP: enabled=true/present=true, 2 processors,
+base-memory=3221225472, clean quit exit=0. Kernel memory.events после запуска
+installer: oom=0/oom_kill=0, measured aggregate peak **3292340224 bytes**,
+ниже 4 GiB. Это measurement ресурсов, не Windows acceptance.
+
+Для первого disposable Windows baseline выбран **Windows Server 2025 Standard
+Evaluation / Server Core**, не Windows Desktop и не all-Windows support.
+Официальные Microsoft download/system-requirements documents прочитаны; Server Core
+minimum 2 GiB совместим с 3 GiB guest внутри hard host cap. Evaluation ограничена
+180 days; Microsoft указывает необходимость internet activation в первые 10 days.
+Никаких paid/cloud runners или model calls не запускалось.
+
+Official HTTPS ISO получен из Microsoft Evaluation Center public link:
+8152356864 bytes; local observed SHA256
+`7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51`.
+Это local digest, не comparison с независимым vendor checksum.
+Downloads/preparation также исполнялись в bounded aggregate slice.
+Создан отдельный 64 GiB sparse qcow2, UEFI vars и removable unattended seed.
+Private credentials/test transport не публикуются; host forward bind только
+127.0.0.1, host folders/home/source corpus в VM не mounted.
+
+Установка гостя ещё в процессе. Первый provisioning attempt был прерван при
+исправлении test QMP control-channel lifetime; interrupted guest disk/vars/logs
+сохранены, не объявлены восстановленным Windows. Запущена fresh installation
+на новом disposable disk с исправленным control lifecycle.
+Readiness watcher должен получить actual Windows OS/build/CPU/RAM через private
+authenticated guest transport; до этого VM не считается готовым Windows runner.
+Следующий порядок: закончить Windows baseline, затем native toolchain/available
+checks; macOS требует отдельно подходящего Apple-host/profile. Это не утверждение
+нового platform adapter design или обход D27/D28/D29.
+IMPORT-001 остаётся NOT_READY; Windows recovery acceptance ещё не выполнялась.
+
+## Checkpoint 37: actual Windows runner / NTFS and Job Object baseline
+
+Guest readiness подтверждён actual authenticated guest reply:
+**Microsoft Windows Server 2025 Standard Evaluation / Server Core,
+10.0.26100, UBR 32230, x64, 2 logical processors, 3214667776 bytes RAM**.
+System volume — Healthy NTFS, 67602739200 bytes. PowerShell 5.1.26100.7462.
+Это настоящий Windows guest под KVM, не Linux container/Wine/cross-build.
+Aggregate host MemoryPeak до probes — 3296034816 bytes, MemoryMax=4294967296,
+CPUQuota=2 CPU, MemorySwapMax=0; лимиты I27 не увеличивались.
+
+В disposable guest выполнен native primitive campaign (private PowerShell/C#
+P/Invoke fixture, без изменения/публикации production adapters):
+- NTFS FILE_ID_INFO сохраняет volume/file ID после rename;
+- replacement с теми же bytes имеет другой ID;
+- coordinator создан CREATE_SUSPENDED, assigned в Job Object до ResumeThread;
+- job имеет KILL_ON_JOB_CLOSE, child direct CreateProcess/.NET spawn без shell;
+- descendant writer сохраняет FileShare.None lock и original intent bytes;
+- exact owned coordinator handle принудительно завершён; descendant остаётся
+  живым и contained в том же Job Object;
+- два exclusive-open probes отказали с actual sharing/lock violation,
+  включая ожидание >2200ms; elapsed time не освобождает writer;
+- explicit TerminateJobObject, ожидание signaled OS handles контролируемых job
+  members, ActiveProcesses=0; только после этого exclusive open успешен;
+- original bytes и unrelated binary bytes сохранены.
+
+Final campaign **exit=0**, evidence:
+`heldChecks=2`, `heldMillis=3161`, `allOwnedProcessHandlesSignaled=true`,
+`activeProcessesAfterExclusion=0`, `originalBytesPreserved=true`,
+`unrelatedBytesPreserved=true`.
+Post-check показал **0 оставшихся controlled test PowerShell processes**.
+OS handles получены только из текущего owned Job Object membership, с проверкой
+IsProcessInJob; PID не является retained contractual identity/admission condition.
+
+Предыдущая counter-only/shell-spawn проба получила ActiveProcesses=0, но NTFS
+ещё отказал в open. Она не признана sufficient exclusion evidence; это не
+доказанный Windows kernel defect. Финальная проба усиливает direct spawn,
+membership/handle wait и actual file availability, не заменяет отказ timeout-ом.
+
+Это **platform primitive baseline**, не acceptance Windows import-cleanup/
+native Git recovery adapter: product adapters/API ещё отсутствуют/не утверждены,
+Java/Node/Git сначала отсутствовали. Запущена private provisioning native toolchain:
+Node 24.22.3 (official SHASUMS), MinGit 2.56.1 (official GitHub asset SHA256),
+Zulu JDK 21.0.13.1 (official Azul package SHA256). Каждый archive/executable
+должен пройти digest comparison до исполнения. Результат ещё ожидается.
+Runtime VM/scripts/credentials/OS media не экспортируются в source/publication.
+Решения D27/D28/D29 этим baseline не приняты; IMPORT-001 остаётся NOT_READY.
+
+## Checkpoint 38: Windows toolchain network failure / bounded alternate provisioning
+
+Первоначальная guest toolchain preparation завершилась DownloadFile timeout
+(service exit=1, 5m51s), поэтому toolchains не объявлены ready.
+Последующая actual guest inventory/hash проверка установила, что Node executable
+и MinGit archive уже получены корректно:
+- Node 24.22.3 x64, 93944648 bytes, official SHASUMS SHA256
+  `86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6`;
+- MinGit 2.56.1 x64 ZIP, 39849768 bytes, official release asset SHA256
+  `4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd`.
+Успешно полученные guest artifacts не загружаются заново.
+
+Zulu JDK остался отсутствующим; host download того же Azul CDN также завершился
+curl exit=56 (connection reset). Без изменения project JDK-major requirement
+выбран другой официальный Windows runtime: **Microsoft OpenJDK 21.0.13.1 x64**.
+Прочитана Microsoft download documentation; официальный checksum получен отдельным
+HTTPS запросом. Host archive download прошёл:
+201469095 bytes, SHA256
+`071c10e8e7fa62cfef83137b152f5f40e37012dd48e4d5586c5125667cf0b8de`.
+Это изменение disposable test toolchain vendor, не product compatibility claim.
+
+Недостающий JDK передаётся отдельным read-only virtual USB/FAT medium в уже
+созданную VM; host directories/home/history не mounted. Guest обязан повторно
+проверить vendor SHA256 на medium и после local copy до extraction/execution.
+Развёртывание/executable startup ещё в процессе; Native Windows Git plumbing
+baseline подготовлен, но ещё не выполнен. Все jobs остаются внутри I27 aggregate
+2 CPU / 4 GiB budget, без swap и без дополнительных VM.
+Windows product import/recovery qualification остаётся открытой; NOT_READY сохранён.
+
+## Checkpoint 39: native Windows toolchain/Git + actual JVM import tests
+
+Read-only media provisioning завершена: guest SHA256 совпал до extraction.
+Actual native executable startup:
+**Node v24.22.3; git 2.56.1.windows.1; Microsoft OpenJDK 21.0.13.1+2-LTS x64**.
+Java сообщает os.name=Windows Server 2025, file.separator backslash,
+path.separator semicolon. Это Windows execution, не запуск Windows binaries
+под Wine и не вывод о платформе по имени скачанного archive.
+
+В actual Windows Node выполнен Git plumbing campaign на NTFS для **SHA-1 и SHA-256**:
+initial fixture commit → private alternate index → commit-tree → exact update-ref
+CAS → explicit owned-path index publication. Проверены:
+- единственный owned Unicode path в cleanup diff, exact mixed CRLF bytes;
+- unrelated staged index entry byte-exact, отличные unstaged working bytes и
+  untracked binary bytes сохранены; owner data не попало в owned commit;
+- stale old-base CAS реально отклонён Git с exit=128, HEAD не изменился;
+- commit count=2 (fixture base + один owned cleanup), без повторного commit;
+- actual status остаётся dirty. Поле fixture `dirtyReadinessHeld` означает этот
+  dirty-status assertion, **не invocation canonical Writhelm readiness gate**.
+Campaign exit=0 за 8.7s. Это native Git operation primitives, не квалификация
+отсутствующего Windows product NativeImportGit/cleanup/recovery adapter.
+
+Затем на native Windows JVM через actual JUnit Platform/Jupiter 1.12.2/5.12.2
+выполнены существующие `ImportModelTest` и `ImportCodecTest`:
+**20 tests found, 20 passed, 0 failed/skipped, 0 container failures; exit=0**.
+Использованы precompiled platform-independent production/test classes и exact
+runtime JAR dependencies; Linux helper/resources, project .git/history, private
+corpus/credentials и host folders в VM не передавались.
+Это **Windows JVM semantic/codec execution**, не native Windows compilation,
+service startup, installed OpenCode/IPC или end-to-end import acceptance.
+
+Первый JVM fixture bundle пропустил jackson-core: 20 tests discovered, 4 passed,
+16 failed с NoClassDefFoundError. Это classpath setup failure, не объявленный
+product regression. Добавлен project dependency jackson-core 2.21.7, classes
+упакованы в JAR вместо 1246 отдельных Windows files. Те же tests/guards без
+изменений прошли; final readonly input bundle SHA256
+`79a4ceaa63a13eded07775d1c42701b7b64b62b52c25e4c4427cfd2967d407af`.
+Первый bundle/guest report сохранены как failed evidence, не перезаписаны успехом.
+
+Final host aggregate measurements: cpu.max=200000/100000,
+MemoryMax=4294967296, MemoryPeak=3398393856, swap.max=0,
+memory.events oom=0/oom_kill=0. VM остаётся единственной, 2 vCPU / 3 GiB guest;
+hard budget I27 не повышался. Post-check: 0 controlled test PowerShell processes.
+Runtime source/scripts/media/evidence остаются private, новые publication paths
+не добавлялись.
+
+Windows runner/toolchain resource blocker снят для этого Server Core/NTFS profile.
+Открытые product gates нельзя заменить этими baseline checks: Windows adapters
+не реализованы/не квалифицированы, adoption platform mechanism и explicit abnormal
+recovery требуют design approval (включая D29); D27/D28 также не приняты.
+macOS execution environment/appropriate Apple-host отсутствует.
+IMPORT-001 остаётся NOT_READY.
+
+Scope — Linux x86_64/X11, pinned Desktop 2.2.5, test-owned supervised writer.
+Это не qualification arbitrary foreign-process termination, production deadline
+implementation, power-loss, Git orphan writer или Windows/macOS recovery.
+Production-код не менялся. D27/D28 не приняты, IMPORT-001 остаётся NOT_READY.
+
+## Checkpoint 41 — внутренний Linux Git lifecycle и отдельное recovery
+
+Продолжение после указания владельца «Вот и решай»: реализация находится внутри
+существующего pinned native helper/service adapter, без sandbox, нового сервиса
+или внешнего process manager. Этот checkpoint уточняет исторические статусы выше:
+D28 scope принят, D27 importer-only superseded, blanket D29 withdrawn; shared
+no-task continuation и D28 executable refresh ещё не реализованы.
+
+`--git-resource` helper держит kernel flock и передаёт descriptor своим Git
+children через exec. JS coordinator и helper могут погибнуть одновременно:
+живой Git сохраняет исключение. Deadline не доказывает завершение. Постоянный
+versioned marker блокирует старый mkdir-протокол; unmarked legacy directory
+не присваивается и не удаляется. Production Git checkpoint без настроенного
+trusted helper отказывается. Git-процессы запускаются фиксированным helper с
+ограниченными аргументами/буферами и прежним закрытым environment.
+
+Отдельная owner UI/IPC операция `import-git-recover` требует текущую authority,
+повторное получение resource, retained attempt/prepared/object intent, точные
+repository identity/base/ref/source и допустимые old/new owned index entries.
+Она завершает исходный commit, а не создаёт новый. Ordinary checkpoint retry
+не принимает unresolved attempt. Readiness остаётся held при unrelated dirt.
+Transfer под тем же resource может установить отсутствие старого writer, не
+подменяя это фактом завершения checkpoint или автоматическим recovery.
+
+Измерено на Linux в текущем checkout:
+- TypeScript build выполнен успешно.
+- Combined adapter suite: **38 tests, 38 passed, 0 failures/skips**, 26.594 s.
+  Реальный ptrace campaign убивает coordinator И helper, сохраняет остановленный
+  Git child более 11 секунд, затем явно убивает/reaps его и восстанавливает
+  первоначальный commit. Cut tests покрывают retained attempt/index/object intent/
+  prepared/dispatch, ref CAS, index и receipt; включая SHA-256 prepared recovery.
+  Проверены отказ изменённых bytes/index/ref/authority, legacy lock, отдельный
+  UI click, private transport proof и отсутствие automatic recovery.
+- Packaged service regression: **3 tests, 0 failures/errors/skips**,
+  BUILD SUCCESSFUL in 1m01s; XML test time 37.669 s. Включает реальный выход
+  native coordinator с code 86 после retained dispatch, холодный restart,
+  ordinary retry refusal и отдельный authenticated recovery исходного commit.
+- Предшествующий H1ImportCleanupPlansTest batch: 16 tests, 0 failures/errors,
+  2 skipped (не установлен isolated Electron), BUILD SUCCESSFUL in 3m30s.
+- Native cleanup fail-closed Python suite: **15 tests passed**.
+
+Это Linux component/packaged-service evidence, не installed Desktop abnormal
+Git qualification, power-loss qualification или Windows/macOS поддержка.
+Cooperative external-writer races не устранены; legacy ambiguous locks fail closed.
+Изменения не закоммичены и не интегрированы. IMPORT-001 остаётся NOT_READY:
+shared no-task continuation, D28 refresh, persistent manual stand и остальные
+ранее удержанные acceptance/platform gates остаются открыты.
+
+## D30 — Общий chat-bound continuation без задачи (одобрено владельцем)
+
+Владелец одобрил D30 сообщением «одобряю». Реализация поручена в рамках
+продолжения IMPORT-001; принятие дизайна не означает готовность или qualification.
+
+Исследованы действующий K-CONTEXT revision 4, `native-controller-compaction.ts`
+и `native-controller-continuation.ts`. Фактический blocker не только constructor:
+prepare требует непустой frontier с governing task (строки 35–36), создаёт
+task applicability sources из exactTaskContracts (52–64), привязывает pending
+к governingTask (70–75). Простое nullable constructor argument теряет provenance
+и не выполняет общее требование владельца.
+
+Предлагается versioned расширение существующего controller-continuations пути,
+общее для planner/importer того же controller/chat, а не importer-only record:
+- Секция task context отсутствует при отсутствии задачи. При наличии задачи
+  сохраняются полный frontier, exact task/norm closure и прежние проверки.
+  Пустой frontier не изображает фиктивную задачу.
+- Всегда обязательны completed work/results и remaining work; явное пустое
+  значение допустимо, отсутствие поля — нет. Findings/decisions/questions/
+  hypotheses и pending/unknown effects сохраняют исходные status/evidence.
+- Для каждого сохранённого утверждения provenance — exact доступные canonical
+  references либо содержательное history retelling с original native message
+  IDs и retained source cut. Canonical references не выдумываются; пересказ не
+  подменяет exact нормы и не присваивает approval/verification.
+- Pending принадлежит controller/chat; task applicability указывается только
+  когда реально существует. Shared continuation не изменяет importer role,
+  текущую authority или запрет ordinary work во время импорта.
+- Persist/read-back confirmation до замены контекста, exact session/controller/
+  profile/source cut binding, late-message retention, bounded refusal и
+  lost-reply reconciliation сохраняются. Старые записи читаются без изменения
+  смысла; новые shape имеют явную версию и строгий codec.
+
+План после одобрения: обновить contract/schema и все codec/audit/service/native
+потребители; model-free tests для planner/importer без задачи и canonical records,
+task-bound regression, completed+remaining retention, wrong-chat/stale source,
+lost reply/late event и запрета promotion/automatic effects. Paid/live calls,
+новые publication paths и изменение стороннего checkout не входят в предложение.
+
+На момент предложения реализация D30 не была начата; после одобрения работа
+возобновлена. Отдельный D28
+блокируется native-host API: сторонний checkout/production pin ранее явно не
+разрешены; это предложение не расширяет их authorization.
+
+## Checkpoint 42 — D30 shared no-task implementation и model-free evidence
+
+Добавлен additive `continuationVersion: 2` существующего controller-continuations.
+Обязательный `progress` содержит `completedWork`/`remainingWork` — уникальные
+bounded zero-based indices в retained entries — и chat-bound `chatPending`.
+Индексы сохраняют исходные statement/status/uncertainty/provenance, не создавая
+вторую копию утверждения с потенциально другим статусом. Explicit empty arrays
+допустимы; missing progress/invalid indices/unknown version отказывают.
+
+Без задачи отсутствуют frontier и tasks у entries; observation provenance
+обеспечивает enclosing native source cut, не фиктивный work reference. Native
+extraction version 2 обязательно сохраняет completed/results/remaining и
+meaningful history retelling при отсутствии canonical records. Worker extraction
+version 1 и worker-memory source requirement не ослаблены. Старые controller
+records читаются/кодируются без добавленных полей. Native deployment descriptor
+version 2 допускает governingTaskJSON=null; version 1 по-прежнему требует task.
+
+Service controller basis больше не требует tasks; пустой task packet не содержит
+exactTaskContracts/exactPinnedSources. При наличии задач прежний complete frontier
+и exact closure остаются. Active unfrozen importer может публиковать только
+shared continuation дополнительно к прежним import operations; ordinary reservation
+остаётся denied. До consent, чужому controller/project-owner credential и после
+freeze continuation denied. Context publication не меняет import phase/authority.
+
+Проверки выполнены с уже установленными зависимостями, Gradle `--offline`,
+без загрузки/переустановки образов и без model/provider calls:
+- TypeScript production/test build: exit 0.
+- Native context source/filter/policy suite: **13 tests, 13 passed, 0 failures/
+  skips**, 7.512 s. Planner/importer fixtures используют actual coordinator/
+  extraction hook sequence и real Linux custody, но deterministic generated text
+  и mock service channel. Проверены completed/results/remaining без задачи,
+  explicit empty values, invalid/missing progress, unknown source message/task/
+  promoted status, lost response с exact request reuse, cold restoration,
+  pending late message/unknown effect, wrong controller и no physical replay.
+- Kotlin combined suite: **44 tests, 0 failures/errors/skips**, BUILD SUCCESSFUL
+  in 50s. WorkTransitionContractTest (20), ImportPublicationTest (11),
+  AppRemediationTest (6), IndependentAppProbeTest (3), controller H1JointBindingTest
+  selection (4). Реальный Git publisher/cold audit no-task import continuation;
+  native source/evidence остаются явно synthetic, не native qualification.
+  Legacy record byte roundtrip и task-bound continuation regression прошли.
+
+Initial TypeScript compile обнаружил ошибку имени fixture constant; исправлена.
+Первый service freeze test использовал незарегистрированный target controller и
+правильно получил refusal; fixture исправлен на зарегистрированный controller.
+Оба неуспешных результата не квалифицируются как успешные проверки.
+
+D30 implemented/component-verified, не installed-host/live extraction acceptance.
+Нет утверждения semantic losslessness или полного IMPORT-001. D28 executable
+snapshot refresh, persistent stand, platform/abnormal/full acceptance gates остаются.
+
+## D31 — Отозванное предложение native-host checkout/build
+
+Владелец отверг fork OpenCode. Затем уточнил исходное требование: сессию нельзя
+запускать, пока идёт подготовка. Следовательно, подготовка внутри уже запущенного
+request и последующее требование refresh его executable snapshot — ошибочная
+последовательность нашей интеграции, а не установленное требование к native host.
+Ниже сохранён provenance отозванного предложения; это не контракт и не план работ.
+Рабочее направление: закончить подготовку и проверки до запуска, затем допустить
+исходный normal prompt с готовыми permissions/tools. Не делать fork, snapshot
+injection/refresh или synthetic continuation как обход неверного порядка запуска.
+D28 refresh не является обязательным acceptance gate на основании этого probe:
+сначала требуется исправить и измерить правильный prepare-before-launch lifecycle.
+
+Прочитана актуальная official plugin server reference
+`https://opencode.ai/docs/build/plugins/server`: каждый request захватывает stable
+executable tool snapshot; transforms/reload/dispose изменяют будущие snapshots,
+не captured executors. Эта documented граница согласуется с прежним actual
+2.2.5 blocked experiment; новую неподдерживаемую refresh операцию в adapter
+выдумывать нельзя. Текущая установленная SDK dependency — @opencode/plugin 2.2.5,
+repository metadata указывает `https://github.com/anomalyco/opencode.git`.
+
+D28 разрешил integration scope, но отдельно исключил сторонний checkout и
+production pin changes. Нужное расширение authorization:
+- отдельный private cached checkout native host, зафиксированный source revision;
+- локальная минимальная реализация supported pre-dispatch snapshot refresh API
+  в нём, cached candidate build и model-free qualification по требованиям D28;
+- локальный candidate integration/version selection только в isolated test stand.
+
+Не входят: изменение установленного пользовательского OpenCode/user-wide config,
+production pin, push/publication стороннего кода, paid/live model calls,
+обход permissions или повышение VM budget. До явного одобрения D31 сторонний
+checkout/build не выполняется. IMPORT-001 остаётся NOT_READY.
+
+## D32 / Checkpoint 43 — подготовка до первого native запуска, без fork
+
+Владелец исправил ошибочный порядок: «Мы НЕ должны запускать сессию, пока мы
+"что-то готовим". Это уже говорилось». Это уточнение существующего требования,
+не просьба о новом дизайне native host. D31 withdrawn; D28 refresh не нужен.
+
+Production NativeInitialStart теперь выполняет:
+request-start intent → passive prepareLaunch (exact packet/profile/receiver,
+пустые context/inbox, нулевая cost, deny-all, текущие binding/policy) →
+protected version-2 preparation witness → canonical ACTIVE admission →
+итоговые permissions и повторная проверка → один original normal prompt.
+До готовности нет prompt/inbox/model request/context execution. Созданный ранее
+passive receiver не является запущенным executor.
+
+NativeInitialFacts подтверждает version-2 подготовку как launch admission, а не
+как выполненный prompt или физическую работу. Envelope/packet/profile digests,
+session/message IDs и epoch связаны с исходными retained records. Historical
+version-1 held proofs остаются читаемыми для original-H audit; они не заменяют
+новую preparation при release. Legacy pending launch без preparation fail closed.
+Native context до завершения подготовки теперь отказывается, а не ждёт открытия
+gate внутри уже запущенного запроса. Отдельного refresh/synthetic prompt нет.
+
+После потери ответа сохраняется original dispatch: повторного prompt нет.
+ACTIVE после сбоя до dispatch позволяет explicit original-driver recovery
+закончить release и отправить первый исходный prompt. Adapter restore
+сам prompt не отправляет. Unknown permission update не повторяется; дополнительные
+owner restrictions перед первой отправкой удерживают запуск.
+
+Проверки на Linux:
+- TypeScript build exit 0; final combined initial/context suite: **45 tests passed,
+  0 failures/skips**, 12.896 s. Проверены zero wake до readiness/permissions,
+  refusal раннего context, owner restriction, lost replies, concurrency,
+  stale stages, current policy и same-incarnation recovery.
+- Final nativeComponentTest: **BUILD SUCCESSFUL in 50s**, пять выбранных journeys:
+  два actual installed unmodified CLI 2.2.5 stage tests плюс три real service/
+  Git/HTTP preparation-start/frontier tests с явно MOCK native SDK. Installed
+  fixture использует synthetic canonical frames; второй тест — только local
+  deterministic HTTP response, не live/paid provider. Один original normal prompt,
+  stage tool вызван один раз, следующий request видит следующий canonical stage.
+  Full canonical+installed staged acceptance этим не заявляется.
+- Первые запуски JVM selection были ошибочно направлены в обычный test task
+  (native class excluded), затем отсутствовал WRITHELM_NATIVE_JS. Исправлены
+  invocation/env; это runner failures, не успешная qualification.
+
+CLI получен из официального immutable release v2.2.5, без source checkout/build.
+Archive SHA256 `09f44302c10fd036912f59c81fd1aef5df45dd06f649197f9dfc9bbe2a79614e`,
+binary SHA256 `8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050`.
+Download и extraction выполнены один раз через private artifact cache; последующие
+campaigns используют тот же executable напрямую. Никакая пользовательская
+установка или global config не изменялась; pin остаётся 2.2.5.
+
+Расширенный import/stages regression завершён: **96 tests, 0 failures/errors,
+2 skips**, BUILD SUCCESSFUL in 4m32s. Skips — retained isolated Desktop campaigns,
+не qualification отсутствующего Desktop. Дополнительно actual installed 2.2.5
+no-Git import проходит reconstruction → cleanup → checkpoint → planner return →
+cold audit: **1 test, 0 failures/errors/skips**, BUILD SUCCESSFUL in 31s.
+Final five-test native batch: **5 tests, 0 failures/errors/skips**, XML time 26.161s.
+
+Общий IMPORT-001 остаётся NOT_READY: полная canonical+installed staged acceptance,
+persistent manual stand и остальные platform/abnormal/power-loss gates ещё не закрыты.
+
+## Checkpoint 44 — real canonical service + installed 2.2.5 staged journey
+
+Добавлен `installedCanonicalStagesPrepareBeforeLaunchPublishCheckpointAndColdRecover`.
+В отличие от checkpoint 43, assignment/initial envelope/packet/stage/checkpoint
+здесь не synthetic frames: actual service/Git journal и scoped credentials проводят
+reserve → actual native worktree/passive receiver → enrollment/bind → preparation
+до prompt → canonical ACTIVE → первый native request. Unmodified cached CLI 2.2.5
+получает только local deterministic HTTP tool-call response, не paid/live provider.
+
+Actual native tool сохраняет original native source cut через NativeContextSources,
+source/plan/loaded-view/memory/checkpoint через штатные service commands, затем
+подтверждает actual clean Git snapshot, retained result ref и native stage-boundary
+original через production NativePassiveWorkers/NativeResultRetention/Facts.
+Canonical checkpoint дописывает первый stageResult. Следующий actual native
+request получает второй canonical stage; stale cached admission отказывает.
+Замена adapter восстанавливает original ACTIVE без дополнительного prompt.
+После остановки host/transport и закрытия первого app новый H1Application.open
+проводит cold audit, восстанавливает exact checkpoint reference, stageResult и commit.
+
+Measured retained result: `realNative=true`, `realCanonical=true`, `wakes=1`,
+`providerRequests=1` (только local response fixture), `stageCalls=1`,
+`completedStageIds=[00000000-0000-0000-0000-00000000e88a]`.
+Actual source tree остаётся `counter=0\n`; stage — qualification неизменённых bytes,
+не утверждение, что модель реализовала код или прошла независимую приёмку.
+
+Найдены и исправлены:
+- Старый blanket `t.stages.isEmpty()` в taskReady продолжал запрещать любую
+  canonical reservation staged task после исправления launch. Заменён обычным
+  current-profile/native admission путём; clean task base, append-only checkpoint,
+  exact boundary original и final stage handoff validation не ослаблены.
+- NativeInitialAdapter не освобождал свои hooks при замене. Теперь хранит
+  registrations, снимает их при close и запрещает duplicate/partial re-registration.
+  Repeated old close не снимает hooks нового lifetime.
+
+Первоначальные failed campaigns сохранены: blanket NOT_READY; затем provider,
+зарегистрированный только в source location, не виден в worker location; неверные
+fixture command field names; Promise-native DateTime требовал schema decoding
+при переходе к Effect-native source producer; cold app ошибочно открывался до
+закрытия первого runtime и корректно получил lock refusal. Эти результаты не
+переименованы в success. Final journey: **1 test, 0 failures/errors/skips,
+BUILD SUCCESSFUL in 36s**. Регрессия: **46 adapter tests passed**, 12.800s;
+TaskStages/WorkTransition/ImportPublication: **39 tests, 0 failures/errors/skips,
+BUILD SUCCESSFUL in 43s**.
+
+Границы evidence: Linux, installed CLI, native adapter replacement и canonical
+service cold reopen, не whole-host incarnation adoption/Windows/macOS/power loss.
+Тест использует явно fixture environment/profile qualification и fixed mechanical
+residual observation, не qualified semantic/model-based extraction.
+Installed test plugin имеет собственный bounded authenticated loopback relay
+для test tool callback и отдельную worker-location инициализацию из retained
+custody, а не скрытое shared JS planner state. Это проверяет production adapter/
+service цепочку, но не квалифицирует весь automatic-client/GUI routing.
+CLI/dependencies повторно не скачивались и не копировались.
+
+Общий IMPORT-001 остаётся NOT_READY. Следующие parent gates: production client
+worker-location composition, постоянный manual stand, полная acceptance и ранее
+открытые platform/abnormal gates. Нельзя считать fixture qualification production
+допуском или переносить Linux evidence на другие ОС.
+
+## Checkpoint 45 — production automatic worker-location routing без test relay
+
+Automatic client больше не требует, чтобы worker plugin location видела source
+instance через module-local Map. Source activation сохраняет protected version-1
+`automatic-worker-runtime` locator в существующем bootstrap. Locator — installation
+metadata, не planner memory/authority/launch permit. Worker resolver выбирает только
+actual native canonical project и exact retained session binding, восстанавливает
+нужные controller/assignment credentials из их custody и повторно проверяет
+current source identity, native session/location, host, binding, profile policy и
+owner-selected launch inputs. Не создаёт listener, controller, session или prompt.
+Другой native project игнорируется; ещё не связанный worker location held, а не
+превращается в новый planner. Новых publication paths/user-wide config нет.
+
+В worker location регистрируются штатные connected work tools и production
+result/checkpoint preflight. Staged command проходит actual native result retention,
+Git boundary original и canonical service reducer без test callback relay.
+Resolver владеет lifetime восстановленных local runtimes; automatic governor
+использует их под current admission, не присваивая source-runtime другого чата.
+Resolver имеет bounded
+single-flight initialization, scoped initial restore, current locator revalidation
+и cleanup. Неизвестные/later-generation или пока неквалифицированные local
+extraction/compaction paths отказывают явно, без generic-summary fallback.
+
+Installed campaign
+`productionAutomaticWorkerLocationStagesRunWithoutFixtureRelayAndColdRecover`
+использует actual automatic-governor hooks, production worker resolver и
+`writhelm_work_command` executor/preflight. Тестовый stage tool формирует фиксированное
+mechanical qualification observation, но не исполняет эффект на source через relay.
+Relay endpoints в этом варианте отказывают. Worker enrollment/activation как controller
+считались бы ошибкой. Фактический result:
+`realNative=true, realCanonical=true, productionRouting=true, wakes=1,
+providerRequests=1, stageCalls=1, fixtureRelayCalls=0, controllerEnrollmentAttempts=0`.
+Provider request — только local deterministic HTTP fixture, не live/paid call.
+Второй canonical stage виден следующему actual native request; replacement resolver
+восстанавливается до возврата текущего tool, без запуска запроса во время подготовки.
+Новый canonical app после остановки host/transport cold-аудирует exact stage checkpoint.
+
+Найден production defect в NativeLaunchAdmission.assignment: retained assignment
+содержит resource identities, а preparation selection содержит ещё CAS generations,
+которые уже изменились после reservation. Прямое сравнение удерживало настоящий
+bound worker с OWNER_ORDER_INPUTS_CHANGED. Теперь exact task/manifest/profile/
+resource/review-subject identities проверяются против актуального selected plan;
+reservation CAS generation не принимается за identity assignment. Текущие claim
+ownership/authority и service command generation checks не ослаблены. Регрессия
+проверяет advancement 0→9 и отказ при подмене resource identity, без изменения
+исходной retained selection.
+
+Ещё исправлен initialization cut: passive session может быть обнаружена раньше,
+чем source сохранит initial preparation. Отсутствие local gate не кэшируется как
+готовая worker initialization; scoped strict restore повторно сверяет original
+на live admission boundary. Startup held result не объявляется readiness.
+
+Final checks, Linux / cached unmodified CLI 2.2.5:
+- TypeScript build exit 0.
+- Native primary/launch/initial suite: **79 tests passed, 0 failures/skips**,
+  final rerun 12.723s; включает unbound/foreign-project locator/no-enrollment cases.
+- Installed combined batch: **3 tests, 0 failures/errors/skips, BUILD SUCCESSFUL
+  in 1m29s**, XML time 82.796s. Production no-relay staged journey, предыдущий
+  canonical installed journey и actual no-Git import + cold audit.
+- CLI/dependencies не скачивались заново; все runs используют persistent artifact cache.
+- После окончательной lifecycle-проверки отдельный production no-relay journey
+  повторён: **1 test, 0 failures/errors/skips, BUILD SUCCESSFUL in 50s**,
+  XML time 45.204s; counters вновь `wakes=1, stageCalls=1, fixtureRelayCalls=0,
+  controllerEnrollmentAttempts=0`.
+
+Failed probes сохранены: сначала readiness cut с ещё отсутствующим local gate,
+затем OWNER_ORDER_INPUTS_CHANGED на claim generations. Final success не подменяет
+эти результаты и не означает qualification paid-model semantic extraction.
+
+IMPORT-001 всё ещё NOT_READY: постоянный manual stand, полная product acceptance,
+local worker compaction/continuation qualification и platform/abnormal gates остаются.
+Profile/environment qualification и fixture owner selection в installed campaign
+остаются явно тестовыми; это не доказательство произвольного production deployment.
+
+## Checkpoint 46 — worker-local compaction candidate: installed gate failed
+
+Продолжение checkpoint 45 подключает candidate worker context reference к существующему
+NativeContextDispatcher/NativeWorkerCompaction/NativeWorkerRestoration pipeline.
+Это незавершённая реализация, не qualification: generic fallback не разрешён.
+Добавлен installed test
+`productionWorkerCompactionRetainsContextAndColdRestoresWithoutPromptReplay`,
+с local deterministic extraction response, completed/remaining residual checks,
+exact canonical checkpoint и cold restoration без повторного original prompt.
+Live/paid model calls не выполнялись.
+
+TypeScript build и compileTestKotlin завершились exit 0. Installed nativeComponentTest
+с указанным selector фактически завершился **1 test, 1 failure, BUILD FAILED in 42s**.
+Последний diagnostic run:
+`/tmp/opencode/import-001-git-recovery/passive-journey-367407926618141852/installed`.
+Предыдущий diagnostic run `passive-journey-7883876787357716023/installed`
+содержит `context-locations.jsonl`: worker Effect companion после registration
+видит admission (`admitted=true`); Promise worker compaction hook в последующем
+run наблюдает `native context companion admission missing (entries=0, root=false,
+location=false)`. Регистрация companion подтверждена, однако межплагинная
+видимость/lifetime module-local registry не квалифицирована. Это не доказательство
+успешного extraction/checkpoint/cold recovery; тест до этих gates не дошёл.
+Временная production diagnostic детализация ошибки удалена, fail-closed сохранён.
+
+Предлагаемый, **не принятый** следующий design decision: размещать worker admission
+и Effect continuation pipeline в одном plugin runtime с explicit lifetime ownership,
+а не полагаться на module-local Maps между отдельно загружаемыми plugin packages.
+До implementation этого design change требуется owner approval по AGENTS.md.
+Не вводить global planner memory, новый listener, synthetic continuation или
+OpenCode fork. IMPORT-001 остаётся NOT_READY; checkpoint 45 не отменён, но новые
+compaction candidate changes не интегрированы и не объявляются прошедшими приёмку.
+
+### D33 — accepted: общий plugin runtime для admission и continuation
+
+Владелец явно одобрил объединение Promise worker admission и Effect continuation
+pipeline в одном экземпляре нашего плагина с общим lifecycle. Реализация использует
+штатный SDK adapter Promise→Effect и host plugin Scope; extraction остаётся
+foreground Effect operation, без nested generation runtime, новых listener или
+OpenCode fork. Сохранены exact chat binding, prepare-before-launch, canonical
+admission и fail-closed behavior. Решение принято; qualification ещё не завершена.
+
+## Checkpoint 47 — D33 implemented; installed worker compaction / full host cold recovery
+
+Main `primary-server` теперь один Effect plugin: штатный pinned SDK `fromPromise`
+адаптирует существующий Promise primary setup, затем continuation pipeline
+регистрируется в том же host-owned Scope/module graph. Нет собственного Effect
+runtime, nested generation, нового listener или fork/pin change OpenCode.
+Package root остаётся прежним; отдельный context companion больше не требуется.
+`promisePrimaryServer` оставлен explicit composition primitive, не default entrypoint.
+Production launcher проверяет Effect server definition; TUI остаётся Promise.
+Installed composition/import probes обновлены на ту же composition, не на обход
+production gates. README описывает загрузку одного main plugin.
+
+Actual installed journey выявил дополнительные gaps прежних MOCK checks:
+- Native hook model.variant=`default` соответствует omitted native default в
+  deployment/wire profile; только этот pinned default нормализуется. Named variants
+  не ослаблены; exact source/service model checks сохраняются.
+- Native rendering выдаёт ID-less tool-result после ID-bearing assistant. Capture
+  связывает exact call ID/name с ранее rendered assistant и его stored completed/error
+  tool original; unknown/duplicate/anonymous non-tool/reordered results held.
+  Original native message bytes не переписываются.
+- Initial admission теперь маршрутизирует auxiliary request в existing exact
+  extraction lease, а не безусловно отказывает worker-local generation.
+- Native 2.2.5 вызывает model.request(kind=compaction) даже после supplied result.
+  Допускается только уже опубликованный replacement с неизменённым result bytes,
+  exact model/route и current canonical checkpoint/continuation. Generic requests,
+  stale canonical reference, replaced runtime и changed result held. Подтверждённая
+  replacement не считается новым work-tool вызовом: новая работа всё ещё требует
+  fresh stage context после advancement checkpoint. Тест сохраняет этот отказ.
+- Lazy coordinators владеют child Scope: replacement закрывает прежние hooks,
+  не накапливает их и не отзывает runtime другого чата.
+
+`productionWorkerCompactionRetainsContextAndColdRestoresWithoutPromptReplay`
+прошёл canonical reserve/prepare-before-launch/start → original native stage tool →
+foreground extraction → exact canonical checkpoint confirmation → actual native
+compaction replacement. Затем новый worker resolver восстанавливает exact checkpoint
+и residual со completed/remaining work. Дополнительно driver останавливает и заново
+запускает **весь installed native host**, загружает actual worker location и снова
+восстанавливает тот же checkpoint/residual. Cold phase запрещает/считает любой
+model request; marker отсутствует. Prompt/effect counters byte-equal до/после.
+После остановки native host/transport приложение открывает canonical store заново
+и независимо сверяет checkpoint, один завершённый stage, original Git commit и
+unfinished active assignment.
+
+Final evidence:
+`/tmp/opencode/import-001-git-recovery/passive-journey-18017984080102186949/installed/host-cold-result.json`:
+`wakes=1, providerRequests=2, stageCalls=1, fixtureRelayCalls=0,
+controllerEnrollmentAttempts=0, compacted=true, coldContextRestored=true,
+hostColdContextRestored=true`.
+Два provider requests — только local deterministic fixture (work output и extraction).
+Paid/live inference и semantic completeness qualification не выполнялись.
+
+Проверки последнего candidate:
+- TypeScript build exit 0.
+- Primary/context-source/context-filter/initial/launch adapter batch:
+  **90 passed, 0 failures/cancelled/skipped**, 12.744s. Source fixture также проверяет
+  ID-less tool original resolution и отказы, exact native-default/named-variant
+  distinction, uncorrelated model requests, changed replacement, stale checkpoint,
+  foreign route и disposal прежних hooks. Service в этих unit tests явно MOCK.
+- `nativeComponentTest --offline` с five selectors: worker full-host cold compaction,
+  прежний production no-relay staged journey, no-Git import + cold audit, activation
+  двух проектов и native client restart без duplicate enrollment:
+  **BUILD SUCCESSFUL in 2m51s; XML 5 tests, 0 failures/errors/skips, 156.664s**.
+
+Failed probes не удалены: default-variant mismatch, ID-less tool coverage refusal,
+missing auxiliary lease routing, source proof mismatch, post-result compaction request
+refusal и stale work-packet gate. Первый combined regression был прерван command
+timeout 120s после обнаружения launcher check старого Promise-only server definition;
+он не считается success. После исправления выполнен полный batch с достаточным
+deadline. CLI/dependencies повторно не скачивались.
+
+IMPORT-001 остаётся **NOT_READY**. Этот Linux/2.2.5 generation-0 worker campaign
+использует fixture environment qualification/owner-selected order; не доказывает
+полный production GUI onboarding→worker, automatic controller no-task pipeline,
+later-generation/rebind/cooperative-resume, arbitrary model extraction completeness,
+постоянный manual stand, power-loss/cross-filesystem или Windows/macOS product adapters.
+Последующие платформенные/acceptance gates не снимаются этим checkpoint.
+
+Дополнительная integration-проверка обновлённого InstalledCompositionHarness:
+`nativeEnrolledControllerRegisteredCandidateToolRunsChecksWithoutModelCalls`
+после исправлений завершилась **BUILD SUCCESSFUL in 23s; 1 test, 0 failures/skips**.
+Probe по-прежнему использует actual зарегистрированный tool, а его synthetic call
+context не объявляется настоящим model-produced tool invocation.
+Первый запуск выявил неполную упаковку тестового plugin directory (не копировались
+`generated/` modules); fixture теперь сохраняет полный emitted source graph.
+После этого выявилась устаревшая предпосылка candidate fixture об автоматическом
+создании source Git. Candidate scenario теперь явно создаёт test-owned empty Git
+base до enrollment и требует его наличия; production не инициализирует user Git.
+Actual no-Git import scenario остаётся отдельным неизменённым passed test.
+Не-installed ветка этого fixture также выполнена:
+`test --offline --tests '*LocalH1SetupTest.compositionTestOwnedStoreEnrollsOneControllerWithoutImportingFixtureAuthority'`
+— **BUILD SUCCESSFUL in 10s; 1 test, 0 failures/skips**.
+
+## Checkpoint 48 — persistent model-disabled Linux manual stand
+
+Создан отдельный постоянный stand, не disposable test root:
+`/home/stannismod/writhelm-stands/import-001-manual-38e20ef2b4c8`.
+Owned demonstration source:
+`/home/stannismod/writhelm-stands/import-001-project-38e20ef2b4c8`.
+Исходники настоящих проектов, user-wide harness/OpenCode config и старый h1 stand
+не менялись. Sample содержит только authored `AGENTS.md` и unrelated `README.txt`;
+private corpus не импортировался. Никакого Start/consent/cleanup от имени владельца
+не делалось. Текущий canonical import остаётся AWAITING_CONSENT/version 0/generation 0.
+
+Private operational scripts `.private/prepare-import-stand.py` и
+`.private/probe-import-stand.py` не publication paths. Подготовка использует текущие
+собранные service/main plugin и неизменённый cached CLI 2.2.5. Service/plugin/GUI
+артефакты один раз заморожены recipe-keyed cache installation
+`38e20ef2b4c8dabf55a19d957e1e2f9dfba4797ceafb1546da503a9b8b2af640`;
+рецепт включает все скопированные inputs, lock/dependency location, Node/CLI/JDK
+и private guard/installer script. Dependencies переиспользуются по существующему
+пути; download/extraction/reinstallation не выполнялись.
+Повторная prepare выполнена: **136 cached files, 21,834,137 bytes, unchanged
+size/mtime; reusedWithoutCopyOrReinstall=true**.
+
+Использованы production AutomaticTestClientInstall/AutomaticTestClientService,
+installation-scoped authenticated lifecycle control и main unified plugin.
+Создание/повторное открытие exact retained native chat выполняется через настоящий
+ClientAdmission.createController RPC, не synthetic prompt/tool context.
+Probe authenticated native/service APIs сверяет same project/controller/import,
+phase, empty native context и SHA256 source bytes; raw credentials не выводятся.
+Service normal stop выполнен установленным `writhelm --stop-service`; затем
+запущен новый service/native host и exact binding/state сверены снова. Нет
+PID-adoption, удаления markers или automatic recovery/APPLY.
+
+Измерено:
+`role=awaiting-consent, phase=AWAITING_CONSENT, version=0, generation=0,
+nativeMessages=0, sourceUnchanged=true, sourceGitCreated=false,
+normalStopAndColdRestart=true, serviceReady=true, notProductReady=true`.
+Model selector: `manual-no-inference/blocked`; отдельный stand-only guard запрещает
+любые model requests, его sole explicit provider route — loopback closed port.
+Это model-disabled control-plane stand, не model/extraction-qualified deployment.
+Private measured report находится в `measured-readiness.json` внутри stand.
+
+Actual `open-project` wrapper также открыт через owned PTY: **nativeTuiOpened=true,
+terminalBytes=16497, foregroundUiClosed=true, startupHeld=false**. Закрыт только
+этот foreground UI; сервис остался доступен. После UI probe повторён:
+same canonical import/session/controller, zero native messages, unchanged source,
+Git по-прежнему отсутствует. Команда для ручного открытия:
+`/home/stannismod/writhelm-stands/import-001-manual-38e20ef2b4c8/open-project`.
+Normal stop:
+`/home/stannismod/writhelm-stands/import-001-manual-38e20ef2b4c8/installation/writhelm --stop-service`.
+
+Полный IMPORT-001 **не завершён**. Реальный semantic import/owner acceptance на
+постоянном стенде не подменяется deterministic fixture evidence: live/paid model
+calls всё ещё явно не разрешены, owner import-with-deletion consent/applicability
+answers не выдумываются. Следующий semantic acceptance run требует отдельного
+разрешения на модель, выбранного provider/model и бюджета через защищённую настройку,
+не передачи ключей в чат. Ранее перечисленные automatic controller no-task,
+later-generation/resume, production qualification и Windows/macOS gates остаются
+открытыми; наличие этого стенда не снимает их и не меняет supported-platform scope.
+
+## Checkpoint 49 — automatic controller no-task continuation в shared plugin runtime
+
+Следующий model-free implementation gate выполнен без ожидания live-model approval.
+Automatic controller появляется после setup плагина; startup scan только worker
+locators не мог подключить его continuation. Main unified plugin теперь
+регистрирует source-controller foreground prelude **до** Promise primary guards.
+При native compaction prelude выбирает exact session/current native runtime,
+повторно проверяет scoped identity, project/root/host и protected locator, затем
+лениво регистрирует existing dispatcher в child Scope и непосредственно выполняет
+его foreground compaction. У dispatcher для этого есть explicit
+`listenCompaction=false`: один native event не исполняется повторно новым hook.
+Нового trigger/counter/model scheduler, session/prompt, listener, nested Effect
+runtime или OpenCode fork нет. Worker path/order из checkpoint 47 сохранён.
+
+Prelude ограничен actual source location и exact controllerSessionID; maps
+bounded, child scopes закрываются при replacement и завершении plugin lifetime.
+Отсутствующий profile не порождает default/generic summary. READ withdrawal,
+foreign identity/project, unknown session, AWAITING_CONSENT/held role удерживают
+extraction до canonical effects, не полагаясь только на более поздний primary guard.
+Для selected profile normal context устанавливает exact own-controller packet,
+а при наличии continuation добавляет recovered residual как attributed data,
+не accepted norms. У packet допускается только actual
+`writhelm-controller-<frame.controllerId>` key; никаких чужих instruction entries
+не удаляется. Explicit no-task deployment использует version 2 и
+`governingTaskJSON:null`.
+
+Новый installed test:
+`automaticControllerNoTaskContinuationPreservesProgressAcrossColdRestartWithoutPromptReplay`.
+Actual unmodified cached CLI 2.2.5 загружает main composition и production automatic
+enrollment/runtime/role gates. Fixture operator создаёт только canonical profile
+(не task/assignment/plan), явно устанавливает execution/context deployment.
+Профиль остаётся literal `unqualified`; operation safety в этом test задана
+явным synthetic NativeControllerRuntimeSafety fixture для current connected
+controllers. Это не implementation/qualification production controller-safety
+adapter. Provider — local deterministic loopback HTTP server, не реальная модель.
+
+Измеренная цепочка: один ordinary original prompt → один primary fixture response →
+explicit native compaction → один extraction fixture response → exact source
+retention + canonical version-2 continuation/progress → native replacement →
+stop native host/HTTP transport/APP → новое cold открытие APP/native/runtime →
+same exact canonical reference, packet и residual. Warm/cold report files
+**побайтово совпали**. Completed entry остаётся `reported`, remaining entry —
+`proposed`; нет fabricated acceptance/verification, task, executor или frontier.
+В canonical source project отсутствуют task-revision/assignment/plan records;
+other project и второй чат того же проекта сохраняют distinct bindings.
+До/после cold canonical basis одинаков; исходные owner bytes, HEAD и staged
+index сохранены. Cold phase запрещает/считает любой model request; marker
+отсутствует. Tool execution запрещён fixture boundary и не вызывался.
+
+Final result:
+`/tmp/opencode/import-001-git-recovery/automatic-client-3642790430369699428/controller-continuation-result.json`:
+`automaticController=true, noTask=true, originalPrompts=1,
+primaryProviderFixtureRequests=1, extractionFixtureRequests=1,
+providerFixtureRequests=2, effects=0, coldRestored=true`.
+Explicit compaction после завершённого native turn не обязана автоматически
+возобновлять первичный запрос. Новый prompt/synthetic continuation ради такого
+возобновления не добавлялся. Cold recovery измерена через actual persisted native
+compaction и production NativeControllerRestoration; дополнительный ordinary
+native context после cold этим campaign не запускался.
+
+Последние проверки:
+- TypeScript compilation exit 0.
+- Adapter primary/context/source/initial/launch batch:
+  **91 tests passed, 0 failures/cancelled/skipped, final rerun 12.513s**.
+  Новая real-custody/MOCK-authority regression проверяет exact chat isolation,
+  absent profile, foreign project, READ loss, held-consent refusal, packet policy
+  checks, planner/importer shared rendering и disposal всех references/hooks.
+- Installed combined batch — **BUILD SUCCESSFUL in 2m34s;
+  XML 5 tests, 0 failures/errors/skips, 137.246s**:
+  новый source no-task cold journey, прежний worker full-host cold compaction,
+  no-Git import + cold audit, automatic existing-project restart и registered
+  candidate-tool composition. Source no-task test time 15.739s.
+- После final source-rendering rechecks повторены adapter batch и новый installed
+  no-task journey: **BUILD SUCCESSFUL in 24s; XML 1 test, 0 failures/errors/skips,
+  17.433s**. Последний result:
+  `/tmp/opencode/import-001-git-recovery/automatic-client-2817802728275212632/controller-continuation-result.json`;
+  counters вновь primary=1/extraction=1/originalPrompt=1/effects=0,
+  warm/cold exact bytes совпали. MOCK restoration-cut regression отдельно проверяет,
+  что safety loss или смена runtime во время recovery не добавляют stale residual
+  в исходящий source context.
+- Installer/import/candidate probes используют тот же source prelude, а не
+  обходят его отдельным Promise-only wrapper.
+
+Failed probes сохранены: первая cold assertion сравнивала JObject identity
+вместо bytes (сами reports уже совпадали), затем маленький fixture context
+провоцировал auto compaction до первого primary provider dispatch. Fixture
+теперь явно задаёт 131072-token context и классифицирует/counts primary и
+extraction отдельно, а не угадывает по порядковому номеру HTTP call. Это не
+qualification native threshold accounting. Также обнаружен независимый
+importer cold-read/connection race: retained source read мог завершиться до
+passive runtime connection. Тест теперь ограниченно ожидает **измеренный**
+exact connected-controller set; утверждение не ослаблено до source-read success.
+
+IMPORT-001 остаётся **NOT_READY**: later-generation/rebind/cooperative-resume,
+полная production source/importer qualification, platform/abnormal/power-loss
+gates и смысловая приёмка ещё не завершены. Запрет live/paid моделей не считается
+блокером оставшейся реализации и model-free checks. Постоянный stand из
+checkpoint 48 остаётся отдельным frozen model-disabled snapshot; его private
+state/installation не переписывались этим source change.
+
+## Checkpoint 50 — successor-generation admission и cooperative-original recovery
+
+Продолжена implementation/model-free работа, не ожидая разрешения на реальную модель.
+Сняты frontend-only generation-0 ограничения, которых нет в canonical
+NativeInitialContext envelope contract:
+- NativeInitialStart сохраняет exact binding.key.generation как Int64 string;
+  assignment record CAS generation остаётся отдельным selector, не execution identity.
+- NativeInitialAdapter prepare/admission принимают только canonical decimal
+  `0..9223372036854775807`, затем проверяют exact retained receiver/binding/envelope/
+  profile/original witness. Old generation не используется вместо successor.
+- Worker-location resolver больше не отвергает generation 1 только за номер.
+  Actual registry credential/source identity и exact current binding/location
+  остаются обязательными. Не создаётся initial witness, новая credential или prompt.
+
+Resolver теперь использует те же ProtectedNativeBridge/ConnectedNativeAdapter,
+что source runtime. Protected recovery inventory отбирается по exact native
+session, assignment, execution generation и binding, не по timestamp/latest file.
+Для already-confirmed ACTIVE continuation требуется единственный current
+service-qualified original с complete packet и matched actual native
+input/retained observation. `restoreActive` восстанавливает только local gate;
+не вызывает synthetic/prompt/interrupt/permission mutation и не claim-ит dispatch.
+Ambiguous originals, revoked authority, changed packet и foreign binding held.
+
+Наличие current binding-only pause original без подходящего continuation proof
+также удерживает receiver: initial-start gate не становится обходом неизвестного
+cooperative delivery. Current rereads выполняются на native admission boundaries.
+Local runtime закрывается до disposal только принадлежащих ему hooks; обычное
+ConnectedNativeAdapter.close по-прежнему сохраняет fail-closed managed hooks.
+Замена local resolver не отзывает source/другой chat runtime. Model/reviewer/stage
+и continuation gates продолжают использовать существующие profile/owner-order/
+canonical safety checks. Backend ограничения foreign old-generation checkpoint
+и recursive memory disclosure не ослаблялись; controller-mediated handoff остаётся
+необходимым.
+
+Новый installed test:
+`installedNextGenerationCooperativeResumeRestoresExactBindingWithoutRepeatingPrompt`.
+Это **actual installed CLI 2.2.5 / synthetic canonical-frame fixture**, не real-H1
+rebind journey. Фактически выполнены generation-1 initial preparation → final
+permissions → один original normal prompt → deterministic pre-provider cut →
+actual interrupt(resume=false)+wait → exact cooperative witness admission →
+один service-shaped original synthetic continuation → current ACTIVE release →
+новый adapter восстанавливает exact native original без повторного ввода.
+Old-generation phase request и old-binding original отказаны.
+Полный источник evidence:
+`/tmp/opencode/import-001-git-recovery/installed-stage-initial-12765095453058733963/result.json`:
+`executionGeneration=1, cooperativePause=true, exactBindingRestored=true,
+oldGenerationHeld=true, oldBindingOriginalHeld=true, normalPrompts=1,
+originalSyntheticInputs=1, providerRequests=0, toolEffects=0,
+pauseDispatches=1, continuationDispatches=1, recoveryIssuedInput=false`.
+Это cooperative admission, не OS writer fencing или физическая completion proof.
+
+Новые/расширенные model-free regressions:
+- Real protected custody + actual HTTP credential registry с explicit MOCK service
+  authority: source controller и successor receiver с generation 1 восстанавливаются;
+  revoked generation-0 receiver отказывает; отсутствие protected initial/
+  continuation original оставляет действия held и даёт zero effects. Закрытие
+  resolver убирает все его registrations.
+- Driver сохраняет **9223372036854775807** без округления/замены на 0; negative,
+  fractional, overflow и object-as-number inputs отказывают до native command.
+- Initial generation-1 witness переживает adapter replacement и original retry,
+  cooperative resume требует текущий pause witness, normal prompt остаётся один.
+- Binding-scoped bridge inventory исключает prior-generation original, не меняя
+  retained bytes; READ withdrawal удерживает inventory. Binding pause original
+  без envelope явно отмечает connected hold, а не initial fallback.
+- Active continuation restore/refusal/repeat проверены без новых wake/interrupt/
+  packet writes; changed authority блокирует последующие tools.
+
+Финальные измерения:
+- TypeScript compilation exit 0.
+- Initial/connected/primary/credentials/launch/context-filter/context-source batch:
+  **110 tests passed, 0 failures/cancelled/skipped, 13.231s**.
+- Installed native batch: **BUILD SUCCESSFUL in 2m32s; XML 5 tests,
+  0 failures/errors/skips, 142.833s**. Новый generation-1 cooperative test,
+  прежний production worker full-host cold compaction, automatic controller
+  no-task cold continuation, no-Git import+cold audit и original generation-0
+  staged admission прошли вместе.
+- Core/H1 focused rebind invariants:
+  `WORK S15 source cut memory exact owned plan checkpoint freeze and later plan update`
+  и `realAtomicRecoveryRevokesScopeWithoutFreeingIsolatedClaimsOrEnablingHeldReplacement`:
+  **BUILD SUCCESSFUL in 11s; 2 tests, 0 failures/errors/skips**.
+  Подтверждены сохранение old-subject records/отказ old-generation result и запрет
+  rebind при одной лишь isolation без доказанной completion. Native observations
+  этих core fixtures не объявляются настоящим physical fence.
+
+IMPORT-001 остаётся **NOT_READY**. Связка **real H1 canonical rebind → new native
+receiver → current-generation checkpoint/manifest handoff → production
+worker-location cooperative resume → cold recovery** ещё не выполнена одним
+installed campaign. Отдельные core, real-custody registry, installed SDK и
+production generation-0 regressions не подменяют этот missing integration gate.
+In-flight/unknown successor delivery не получает автоматического takeover/retry.
+Полная platform/product acceptance, production controller-safety qualification
+и остальные ранее held gates остаются; live/paid calls не выполнялись.
+
+## Checkpoint 51 — canonical rebind → exact installed passive successor
+
+Продолжена реализация существующего explicit rebind/prepare протокола без нового
+wire operation, автоматического takeover или изменения canonical rebind reducer.
+NativePassiveWorkers различает fresh generation-0 workspace creation и successor:
+для successor нужны current service preparation context с checkpoint/recovery,
+retained preparation/proof непосредственно предыдущего поколения, тот же owned
+workspace/controller/host и новые execution/session identities. Worktree successor
+никогда не создаётся заново, не reset/clean-ится и не выбирается по suffix/latest.
+Actual native inventory и Git повторно подтверждают exact area и selected clean
+base; dirty/foreign/missing area остаётся held без изменения bytes.
+Только новый deny-all passive receiver получает свой original durable create.
+Lost reply reconciles exact receiver; исчезновение уже issued receiver не
+разрешает повторный create. Ни prompt, ни start/fencing/completion fact не возникают.
+
+NativePreparationFacts независимо сверяет successor proof с current canonical
+generation, predecessor checkpoint/recovery/binding/workspace и новыми native
+identities. Initial generation, metadata и delegation не hardcode-ятся как 0.
+SafeAccess/current dispatch, qualification и canonical completion prerequisite
+rebind не ослаблены. NativeWorkerContext/старые checkpoint disclosure gates,
+generation-0 result/stage producer ограничения пока не изменены.
+
+Новый real canonical/service + installed CLI 2.2.5 test:
+`canonicalRebindPreparesExactInstalledSuccessorWithoutRecreatingWorkspaceOrWakingModel`.
+Фактически выполнены production-routed original worker/первый canonical stage,
+checkpoint, actual native interrupt+wait, canonical stop/recovery/rebind,
+generation-1 passive preparation, fresh delegation/binding и cold store reopen.
+Native stop/completion/exclusion observations здесь явно **synthetic fixture
+qualification**, не physical fencing acceptance. Old credential отказан.
+Native worktree inventory до/после successor одинаков; exact worker area одна,
+predecessor history не изменилась, successor context/inbox пусты.
+Original first-generation prompt=1, stage effect=1, local fixture request=1;
+successor prompts=0, production fixture relays=0, controller enrollment attempts=0.
+Successor остаётся canonical `bound`, не объявлен ACTIVE/continued.
+Evidence example:
+`/tmp/opencode/import-001-git-recovery/passive-journey-6248278423110282271/installed/result.json`.
+
+Дополнительный actual H1/Git regression публикует source cut, unfinished
+checkpoint, stop/recovery/rebind и successor delegation/bind; rejects generation-0
+passive proof для successor и сохраняет predecessor checkpoint bytes/binding.
+External observation этого test остаётся MOCK. В legacy preparation test исправлена
+устаревшая проверка well-formed connection label как process-incarnation:
+RUN-07 разрешает historical label при exact binding; malformed label по-прежнему
+отказан, и оба случая теперь проверяются отдельно.
+
+Финальные измерения после всех source changes этого checkpoint:
+- TypeScript compilation exit 0.
+- Source adapter batch: **124 passed, 0 failed/cancelled/skipped, 12.783s**.
+- Core/H1/preparation batch: **6 passed, 0 failures/errors/skips;
+  BUILD SUCCESSFUL in 21s**.
+- Installed regression batch: **6 passed, 0 failures/errors/skips;
+  XML 202.847s, BUILD SUCCESSFUL in 3m28s**. Включены новый canonical successor
+  prepare, synthetic-frame generation-1 cooperative resume, production worker
+  full-host compaction/cold restore, automatic no-task controller continuation,
+  no-Git import+cold audit и generation-0 staged initial.
+- Отдельный exploratory all-adapter glob не является green campaign: 320 tests
+  прошли, три test modules не стартовали без их отдельных fixture env/retained
+  private host-route input. Попытка legacy subset с общим root также выявила
+  отсутствие подготовленных FIFO/permission fixture paths. Эти environment
+  failures не заменены skips и не включены в приведённый focused pass count.
+
+IMPORT-001 **NOT_READY**. Следующий integration gate: explicit controller-mediated
+successor handoff/current-generation checkpoint, ACTIVE successor, actual
+cooperative pause/resume и production worker-location cold restore в одном
+canonical installed journey. Автоматического раскрытия old worker memory или
+сфабрикованного current-generation checkpoint для прохождения gate не добавлено.
+Semantic, platform, production-safety и остальные held gates сохраняются.
+
+## Checkpoint 52 — exact-chat successor context, remaining stage и retained result
+
+Продолжена реализация и model-free integration, не остановлена на checkpoint 51.
+Installed successor handoff выявил настоящий location-collision: два native chats
+в одном rebound worktree пытались занять один context-runtime reference.
+Исправлено: reference key содержит installation/root, workRoot **и exact sessionID**.
+Context dispatcher выбирает runtime по session каждого event и повторно проверяет
+тот же runtime на async boundaries. Shared per-location infrastructure не является
+shared planner/coordinator. Закрытие одного resolver удаляет только его references.
+Real-custody/HTTP regression теперь держит old и new chat одного workRoot одновременно,
+проверяет distinct context references, отказ revoked old authority и scoped disposal.
+
+Новые canonical installed journeys:
+- `canonicalSuccessorRequiresExplicitNativeHandoffBeforeRestoringCurrentGenerationContext`:
+  actual canonical rebind и deny-all preparation; old checkpoint не выдаётся как
+  собственная память successor. После prepared ACTIVE initial original явный
+  controller-selected **fixture native input** несёт exact selected predecessor
+  checkpoint/plan/memory с атрибуцией и limits. Ordinary context до current handoff
+  held. Native source producer захватывает actual successor messages/packet, после
+  чего scoped worker commands публикуют current plan/view/source-cut/memory/checkpoint.
+  Completed stage и unfinished obligations сохраняются; old records не меняются.
+  Native host целиком останавливается и открывается заново; exact current checkpoint
+  и selected residual восстанавливаются без нового model request/prompt/effect.
+- `canonicalSuccessorAdvancesOnlyItsRemainingInstalledStageThroughProductionRetention`:
+  тот же путь, затем ровно оставшийся второй stage выполняется actual installed
+  worker tool через production registry/preflight. Native sources нового checkpoint
+  удерживают ранее выбранный handoff, не заменяя его лишь последней короткой заметкой.
+  Canonical result с exact final-stage checkpoint provenance публикуется от generation 1;
+  повтор original request возвращает тот же receipt. Cold store/native-host recovery
+  сохраняют оба stage results, exact result и residual. Assignment остаётся ACTIVE,
+  handoff unfinished; review/acceptance/resource release не сфабрикованы.
+
+Сняты remaining generation-0-only проверки в NativePassiveWorkers diff/stage-original,
+NativeResultRetention и backend NativeResultDiffTransportProof/NativeResultRetentionFacts/
+private retention-permit parsing. Вместо них проверяются canonical nonnegative Int64,
+exact current execution generation, execution/task/workspace/preparation и current
+scoped permit. Private permit malformed/negative/fractional/leading-zero/overflow
+inputs отказывает до эффектов; foreign generation/controller credential не разрешены.
+Effect qualification остаётся отдельным обязательным gate. Production RuntimeQualification
+не расширена автоматически на новые generation/platform profiles.
+
+Эти тесты **не** автоматически разрешают читать old worker memory: selected handoff —
+явное действие fixture-controller, actual input сохранён native и захвачен current
+source proof. Mechanical fixture extraction не доказывает полноту/правильность
+semantic selection произвольной production памяти. Completion/exclusion/safety и
+local model responses в campaign явно fixture-qualified, не physical fencing или
+real-provider qualification. Real/paid calls не выполнялись.
+
+Последние измерения:
+- TypeScript compilation exit 0; focused adapter batch **125 passed, 0 failures/
+  cancelled/skipped, 13.245s**, включая generation-1 diff/stage/retention originals,
+  no predecessor borrowing и malformed Int64 refusal.
+- Actual endpoint/preparation/core/H1 batch **14 passed, 0 failures/errors/skips;
+  BUILD SUCCESSFUL in 43s**.
+- Installed combined batch **8 passed, 0 failures/errors/skips; XML 444.976s,
+  BUILD SUCCESSFUL in 7m32s**: successor stage/result/cold recovery, successor handoff/
+  cold recovery, passive successor rebind, synthetic-frame cooperative generation 1,
+  original production compaction, source no-task continuation, no-Git complete import/
+  cold audit и original generation-0 staged admission.
+- Предыдущий combined run выявил test-budget race в no-Git campaign: в момент 10s
+  assertion full import ещё выполнялся, затем фактический result появился с
+  `completed=true`. У complete-import operation отдельный bounded 60s wait вместо
+  registry-enumeration 10s; assertions не удалены. Standalone rerun прошёл за 49s,
+  затем полный восьмитестовый batch прошёл. Это test wait, не product timeout takeover.
+- `git diff --check`: exit 0 перед последними documentation updates.
+
+Evidence последнего successor stage/result:
+`/tmp/opencode/import-001-git-recovery/passive-journey-2237602786892713440/installed/host-cold-result.json`:
+`executionGeneration=1, predecessorCredentialHeld=true, inheritedContextHeld=true,
+currentGenerationContextRestored=true, completedStagePreserved=true,
+successorPreparationWorktreeCount=1, explicitHandoffInputs=1,
+successorNormalPrompts=1, successorStageEffects=1, providerRequests=2,
+successorResultOriginalReplayed=true, hostColdContextRestored=true`.
+`wakes=1/stageCalls=1/completedStageIds=[first]` — pre-rebind original-worker
+observations; `successorPrompts=0` — passive-preparation observation **до** successor
+start, не итоговый prompt count. После start у successor ровно один normal prompt;
+handoff и remaining-stage notices — разные explicit fixture inputs, не retries.
+
+IMPORT-001 остаётся **NOT_READY**. Следующий незавершённый integration gate —
+canonical blocker/confirmation → actual cooperative pause/resume generation 1 →
+production worker-location restoration confirmed ACTIVE continuation original,
+после настоящего canonical rebind/current checkpoint. Сейчас real canonical
+rebind/handoff/stage/result/cold journey и synthetic-frame cooperative SDK journey
+измерены отдельно. Их нельзя объявлять одним пройденным full lifecycle.
+Остальные semantic/platform/abnormal/production-safety gates не сняты.
+
+## Checkpoint 53 — canonical successor blocker → cooperative resume → cold admission
+
+Следующий integration gate checkpoint 52 выполнен model-free на installed unchanged
+OpenCode 2.2.5, а не заменён отдельными mock witnesses:
+`canonicalSuccessorCooperativeContinuationColdRestoresExactOriginalWithoutDuplicatePromptOrStage`.
+Один journey проходит canonical rebind, explicit native handoff/current-generation
+checkpoint, remaining stage и result, затем current generation-1 condition,
+actual native cooperative pause, actual owned-file comparison, canonical evidence/
+designated-controller confirmation, ConnectedWorkEngine environment/delivery/resume
+publication, exact single native continuation original и full native-host cold restart.
+После restart production worker-location resolver восстанавливает confirmed ACTIVE
+original и успешно выполняет read-tool admission без нового prompt/stage/model request.
+
+Source NativeInitialAdapter этого fixture composition теперь получает реальные
+ConnectedNativeAdapter external-ownership/cooperative-witness/continued-packet
+callbacks, как production runtime; не создаётся bypass или synthetic phase permit.
+Read-only fixture preparation сверяет actual clean Git HEAD/tree/status exact owned
+worktree с retained checkpoint artifact, не reset/clean/write. OwnedCheckCustody
+фактически сравнивает объявленные counter bytes, связывает exact canonical evidence
+и заново наблюдает его перед confirmation. Evidence публикуется current worker
+credential через ordinary scoped source channel до pause; controller не выдаётся
+за worker/evidence author и не получает расширенную permission.
+
+Journey нашёл реальный H1 evidence-admission defect: allowed-source calculation
+пытался построить immutable WorkReference для mutable own plan tracker, выбрасывал
+IllegalArgumentException и превращал допустимую команду в UNAVAILABLE.
+H1JointReduction теперь не превращает mutable selector в immutable reference;
+сохраняет только собственные immutable records и explicit immutable links.
+Portable regression `ownMutableTrackerCannotBecomeAnImmutableEvidenceReferenceOrCrashEvidenceAdmission`
+проверяет разрешённый source, сохранение record и отказ foreign artifact.
+No source-scope widening или permissive exception fallback не добавлены.
+Временная class/stack-only диагностика удалена; GitCommandStore не изменён.
+
+Final measured campaign:
+- TypeScript build exit 0; focused adapter **125 passed, 0 failures/cancelled/skips,
+  13.294s**.
+- Expanded portable CORE/H1/task/stage/preparation/endpoint batch: **84 passed,
+  0 failures/errors/skips; BUILD SUCCESSFUL in 2m8s**. Первый expanded run имел
+  один filesystem failure: active fixture root исчез из generic JVM temp directory
+  (включая runtime-active), root cause внешнего удаления не установлен. Повтор с
+  explicit owned `/tmp/opencode/import-001-git-recovery/core-final-*` roots прошёл;
+  исчезновение directory не выдано за исправленный production recovery defect.
+- Installed combined batch: **9 passed, 0 failures/errors/skips; XML 557.923s,
+  BUILD SUCCESSFUL in 9m24s**. Включены новый canonical cooperative successor,
+  successor result/handoff/passive variants, synthetic-frame generation-1 SDK probe,
+  original worker compaction, automatic no-task controller continuation, complete
+  no-Git import+cold audit и original generation-0 staged initial.
+- Exact latest successor evidence:
+  `/tmp/opencode/import-001-git-recovery/passive-journey-13083394237310717113/installed/host-cold-result.json`:
+  `executionGeneration=1, predecessorCredentialHeld=true, inheritedContextHeld=true,
+  successorNormalPrompts=1, successorStageEffects=1, providerRequests=2,
+  successorResultOriginalReplayed=true, canonicalCooperativeResume=true,
+  continuedNativeOriginalCount=1, hostColdContextRestored=true`.
+  Old/preparation counters retain the separate scope described in checkpoint 52.
+
+Этот gate больше не считается missing canonical rebind/resume integration.
+IMPORT-001 всё ещё **NOT_READY**: actual native/Git/canonical lifecycle measured,
+но fixture safety/completion exclusion, mechanical handoff/response selection и
+один Linux profile не являются arbitrary semantic extraction, physical writer
+fencing, full production admission, platform/abnormal/power-loss qualification.
+Live/paid calls не выполнялись; постоянный manual stand не переписан.
+Продолжить parent IMPORT-001 acceptance-gap review и оставшуюся разрешённую
+implementation/model-free qualification, не останавливаясь на этом checkpoint.
+
+## D34 — Предложение: completion/exclusion через закрываемый контур effects
+
+### Последующая owner correction и аудит лишних gates
+
+Владелец уточнил границу ответственности: native agent lifecycle принадлежит
+harness; Writhelm проверяет свои canonical operations. Не добавлять собственное
+управление произвольными writers как prerequisite IMPORT-001. Автор признал
+ошибочным расширение import acceptance до физической остановки агента.
+Это отменяет использование D34 как плана реализации; ниже — история предложения.
+
+Focused audit накопленного diff (не полная независимая ревизия):
+
+- **Добавлено здесь:** NativeInitialAdapter.controllerAdmission отказывает при
+  любом `message.type=="shell"` во всей истории, даже без текущего effect.
+  Это постоянное ограничение controller continuation из-за прошлой shell записи,
+  обоснованное отсутствующим «shell fencing profile», а не canonical authority.
+  Existing unit case реально выполнен: 1 pass, 0 failures/skips; он именно
+  подтверждает наличие отказа, не правильность требования. Gate требует исправления.
+- **Добавлено здесь:** при inherited agent требуется одинаковая pinned model у
+  всех non-subagent candidates. Это проверка всех возможных agents вместо
+  фактически выбранного; иной неиспользуемый agent может блокировать continuation.
+  Требуется получение actual native selection, не blanket equality.
+- **Добавлено здесь:** полное JSON-сравнение native Session.Info до/после
+  admission включает monetary/usage/прочую не-authority metadata. Изменение DTO
+  может вызвать отказ без изменения rights/binding/profile. Требуется сравнение
+  только полей, необходимых для соответствующей операции.
+- **Не добавлено текущим diff:** WorkReduction completedAssignments guards
+  для same-workspace rebind/complete уже есть в HEAD. Ошибкой текущей работы
+  было превращение их в новый physical-fencing acceptance gate импорта.
+  Удалять их массовым откатом нельзя: отдельно согласовать модель native observation
+  с owner clarification, не снять service generation/authority checks.
+- Поиск `cgroup|Job Object|job.?object|systemd-run|killpg` в adapter src, server
+  main и native не нашёл реализаций. D34 был документационным предложением,
+  не установленным OS supervisor.
+- Import cleanup/Git resource locks относятся к destructive effect самого
+  сервиса: не удалять их как будто это контроль агента. Consent, exact-byte
+  checks, owned-only Git и original-command reconciliation сохраняют свой смысл.
+
+Первоначальный audit не менял код. По последующему прямому поручению владельца
+исправлены все три добавленных ограничения:
+shell history не блокирует controller admission; session model или actual
+native model.default проверяются как в ProjectPreparation, без перебора чужих
+agent models; Session.Info сравнивается только по admission identity/configuration,
+без cost/tokens/UI timestamps. OpenCode V2 agents documentation подтверждает,
+что выбор primary agent не меняет отдельно хранимую session model.
+
+Продолженный поиск выявил ещё один такой запрет: admission требовал terminal
+state каждого historical native tool. Этот lifecycle census также удалён:
+harness управляет исполнением, NativeContextSource независимо проверяет exact
+source-cut coverage и сохраняет pending native inputs. Admission не должен
+выводить права из завершённости native history. Тест дополнительно требует
+ноль history reads и ноль native mutations; foreign chat/role/epoch/model,
+changed required policy и closed adapter по-прежнему отказывают.
+Временный prototype wrapper controllerAdmission из installed fixture удалён.
+
+Измерения после последних изменений:
+- TypeScript compilation exit 0.
+- Adapter batch с initial/connected/passive/source/filter: **78 tests,
+  78 passed, 0 failures/cancelled/skips; 12.980s**.
+- Actual installed controller no-task continuation/compaction/full-host cold
+  recovery без prototype override: **BUILD SUCCESSFUL in 38s**.
+- git diff --check exit 0.
+
+Дальнейшая проверка добавленных gates отличает source-integrity/bounded-format
+checks от lifecycle control. Primary/reviewer write-policy и completion guards
+в основном predate этот diff; не удалены под видом отката новых ограничений.
+Отдельный кандидат для следующей проверки — initial admitPrompt теперь сверяет
+каждый prompt с единственным исходным launch envelope: надо различить защиту от
+повторного dispatch и запрет последующего допустимого ввода. Existing test
+отказывает unrelated prompt; этого недостаточно для вывода о допустимом follow-up.
+Проверка продолжена по поручению владельца: **дефект воспроизведён**.
+Новый regression с ordinary clarification после actual fixture launch упал
+в NativeInitialAdapter.checkPrompt (1 test, 1 failure). Исправление отделяет
+exact initial message ID/envelope от последующих native inputs. Follow-up
+проходит current ACTIVE/packet/gate authority; до original dispatch он не
+может заменить запуск. Повторное использование original message ID с другим
+body по-прежнему отказывает. Admission сам не делает prompt/model dispatch
+и не меняет canonical task/approval; revoked scope отказывает.
+
+Final TypeScript compilation exit 0; expanded adapter batch **79 passed,
+0 failures/cancelled/skips, 12.609s**. Installed initial/cold-restore и controller
+no-task cold continuation **2 passed, 0 failures/errors/skips, XML 20.751s;
+BUILD SUCCESSFUL in 26s**. Positive follow-up acceptance проверен adapter
+regression; installed batch проверяет сохранение launch/recovery, не выдаётся
+за отдельный installed follow-up campaign.
+
+Статус: **WITHDRAWN в части рекомендации OS containment как решения корректности**.
+Нижеследующий первоначальный текст оставлен как provenance, не активное предложение.
+Владелец потребовал проверять service-enforced authority на фактической границе
+записи, а не доказывать корректность внешним OS observation. OS-процессы могут
+быть implementation detail управления ресурсами, но не источник canonical rights.
+Владелец поручил подготовить
+дизайн; это не одобрение реализации или новая platform qualification.
+Нормативные входы: K-DISPATCH DP-03–07/10 и K-RUN RUN-02–04/07.
+
+### Проблема и граница
+
+Rebind переиспользует workspace. Ни canonical stopped, ни native interrupt/idle
+не доказывают отсутствия старого writer. Сейчас positive fact в successor
+journey synthetic, production producer отсутствует. Нужна не эвристика поиска
+PID, а замкнутый учёт всех разрешённых путей эффекта с возможностью прекратить
+их admission и доказать завершение уже допущенных действий.
+
+Гарантия относится к управляемому execution profile и его разрешённым effects,
+не к hostile same-user процессам, ручным редакторам и произвольным внешним
+системам. Изменённые посторонним процессом bytes всё равно блокируют reuse.
+Не вводить обещание OS security sandbox или абсолютного отсутствия чужих writers.
+Нельзя заявлять профиль управляемым, если у него есть обходящие контур effects.
+
+### Предлагаемая архитектура
+
+1. **Effect supervisor** — общий service/native port, не новый planner.
+   Subject: exact assignment/execution generation/binding/workspace/profile и
+   opaque protected logical fence generation. OS handles — только внутренние
+   средства адаптера; PID/boot/start time не входят в authority или wire identity.
+2. **Полный capability inventory до запуска.** Для каждого разрешённого
+   native tool/extension/shell route профиль определяет: read-only; bounded
+   synchronous writer; supervised process; external effect с собственным
+   reconciliation. Неизвестный route не допускается. Hook регистрации без
+   доказанной невозможности bypass не квалифицирует профиль.
+3. **Один admission interlock** для начала effect и закрытия контура. Сначала
+   durable intent с exact operation key, затем допуск, затем actual effect и
+   retained outcome. Не отдельный service round trip на каждый token/model call.
+   У admission/close есть одна измеренная linearization boundary: close либо
+   видит уже зарегистрированный effect, либо effect не может начаться.
+4. **Два вида drain.** In-process/native bounded writer должен иметь реальный
+   completion boundary, после которого не сохраняются file handles, queued writes
+   или фоновые actions. Shell/check/Git и descendants выполняются в owned process
+   domain: lifecycle adapter контролирует domain с момента создания, а не
+   обнаруживает потом дерево PID. Tool return не завершает domain с живыми детьми.
+5. **External effects не «убиваются» process termination.** Для сети/удалённых
+   jobs/общих сервисов нужен профильный capability/reconciliation adapter.
+   Неизвестный исход сохраняет effect и затронутые resource claims held.
+   Отсутствие такого adapter запрещает этот route в управляемом профиле, но не
+   выдаётся за поддержку обычного unrestricted shell.
+
+Предпочтение native API сохраняется: сначала проверить его реальные execution
+и completion boundaries. Если стандартный shell не предоставляет owned domain
+и drain semantics, его нельзя просто обернуть before/after hooks и объявить safe.
+Тогда необходим отдельный supervised tool runner, подключённый штатным plugin
+API, без OpenCode fork. Точная API-возможность замещения/закрытия всех shell
+routes — обязательный feasibility gate до implementation, не угаданная сигнатура.
+Если она отсутствует, implementation останавливается на новом решении владельца.
+
+### Протокол stop, completion и rebind
+
+1. Service публикует original stop intent под текущими правами, без release claims.
+2. Native supervisor durable-закрывает admission для exact execution; закрытие
+   монотонно, обычный reconnect не открывает его. Native interrupt запрашивается
+   как ускорение остановки, но его reply не является completion evidence.
+3. Drain всех зарегистрированных effects. Graceful completion допустим;
+   принудительное завершение owned process domain не откатывает уже сделанные
+   изменения и не разрешает ambiguous external effects.
+4. Supervisor выдаёт защищённый original certificate только при closed admission,
+   нулевых active/unknown writers и разрешённых external-effect outcomes.
+   Certificate связывает subject, stop intent, fence generation, profile inventory,
+   exact resolved effect frontier и область covered resources.
+   Успешная запись certificate сама по себе не заменяет actual drain.
+5. Service fact adapter читает original certificate через authenticated native
+   port **без callback в service policy под capture**. Он сверяет exact current
+   binding/intent/resources и актуальное закрытие контура. Native transport
+   digest — целостность запроса, не сам по себе доказательство writersFenced.
+6. Только этот adapter может добавить completedAssignments и confirmed stop
+   observation. Из stopped/report/receipt такие facts не выводятся.
+   `isolatedAssignments` — отдельный proof недоступности всех затронутых ресурсов;
+   этот дизайн не использует isolation как shortcut для same-workspace rebind.
+7. Rebind сохраняет существующие guards WorkReduction; после completion actual
+   Git/byte checks сверяют checkpoint и отсутствие чужих изменений. Новый
+   execution получает новый контур и generation; старый никогда не переоткрывается.
+   Completion не означает успешный результат, review, acceptance или integration.
+
+### Потери связи и восстановление
+
+- Потерян reply: читать тот же retained intent/certificate, не повторять effect.
+- Crash между intent/admission/effect/outcome: unresolved entry остаётся unknown.
+  Пустая восстановленная in-memory map не означает ноль writers.
+- Native-host crash не меняет canonical binding. Повторный native startup до
+  admission восстанавливает closed gate и effect frontier из protected custody.
+- OS adapter повторно устанавливает отсутствие способных писать участников
+  owned domain. Пока это невозможно — held; истечение времени не takeover.
+- Service crash после certificate до publication: original command retry и
+  текущая перепроверка certificate; не новый stop/fence generation.
+- Power loss и filesystems требуют своей fsync/recovery qualification. Journal,
+  который нельзя надёжно восстановить, не допускает conflicting reuse.
+
+### Платформы и порядок
+
+Общий codec/protocol/facts/state machine — portable. OS-specific ownership,
+launch/drain/recovery остаются за отдельным adapter.
+Порядок реализации: common protocol → Linux → Windows → macOS; это порядок
+работ, не изменение трёх целевых платформ.
+
+- Linux: кандидат — delegated cgroup v2/systemd user scope с контролем запуска
+  до execution и qualified descendant containment/drain. Недостаточно post-hoc
+  переместить уже работающий shell в группу. Нет delegation/доказанного
+  containment — явный unavailable, без sudo и fallback на process-group/PID scan.
+- Windows: кандидат — Job Object с launch suspended/assign-before-resume,
+  запретом breakaway и completion/drain observation; обязательно проверить
+  nested jobs, surviving descendants и controller death.
+- macOS: механизм пока **не выбран**. POSIX process group не принимается за
+  containment descendants. Нужен отдельно исследованный native механизм либо
+  отдельно одобренный isolated execution backend. Linux/Windows результаты
+  не квалифицируют macOS; VM не вводится неявно как обязательная зависимость.
+
+OS process domain покрывает процессы, но не автоматически filesystem/network
+capabilities. Feasibility проверяет реальные выходы из declared scope; обнаруженный
+bypass удерживает профиль, а не добавляется в список «известных ограничений»
+при сохранении положительного completion.
+
+### Проверки и критерий замены fixture
+
+Model-free acceptance, без paid/live calls:
+
+1. Native before/after admission race против close; queued tool после stop;
+   duplicate/lost stop reply; старый generation после successor/cold restart.
+2. Реальный delayed writer, background child и grandchild, переживающие tool
+   return/родителя: completion absent до actual drain. Проверить отсутствие
+   поздних изменений sentinel после positive certificate и conflicting reuse.
+3. Сбой на каждой durable boundary; cold reopen не очищает unknown effects.
+   Foreign/tampered/missing certificate, неправильный resource frontier и
+   disconnected native observer всегда held.
+4. Реальный Git writer/lock и неизвестный external outcome: claims не освобождаются.
+   Убийство owned domain не принимается за rollback или remote cancellation.
+5. Installed successor journey убирает synthetic stop/completedAssignments,
+   использует новый producer, выполняет rebind → remaining stage/result →
+   cooperative pause/resume → full-host cold restoration без duplicate prompt.
+6. Единый import consent → cleanup → planner → task/worker → result/cold journey.
+   Mechanical content fixtures остаются честно обозначенными; это не доказательство
+   универсальной семантической корректности импорта.
+7. Каждый OS adapter отдельно проходит actual descendant/crash/recovery checks.
+   Отсутствующий adapter — открытый product gate, не fixture true.
+
+### Отклонённые shortcuts и запрашиваемое решение
+
+Не подходят: native idle/interrupt как fence; permanent UNKNOWN вместо recovery;
+PID scanning/timeout takeover; новый workspace с забытыми shared resources;
+запуск всего controller host в уничтожаемом worker domain; unrestricted shell
+с декоративным ledger; OpenCode fork; автоматическая установка privileged services.
+
+**Рекомендация владельцу:** утвердить common effect-supervisor/closed-gate/drain
+protocol, обязательный native feasibility gate и указанный порядок OS adapters.
+Linux/Windows механизмы — кандидаты для проверки, не готовые гарантии.
+Выбор macOS execution mechanism остаётся отдельным решением по результату
+исследования. До одобрения D34 production код и действующие контракты не меняются.
+
+### D34 correction — измеренная граница отзыва
+
+Проверены H1Application.currentCommandScope/evaluate/execute, H1JointReduction и
+WorkReduction. Canonical work publication проходит current authority, exact
+assignment/generation и сериализованный service command path. Отзыв delegation
+должен исключать subsequent canonical publication независимо от продолжения
+старого native процесса; physical termination не является canonical authority.
+
+Усилен existing `passiveBindStartAndWorkerBodyUseActualAuthorityAndReducersWithoutIssuerCascade`:
+после actual RevokeDelegation отвергаются и повтор прежней команды, и новая
+requestKey с тем же revoked credential; bound state не меняется, claims остаются
+held. Focused run с AuthorityBindingTest/NativeRuntimeEndpointTest:
+**15 tests, 0 failures/errors/skips, XML 23.233s; BUILD SUCCESSFUL in 43s**.
+Это portable canonical-authority evidence, не installed stop или filesystem fence.
+
+Прямая запись native tool в worktree — другая effect boundary: она не проходит
+canonical bearer authentication. Нельзя заключать, что отзыв canonical ключа
+отозвал открытый file handle. Корректный дальнейший дизайн должен обеспечить
+service-controlled publication immutable result и непереиспользование доступной
+старому writer mutable area либо mediated write authority на самой границе
+изменения workspace. Прежняя рекомендация дописать OS completion certificate
+этого сама по себе не решает. Существующий same-workspace rebind guard не снят.
+
+## Checkpoint 55 — expanded Linux regression и обязательные native prerequisites
+
+### Продолжение — inherited source → task/input manifest → exact cold replay
+
+Installed Git-import journey теперь через actual registered `writhelm_prepare_task`
+создаёт executable task, applicability, verification plan и input manifest с
+`approvalRequestIds=[]`, exact `inheritedDecisionReferences=[imported target]`.
+Это explicit mechanical fixture source, не результат семантического понимания
+произвольного корпуса. Fixture owner answer явно задаёт worker implementation
+role и preparing/executing fixture task trigger; старый importer-only scope
+не выдан за разрешение другой роли. No-Git fixture сохраняет прежнюю область.
+
+Воспроизведён production defect: schema разрешала inherited-only подготовку,
+но ProjectPreparation.approved отвергал empty approval list до trace checking.
+Первый installed run реально FAILED с native runtime unavailable. Исправлена
+одна проверка списка: пустой список не запрещён; общая schema всё ещё требует
+approval либо непустые inherited refs, а каждый inherited ref проходит actual
+read_approval_trace и requireInheritedDecision. Новые owner approvals не созданы.
+
+Journey проверяет actual IMPORTED trace, import/source IDs/digest, exact range,
+сохранённый RULE_SCOPE answer, original target в task approvedDesign/criteria и
+mandatory input manifest. Retry использует тот же task intent; launchAuthorized
+остаётся false. Raw trace не подменён fixture status.
+
+Также обнаружено ограничение прежней cold-проверки: полноценный import audit
+ветвился только для noGit; Git case имел другой generic restart без повторного
+canonical imported read. Поэтому формулировка предыдущего подпункта о Git cold
+read была шире actual evidence. Теперь Git import идёт через тот же explicit
+resume branch: после полной остановки host повторяет canonical read и task
+preparation/replay с exact identities, исходник остаётся удалённым, .git сохранён.
+
+Final measured run: **2 installed tests, 0 failures/errors/skips, XML 47.589s;
+BUILD SUCCESSFUL in 1m2s**. ProjectPreparation adapter regressions **12 passed,
+0 failures/cancelled/skips**; TypeScript compilation exit 0.
+Actual Git cold result:
+`/tmp/opencode/import-001-git-recovery/owned-client-launch-9650968731663593729/check-discovery-result.json`
+содержит restoredImporter=true, plannerCanonicalKnowledgeRead=true,
+importedTask.observation=IMPORTED, exact task/manifest/source/scopeDecision IDs,
+launchAuthorized=false. Legacy field restoredImporter обозначает восстановление
+исходного чата; actual role уже planner и отдельно проверяется.
+Это не claim о worker result/cold resume; следующий незамкнутый стык —
+production dispatch/worker с этой самой импортированной task/manifest.
+
+### Продолжение — imported knowledge → production planner read → cold restart
+
+Расширены existing installed Git/no-Git import journeys. После cleanup и
+finalize_import тот же native chat получает planner role и вызывает настоящий
+`writhelm_knowledge_read` / read_revision по exact revision key/digest из retained
+source mapping. Read проверяет восстановленную wording, а не наличие файла или
+importer-only raw read. Cached importer tools после role transition остаются
+запрещены. После полного host restart planner повторяет canonical read; удалённый
+исходник отсутствует, retained original bytes остаются доступны для import audit.
+Оба результата явно содержат plannerCanonicalKnowledgeRead=true и проверяются JVM.
+
+Измеренный combined installed run: **2 tests, 0 failures/errors/skips,
+XML 73.742s; BUILD SUCCESSFUL in 1m30s**. Без live/paid model calls.
+Production code исправлений не потребовал: этот стык работает через существующий
+service boundary. Это проверка consumption после импорта, не claim о полном
+consent→task→worker→result journey или универсальной семантике extraction.
+Следующий ещё не соединённый стык — создание task/manifest из импортированного
+нормативного источника с его настоящим scope/provenance, без выдуманного approval.
+
+После checkpoint 54 добавлен installed Git import → cleanup → planner preparation →
+cold audit regression. Первый запуск обнаружил fixture-only null check-discovery
+result; после исправления fixture routing journey прошёл (BUILD SUCCESSFUL in 1m6s).
+Это mechanical import evidence, не arbitrary semantic extraction.
+
+Полный portable запуск выявил семь отказов. Устаревшие тестовые ожидания source-Git
+creation, ancestry-based merging независимых no-Git roots, executable-pin semantics
+исторического Git digest и model-2-only inventory обновлены под существующие
+контракты. Frozen model-2 vectors не изменены: четыре model-4 dispatch families
+проверяются отдельно, включая immutable/null-generation и operation-specific codes.
+Cleanup/storage отказы воспроизведены при campaign parent mode 0775; исправлены
+только права трёх собственных explicit campaign roots на 0700. Production custody
+checks не ослаблены. Native fence assertion теперь сохраняет actual refusal result.
+
+Повторный полный suite: **1698 tests, 0 failures/errors, 15 skips, XML 727.935s**.
+Пропуски не выданы за успех: затем cleanup campaign запущен с native driver и
+Electron prerequisites. Electron 44.9.1 загружен через shared SHA256 cache
+(`994bc3664cc3ac55b50c21a58d345cf8322003d37f5439a81801e3267e6145e2`),
+recipe-keyed install, `--version` реально вернул v44.9.1.
+Первый Gradle запуск с добавленным Electron ошибочно был UP-TO-DATE: optional GUI
+prerequisites отсутствовали в task inputs. Добавлены executable file/path inputs
+для WRITHELM_ELECTRON/WRITHELM_DESKTOP и external-trace selection.
+Реально повторённый campaign: **17 tests, 0 failures/errors/skips, XML 273.847s,
+BUILD SUCCESSFUL in 4m47s**, включая оба Electron owner transfer/cold-audit cases.
+
+Общий suite с этими prerequisites завершился: **1698 tests, 0 failures/errors,
+2 skips, XML 1241.426s; BUILD SUCCESSFUL in 20m47s**. Оба пропуска —
+LocalH1Setup preparation/approval drivers. Их отдельный запуск с prerequisites
+выявил устаревшие fixtures: preparation полагался на удалённый enrollment Git init,
+approval VM sandbox пытался CJS-require ESM-only SDK RPC export.
+Теперь preparation fixture явно создаёт собственный empty Git base, а approval
+sandbox получает imported RPC namespace как существующий GUI test sandbox.
+TypeScript build exit 0; оба journeys **2 tests, 0 failures/errors/skips,
+XML 12.376s; BUILD SUCCESSFUL in 19s**. Добавлены preparation driver/dependency
+Gradle inputs, чтобы включение prerequisite не переиспользовало skipped result.
+Полный suite со всеми четырьмя driver/GUI prerequisites завершился: **1698 tests,
+0 failures/errors/skips, XML 1213.025s; BUILD SUCCESSFUL in 20m25s**.
+
+### Production completion/exclusion trace — открытый implementation/design gate
+
+Следующее исследование проследило actual successor facts до источника:
+`NativeWorkerPreparationJourneyTest` добавляет stop observation с
+`writersFenced=true` и `completedAssignments` по canonical `state=="stopped"`.
+Это не current native evidence. В production `ConnectedRuntimeFacts` наблюдает
+prepare/start/cooperative pause/resume, но не производит completed/isolated sets.
+`HttpConnectedNativeControl.reconcilePause` возвращает null; комментарий прямо
+запрещает превращать interrupt receipt в writersFenced или освобождение claims.
+WorkReduction.rebind требует completedAssignments даже при isolation, поскольку
+переиспользует ту же workspace; простая замена на новую area здесь не эквивалентна.
+
+DP-05/06/07 (`docs/contracts/dispatch.md`) требуют доказанного завершения/fencing
+до конфликтующего reuse; idle, timeout и parent death недостаточны. Поэтому
+заменить fixture реальным существующим producer невозможно: producer отсутствует.
+Нужен отдельно одобренный native execution-profile mechanism containment/drain
+всех разрешённых writers (включая descendants и внешние effects) и current
+completion observation. Не реализовывать под видом wiring новый неподтверждённый
+fence, не ослаблять контракт до cooperative pause. Successor cold-resume fixture
+остаётся ограниченным evidence, не full production completion qualification.
+
+Дополнительный exploratory all-adapter запуск не green: 326 passes и три
+file-level prerequisite failures (legacy roots/private host-route fixture).
+После задания owned roots legacy native/retention запуск также выявил stale DOM
+language fixture и отсутствующие заранее подготовленные FIFO cases. Эти результаты
+не заменяют 127-test focused pass и не объявлены полным adapter-suite успехом.
+IMPORT-001 остаётся NOT_READY; никакие semantic/platform/physical-fencing gates
+этими regression результатами не повышены. Push и реальные model calls не выполнялись.
+
+## Checkpoint 54 — current production controller admission без fixture safety
+
+Продолжена parent implementation. SharedH1ControllerFacts теперь подключает
+profile-specific controller admission через существующий authenticated native
+peer, а не оставляет production controllerSafety навсегда unavailable.
+NativeControllerContext передаёт exact selected profile; legacy two-argument
+fixture safety сохраняет явную compatibility semantics, production без profile
+отказывает. Native private `controller-admission` возвращает только request digest/
+logical epoch, не source bodies, credentials или канонический grant.
+
+NativeInitialAdapter выполняет read-only observation exact bound own-controller
+chat, original protected execution deployment, current native model selection,
+primary deny-write permission suffix и configured foreground context policy.
+Parent/fork/revert, unknown/missing deployment/config, foreign epoch/chat/model,
+pending native tool и shell history удерживаются. Из native callback не вызывается
+service policy: current canonical authority/withdrawal/profile проверены сервисом
+до callback, а источник проверяет local protected binding и native facts.
+Нет permission write, prompt, model invocation, checkpoint/status promotion.
+
+Inherited native model не выбирается по удобному fallback. Explicit session model
+проверяется прямо; named agent наблюдается через native API; при unselected agent
+все eligible primary candidates должны разрешаться в exact profile pin, иначе held.
+Native catalog default читается через API только для реально наследующих candidates.
+Named-variant mismatch остаётся отказом. Повторные native identity/model/deployment
+reads закрывают известные changes во время observation; это cooperative snapshot
+boundary, не защита от hostile same-user external writer race.
+
+Installed `automaticControllerNoTaskContinuationPreservesProgressAcrossColdRestartWithoutPromptReplay`
+теперь использует **facts.options() production controller safety**, без прежней
+`NativeControllerRuntimeSafety { connectedControllers.contains(controller) }`.
+Actual primary/extraction/cold native journey прошёл; local provider responses
+остаются explicit deterministic fixture, profile literal `unqualified` не повышен.
+Unit regression проверяет current explicit/inherited model, ambiguous agent/default,
+pending/finished tool, unsupported shell, foreign chat/role/epoch, changed policy,
+closed adapter и zero mutations/service callbacks.
+
+Также удалён remaining generation-0 shortcut из ControllerPhaseAdmission retention:
+exact current successor проходит только собственный live phase observer/execution;
+old generation/execution и absent native observation отказывают. Canonical rebind
+regression выполняет actual current generation-1 transitions и отдельно проверяет
+этот production phase adapter с явно MOCK native observation.
+
+Измерением воспроизведён ещё один operational defect: worker admission отвергал
+valid native `cost=0.002`, пытаясь кодировать SDK money DTO canonical Int64 codec.
+Native before/after DTO comparison теперь сохраняет native JSON values; domain
+keys/generations/records по-прежнему проходят строгий lossless Int64 codec.
+Новый regression сначала реально упал в contextJSON/native admission, затем
+access/retention прошли с тем же единственным original prompt.
+
+Final checks:
+- TypeScript compilation exit 0.
+- Focused adapter batch **127 passed, 0 failures/cancelled/skips, 12.840s**.
+- Expanded portable batch **90 passed, 0 failures/errors/skips; XML 104.725s,
+  BUILD SUCCESSFUL in 1m50s**.
+- Installed combined batch **9 passed, 0 failures/errors/skips; XML 542.174s,
+  BUILD SUCCESSFUL in 9m7s**, включая production no-task controller gate и
+  полный canonical successor cooperative/cold journey.
+
+IMPORT-001 остаётся **NOT_READY**. Этот checkpoint закрывает отсутствие
+controller current-native admission implementation, но не arbitrary semantic
+extraction, real-provider execution, full GUI→import→task/worker acceptance,
+Windows/macOS adapters, abnormal/power-loss/cross-filesystem guarantees.
+Live/paid calls и owner consent на реальный корпус не выдуманы; постоянный stand
+не обновлялся. Следующий шаг — parent acceptance-gap review и дальнейшая
+разрешённая implementation/model-free работа.
+
+### Installed import → automatic dispatch → native read → result → cold resume (2026-12-01)
+
+Следующий Linux fixture использует production import/preparation/automatic frontier,
+inherited-only task/input manifest, prepare-before-launch и canonical ACTIVE.
+Owner selection в этом сценарии явно test-only; local HTTP SSE provider выдаёт
+детерминированный native `read` и затем ответ, без live/paid модели. Result сохраняет
+неизменённый Git snapshot, без утверждения semantic implementation/criteria completion.
+Cold restore проверяет exact task/assignment/binding/session/workspace и original
+result receipt `match`. Отдельный явный follow-up после restart выполняет второй read;
+это не автоматический replay первоначального prompt.
+
+Исправлены actual retained-source observation до reservation, сравнение immutable
+resource identity вместо изменяемого claim CAS, original reservation selectors при
+planned-driver restore, service-capture reentry через identity/status и cross-location
+native session reads. Initial-release intent не выдаётся за уже применённые permissions:
+read-only pre-dispatch access recapture допускается, execution/retention и unknown
+permission-update nonretry остаются закрытыми. Follow-up не сравнивается с первоначальным
+launch envelope, но exact original-message checks и current authority сохраняются.
+Исторические shell/tool census, unused-agent equality и полный Session.Info equality
+не являются current service admission prerequisites.
+
+Диагностические `.trace` внутри custody оказались ошибкой диагностики: closed inventory
+отказывает неизвестным именам. Эти runs не устанавливают production deadlock.
+Временная instrumentation удалена; inventory validation не ослаблена. Следующий
+измеренный run показал, что 20-second fixture response window истекало вскоре после
+реального tool admission; окно увеличено до 60 секунд. Затем initial native read/result
+прошли, но cold task preparation получила явный RATE_LIMIT. Preparation commands теперь
+используют existing bounded exact-request `sendContext`, сохраняя первоначальные bytes/key.
+
+Измерено после исправлений:
+- TypeScript compilation exit 0.
+- Focused adapter batch: **76 passed, 0 failed/cancelled/skipped**, final rerun 12.520s,
+  включая added same-/cross-location receiver и controller read regression.
+  Первое invocation без обязательного WRITHELM_NATIVE_TEST_ROOT отказало fixture setup;
+  приведённый успешный run выполнен с durable campaign root.
+- Additional context-source/filter, primary и connected-native batch:
+  **67 passed, 0 failed/cancelled/skipped**, 8.440s. `git diff --check` exit 0.
+- Installed full journey: **BUILD SUCCESSFUL in 2m5s**, один test.
+  Durable root: `owned-client-launch-14802392228211841770` в private
+  `import-001-dispatch-qualification` campaign. `provider-counts.json`:
+  beforeCold=2, afterCold=4, explicitResumeRequests=2. Это ровно initial read/answer
+  и explicit cold follow-up read/answer, не повтор первоначального запуска.
+- Expanded portable regressions: **85 tests, 0 failures/errors/skips**, XML 103.396s,
+  BUILD SUCCESSFUL in 1m49s. XML сохранены в private campaign
+  `evidence/revision-99-portable`.
+- Первый combined installed batch: **5 tests, 1 failure**, 3m17s. Четыре existing
+  journeys прошли; full fixture parent cold deadline 40s истёк раньше нового
+  60s inner response window, без retained result. Full fixture parent deadline
+  согласован с initial full flow (120s).
+- Повторный combined installed batch: **5 tests, 0 failures/errors/skips**,
+  XML 231.163s, BUILD SUCCESSFUL in 4m15s. XML сохранены в private campaign
+  `evidence/revision-99-installed`. Full fixture root:
+  `owned-client-launch-18203923665346331706`; provider counts снова 2→4,
+  explicitResumeRequests=2. Пройдены full import/automatic dispatch/result/cold
+  resume, Git inherited-task preparation, no-Git cleanup/cold audit, no-task
+  controller continuation и next-generation cooperative resume.
+
+Работа не интегрирована, не закоммичена и не отправлена push. Frozen manual stand
+не обновлён. IMPORT-001 остаётся **NOT_READY**: Linux fixture не квалифицирует
+универсальную семантическую реконструкцию, full GUI journey, abnormal recovery либо
+Windows/macOS product adapters.
+
+### Продолжение: original-command retry regression и полный portable run
+
+В `project-preparation.test.ts` добавлены проверки actual public `prepare()`:
+RATE_LIMIT → success отправляет ровно два одинаковых command payload с одним
+retained requestKey; activity получает только исходную operation. Исчерпание
+трёх попыток остаётся held; последующее обращение использует те же bytes/key
+(шесть отправок, одна identity), не выдаёт launch/result. Это MOCK service
+response с настоящим protected custody и Git fixture, не installed execution.
+
+Измерено: TypeScript compilation exit 0; project-preparation suite **14 tests,
+14 passed, 0 failures/cancelled/skips**, 6.449s. Ранее пройденные installed five-test
+и portable 85-test batches не выдаются за новый full-suite результат.
+
+Полный `gradlew test --offline` запущен для текущего production diff. Первое
+invocation прервано лимитом harness shell 120s (exit 143), не test failure и
+не pass. Повторное invocation с timeout 3600s завершилось:
+**BUILD SUCCESSFUL in 13m5s; 1700 tests, 1685 passed, 0 failures/errors,
+15 skipped; XML 780.754s**. XML проверены и сохранены в private campaign
+`evidence/revision-100-full-portable`.
+Пропуски перечислены по XML: 13 H1ImportCleanupPlansTest conditional
+native/Electron journeys и 2 LocalH1SetupTest installed service/panel journeys.
+Это не подтверждение выполнения skipped checks и не замена отдельного
+installed five-test результата. Прежние 1698 успешных tests относятся к
+более раннему коду.
+
+Повторный `H1ImportCleanupPlansTest` с explicit compiled native driver:
+**17 tests, 15 passed, 0 failures/errors, 2 skipped; XML 181.107s,
+BUILD SUCCESSFUL in 3m9s**. XML сохранены в private campaign
+`evidence/revision-100-native-cleanup`. Пройдены в том числе original Git recovery,
+pending intents, native/publisher restart и owner handoff; два skipped — только
+Electron panel и distinct Electron chats. Найден existing cached Electron;
+его executable bit и доступность DISPLAY проверены. Эти два GUI tests запущены
+отдельно с explicit WRITHELM_ELECTRON: **2 tests, 2 failures**, BUILD FAILED
+in 7s. Оба отказали до GUI assertions: Electron SIGTRAP,
+`The SUID sandbox helper binary was found, but is not configured correctly`.
+Это actual runtime prerequisite failure, не доказательство product regression
+и не pass. XML сохранены в private campaign
+`evidence/revision-100-electron-start-failure`.
+Sandbox не отключён, cache permissions/system configuration не изменены.
+Для продолжения этих GUI checks нужен designated sandbox-capable Electron
+runtime либо owner-provided корректно установленная sandbox environment.
+
+Read-only sandbox diagnosis (2026-12-01): cached `chrome-sandbox` принадлежит
+uid=1000, mode=0755; setuid route недоступен. Kernel userns включены
+(`unprivileged_userns_clone=1`, `max_user_namespaces=107992`), но
+`apparmor_restrict_unprivileged_userns=1`; actual
+`unshare --user --map-root-user true` завершился exit=1, uid_map EPERM.
+Текущий process profile unconfined, NoNewPrivs=0, Seccomp=0, CapEff=0.
+Existing `/etc/apparmor.d/ai.opencode` разрешает userns только exact
+`/opt/OpenCode/ai.opencode`, не cached test Electron. Присваивать этот чужой
+profile тестам или отключать Chromium sandbox/global AppArmor restriction нельзя.
+`/usr/sbin/apparmor_parser` доступен. Минимальное необходимое owner system action:
+отдельный exact-path AppArmor userns profile для cached test Electron, по той же
+локальной policy форме; это не root/setuid изменение user-writable cache.
+Изменение не выполнено агентом. Этот AppArmor вариант не принят владельцем
+и не является требованием продукта или обязательным следующим шагом.
+
+Владелец запретил использовать установленный рабочий OpenCode: только отдельная
+тестовая установка со своими runtime/config/data. Предложение использовать
+системный Desktop снято; он не запускался для этих tests и не изменялся.
+Проверен альтернативный штатный unprivileged launcher:
+`bwrap --unshare-user --ro-bind / / --proc /proc --dev /dev /usr/bin/true`
+завершился exit=1, `setting up uid map: Permission denied`.
+Ни Chromium sandbox, ни OS restrictions не отключались. Продолжение GUI checks
+требует предоставленной/установленной администратором отдельной sandbox-capable
+Electron installation (например, обычный root-owned runtime с корректным
+setuid helper вне user-writable cache). Агент не уполномочен выполнять это
+системное изменение. После предоставления executable path повторить ровно
+два GUI tests с private roots, не используя рабочий OpenCode.
+
+## Принятый владельцем критерий закрытия: отдельный рабочий Linux-стенд
+
+Владелец задал активную цель: актуальная отдельная постоянная Linux installation
+с собственными runtime/config/data/project и sandboxed GUI; полный настоящий
+import-with-consent → discovery → reconstruction/questions/scope/mixed fragments →
+accounting/reconciliation → consented owned-only cleanup/Git checkpoint →
+same-chat planner canonical read, включая interruption/cold restoration.
+Происхождение, точные bytes, unresolved outcomes, service authority/generation и
+original-command identity сохраняются. Consent/answers/approvals не фабрикуются.
+Не выдавать deterministic fixture за работающего semantic importer.
+
+Общий production completion/rebind обычных работников, физическое fencing
+произвольных агентов и полная Windows/macOS qualification НЕ блокируют передачу
+этого Linux-стенда. Они остаются отдельными работами/ограничениями продукта.
+Полное итоговое независимое review назначается после завершения связного
+кандидата. IMPORT-001-REVIEW-01-v1 отозван владельцем как преждевременное
+частичное review; worker подтвердил остановку. Оно не является acceptance evidence.
+Рабочую системную OpenCode installation пользователя использовать/изменять запрещено.
+
+Текущий frozen stand checkpoint 48 model-disabled и этой цели не удовлетворяет.
+Read-only проверка доступных local inference prerequisites: `ollama`,
+`llama-server`, `vllm`, `lmstudio`, `lms` отсутствуют в PATH; стандартные
+`~/.ollama/models`, `~/.cache/huggingface/hub`, `~/.cache/lm-studio/models`
+отсутствуют. Это не доказательство отсутствия любого remote/local endpoint;
+назначенный настоящий provider/model и разрешение на его вызовы пока не получены.
+Рабочие credentials/config пользователя не копировались, secret values не читались.
+Standalone sandbox prerequisite остаётся отдельно измеренным системным блокером.
+
+### Актуальная отдельная installation подготовлена, без model-disabled guard
+
+Создан private installer `.private/prepare-import-live-stand.py`, не меняющий
+старый frozen manual stand или рабочую установку OpenCode. Новая recipe-keyed
+installation `d12cd592510e5761ae4872c42a093011dabf3b50d80c1507c38e1df12a0289ad`
+содержит текущие service/plugin/GUI artifacts; dependencies и pinned CLI
+переиспользуются из существующего cache. Own config содержит только production
+plugin и required policy: ни no-inference guard, ни provider fixture, ни credentials.
+Собственные HOME/XDG config/data/state/cache/runtime заданы в launcher через
+`env -i`, поэтому inherited API-key environment не переносится.
+
+Permanent root: `import-001-live-d12cd592510e` под private writhelm-stands;
+демонстрационные проекты вынесены в sibling `import-001-live-projects-d12cd592510e`
+(`git`, `no-git`), за пределы service private root. В них только authored source,
+SOP candidate и mixed document с Unicode/CRLF; бинарные unrelated bytes отдельно.
+Git fixture явно инициализирован только в owned `git` project; `no-git` не тронут Git.
+Никакого import consent, scope answer, reconstruction или cleanup ещё не выполнено.
+
+Измерено:
+- GUI build `vite build --configLoader native` с сохранённым build-guard:
+  55 modules, 1,436.29 kB, success 726ms. Первая invocation без native config
+  loader отказала `UNREVIEWED_BUILD_SUBPROCESS`; guard не снимался.
+- `gradlew installDist --offline`: BUILD SUCCESSFUL in 5s.
+- Private installer выполнен успешно. SHA256 **132 artifact files** совпали
+  с frozen recipe inputs; оба shell launcher прошли `sh -n`, mode=0700.
+- Проверены isolated source roots, отсутствие no-inference/provider fixture,
+  отсутствие `.git` в no-git source, clean Git fixture и exact unrelated bytes.
+- Повторная preparation использовала ту же installation: **134 cached files
+  unchanged size/mtime**, reusedWithoutCopyOrReinstall=true.
+
+Команда открытия CLI: новый stand `open-project [project-directory]`;
+отдельная `stop-service` адресует только этот private installation profile.
+Это подготовленный launcher, не измеренный GUI launch и не end-to-end acceptance.
+`preparation-verification.json` сохранён внутри нового stand.
+modelCallsPerformed=0, providerConfigured=false, GUIStarted=false, productReady=false.
+
+Оставшиеся требования запуска не скрыты: авторизация выбранного настоящего
+provider/model должна находиться только в новой private installation и разрешать
+вызовы в явном бюджете; чтение/копирование рабочих credentials не выполнялось.
+Отдельному GUI runtime требуется functioning Linux sandbox без `--no-sandbox`,
+без глобального ослабления OS policy и без использования рабочего Desktop.
+Его sandboxed запуск, semantic journey, итоговое review и интеграция ещё не выполнены.
+
+### Новый stand: actual control-plane и cold restart
+
+Private `.private/probe-import-live-stand.py` выполнен на новой installation.
+Production protected lifecycle service действительно запущен; authenticated native
+ClientAdmission.createController и retained enrollment выполнены для обоих owned
+projects, без prompt/consent/model dispatch. После normal installation-scoped
+`stop-service` readiness/native registration исчезли; service/native host запущены
+снова и обе observations совпали с первоначальными.
+
+Измеренный результат, exit=0:
+`serviceReady=true, normalStopAndColdRestart=true`;
+два разных project/controller/chat/import, каждый
+`role=awaiting-consent, phase=AWAITING_CONSENT, version=0, generation=0,
+nativeMessages=0, modelPromptSentByProbe=false, sourceUnchanged=true`.
+No-Git project остался без `.git`; Git project сохранил наличие Git.
+Same session/project/controller/import identities сохранены после cold restart.
+Полный private report: `measured-control-plane.json` внутри
+`import-001-live-d12cd592510e`. Service оставлен доступным; управляется только
+собственной `stop-service`, не рабочей installation пользователя.
+
+Это actual new-stand startup/recovery, не только shell syntax check.
+`providerConfigured=false, GUIStarted=false, productReady=false`: настоящий
+semantic import, sandboxed GUI, согласие/ответы владельца, итоговое независимое
+review и integration пока не подтверждены. External prerequisites не изменились:
+отдельный sandbox-capable GUI runtime и авторизация назначенной настоящей модели
+в private installation с разрешёнными calls; рабочие credentials не копировались.
+
+### Конкретный separate Desktop launcher и точное внешнее действие
+
+Official immutable GitHub release v2.2.5 прочитан; Linux amd64 DEB digest:
+`c827e714220de744c829fdea55540ed814b1372061e7a905fde0978f9f819de8`.
+Пакет получен через private artifact cache, hash совпал; dpkg metadata:
+Package=opencode, Version=2.2.5, Architecture=amd64.
+Private recipe-keyed extraction:
+`86854675d2d5942b75661333964d6c42ccc2e14201a930aca9bead618b0e08f7`.
+Это отдельный официальный Desktop, не рабочий `/opt/OpenCode` и не generic
+Electron fixture. Пакет не установлен в system package database.
+
+Новый stand `open-gui` задаёт свои HOME/XDG/client.db/desktop-electron и
+WRITHELM_PRIMARY_ROOT, очищает inherited environment и не имеет system-app
+fallback. Actual launch выполнен: exit=-5 (SIGTRAP), до GUI readiness,
+`SUID sandbox helper ... is not configured correctly`. `--no-sandbox` не передавался.
+Private evidence: `desktop-startup-result.json`, `desktop-startup.log` внутри stand.
+
+Подготовлено точное отдельное owner/admin действие:
+`sudo sh .private/install-import-test-desktop-root.sh`.
+Script проверяет digest/version/arch, отказывает существующему destination,
+извлекает DEB только в `/opt/writhelm-import-001-desktop-2.2.5`, устанавливает
+root ownership и штатный setuid helper. Рабочий `/opt/OpenCode` и user cache
+не меняются; package maintainer scripts/registration не запускаются.
+`sh -n` script и compile launcher прошли; admin script НЕ выполнен.
+Launcher уже умеет выбрать только этот designated root-owned runtime при его
+появлении, проверяя root-owned/non-writable ancestry. Его фактический sandboxed
+GUI launch остаётся непроверенным до внешнего действия.
+
+Provider setup сверено с official V2 providers docs: `/connect`, затем `/models`
+в отдельном stand, а не копирование рабочих credentials. Это интерактивная
+авторизация владельца и выбор разрешённой модели; provider calls не выполнялись.
+
+### Исследование отличия от прежнего separate Desktop запуска
+
+По указанию владельца повторное разрешение на separate launch не требуется;
+system-change script из revision 104 не выполняется автоматически.
+Сверены checkpoint 24 и текущий immutable package: version и digest одинаковы.
+Старые desktop driver configs не найдены в сохранившихся `/tmp/opencode`,
+original private checkout и durable stands; точный прежний способ запуска по ним
+восстановить невозможно. Поэтому причина отличия не установлена и не должна
+объявляться доказанным изменением OS policy.
+
+Текущая actual tool ancestry: python → bash → opencode-pty → user systemd →
+system systemd, все наблюдённые AppArmor labels `unconfined`; NoNewPrivs=0,
+Seccomp=0 на probe process. Это current observation, не evidence прошлой ancestry.
+
+Проверена новая непривилегированная альтернатива, не использующая рабочий Desktop:
+existing Flatpak org.freedesktop.Platform/25.08. Private build directory
+`desktop-flatpak` внутри нового stand создан без download/install в user/system
+Flatpak registry. `flatpak build --runtime ... /usr/bin/true` exit=0.
+Однако actual nested Chromium prerequisite
+`unshare --user --map-root-user /usr/bin/true` внутри этого runtime отказал
+exit=1, `Operation not permitted`, также с `--allow=devel`.
+Внутри outer sandbox observed label `flatpak (unconfined)`, NoNewPrivs=1,
+Seccomp=2. Это доказывает working outer Flatpak sandbox, но не working
+Chromium sandbox; GUI не объявлен запущенным. Никакие seccomp/Chromium/global
+AppArmor protections не отключались, чужой app profile не присваивался.
+
+### Дополнительная целевая native версия 2.4.2
+
+Владелец явно потребовал поддержать 2.4.2, не ограничивать stand старой 2.2.5.
+Это разрешённое расширение native compatibility; несовпадение version literal
+само по себе не доказывает несовместимость API. Сохранять существующую 2.2.5
+regression и проверять 2.4.2, не разрешать произвольную неизвестную версию.
+System Flathub app `ai.opencode.opencode` пока не установлен (actual
+`flatpak info --system` exit=1); latest manifest использует Desktop 2.4.2,
+org.freedesktop.Platform 26.08 и штатный `zypak-wrapper.sh`.
+Будущий отдельный launcher/desktop entry называется OpenCode Dev.
+
+Для проверки получены official npm `@opencode/client@2.4.2` и
+`@opencode/plugin@2.4.2`, registry SHA512 integrity совпала; archives 135677
+и 102687 bytes, сохранены только private в `.private/opencode-242-api`.
+Сравнение declarations с используемыми 2.2.5: client 27 identical/8 changed,
+plugin 61 identical/21 changed; новых declaration file paths нет.
+Это измерение размера API delta, не доказательство runtime compatibility.
+Найдены exact-2.2.5 gates в adapter credential/admission/discovery и service
+host observations; их нельзя просто удалить без проверки actual 2.4.2 API,
+dynamic version binding и installed execution. Production code пока не менялся.
+
+### Flatpak 2.4.2 установлен владельцем; отдельный GUI фактически открыт
+
+`flatpak info --system ai.opencode.opencode` подтвердил 2.4.2/stable/x86_64,
+commit be3e8aed8c357fbc85004de2f6176c323428669f71d54758a76da6b297a76153,
+runtime org.freedesktop.Platform 26.08. Используется штатный Flathub/Zypak,
+без root запуска GUI, без новой AppArmor policy и без setuid-install script.
+Следовательно, вывод о необходимости отдельного root sandbox helper для стенда
+был преждевременным: system Flatpak installation сняла этот путь блокировки.
+
+Private launcher `.private/launch-opencode-dev.py` изолирует HOME/XDG/test-root,
+ограничивает filesystem grants собственным GUI root, очищает inherited API-key
+environment. Фактически выявлены и устранены два иных launch prerequisites:
+1. Tool daemon передавал XAUTHORITY с уже отсутствующим filename. Найден единственный
+   текущий owner-only Mutter Xauthority; `xdpyinfo` с ним exit=0. Cookie не печатался.
+2. Bundled native service 2.4.2 использовал default port 49374, занятый чужим
+   сервисом. Через bundled CLI `service set port` настроен свободный 55431
+   только в private config; существующий сервис не останавливался/не менялся.
+
+Новый GUI root: `import-001-live-d12cd592510e/gui-242-probe`.
+Actual authenticated GET /api/info: version=2.4.2,
+privateServiceOrigin=http://127.0.0.1:55431. X11 window измерено и снято отдельно:
+WM_CLASS=ai.opencode.opencode, title=OpenCode; PNG проверен чтением — native
+session UI с пустым composer и private default project. Zypak renderer observation
+содержит --enable-sandbox. Это действительный sandboxed Flatpak GUI launch,
+а не успех nested-unshare probe или только process-alive assertion.
+CDP endpoint не стал доступен; GUI успех установлен независимо через X11 window,
+снимок и actual private service /api/info. Earlier debug-page timeout не pass.
+
+Private evidence внутри GUI root: `gui-service-verification.json`,
+`window-verification.json`, `opencode-dev-window.png`, startup logs.
+User launch entry `dev.writhelm.OpenCodeDev.desktop`: Name=OpenCode Dev,
+separate `open-opencode-dev` wrapper. `desktop-file-validate` и `sh -n` exit=0.
+Window title пока upstream OpenCode; distinct name относится к launcher entry.
+Working OpenCode installation/config/data не использовались/не менялись.
+
+GUI оставлен открытым. WrithelmConnected=false, provider calls не выполнялись;
+полная 2.4.2 adapter compatibility и semantic IMPORT-001 journey ещё не проверены.
+
+### 2.4.2 adapter/service implementation candidate
+
+Explicit native version gates server/GUI/TUI/admission/context paths расширены
+только до exact allowlist 2.2.5/2.4.2; соседние/unknown versions не разрешены.
+Service.discover использует actual ctx.app.version, а не literal 2.2.5.
+Native private transport получает actual host version от runtime и сообщает её
+в authenticated host-capabilities, не выдаёт 2.4.2 за 2.2.5.
+Service host observation принимает только известную actual version и сохраняет
+её в ObservedNativeProcess; explicit expected version при наличии также сверяется.
+Runtime configuration берёт версию из защищённой native registration, сохраняя
+существующие binding/authority/qualification checks.
+
+Установленный bundled CLI проверен непосредственно: `opencode v2.4.2`,
+SHA256 `523b1502d1d556998b0904235cef65eb1d8cf8362b4e2faa7ae7a170c9a44cd4`.
+Installer CLI digest allowlist дополнен только этим exact executable digest;
+старый 2.2.5 digest сохранён, произвольный native binary не допускается.
+Private stand preparation теперь принимает explicit native CLI и включает
+его digest/version в recipe. Ранее frozen installations не изменяются.
+
+Измерено:
+- TypeScript compilation exit=0; GUI bundle build 55 modules, success 768ms.
+- Adapter initial/primary/credentials/context/connected batch:
+  **111 pass, 0 failed/cancelled/skipped**, 13.277s.
+  Включены actual private HTTP host-capabilities 2.2.5/2.4.2 с exact response
+  version, отказ missing proof, unknown-version refusal и MOCK 2.4.2 initial
+  prepare/start/cold/revocation without duplicate prompt.
+- Focused portable service batch: **25 tests, 23 pass, 0 failures/errors,
+  2 conditional installed skips**, BUILD SUCCESSFUL in 1m5s. XML retained
+  under private `import-001-242-qualification/evidence/version-admission-portable`.
+- Первые installed 2.4.2 smoke invocations отказали до native startup:
+  созданный campaign ancestor имел mode=0775 (исправлен только собственный новый
+  root до 0700), затем выявлен прежний exact-2.2.5 CLI digest guard (исправлен
+  allowlist выше). Эти invocations не являются runtime pass.
+- Новый installed Git/no-Git import→planner/cold batch с actual 2.4.2 CLI
+  выполняется после исправлений; результат ещё ожидается.
+
+Это реализуемая compatibility candidate, не готовность всего 2.4.2 IMPORT-001:
+production-connected Flatpak GUI, настоящий provider/semantic import и итоговое
+review/integration ещё не установлены. Отдельный GUI probe продолжает работать
+без Writhelm, исходный постоянный stand остаётся прежним.
+
+### Actual 2.4.2 startup: оставшаяся SDK/runtime несовместимость
+
+Installed Git/no-Git batch после исправления installer admission:
+**2 tests, 2 failures**, BUILD FAILED in 1m42s, до connected-controller enrollment.
+Это actual compatibility failure, не success по 111 unit tests.
+Focused diagnostic no-Git run также failed. Fixture marker установил
+`primary-setup-complete, nativeVersion=2.4.2`; governor trace вне custody
+показывает registered/session-stream-started, но не получает session.created.
+Production gate не ослаблялся. Дополнительно отдельный 2.4.2 debug stand
+`import-001-live-eee13ace8041` реально запущен: plugin list показывает
+writhelm-opencode active, но actual ClientAdmission.createController отвечает
+rpc.unavailable. Следовательно, это не только ожидание REST-event в fixture.
+Root cause пока не установлен; отсутствие callbacks/RPC не заменять fake readiness.
+Private XML/phase/trace retained:
+`import-001-242-qualification/evidence/sdk225-on-native242-startup-held`.
+
+Проверены package primary sources: SDK/plugin 2.2.5 требует Effect 4.0.6,
+SDK/plugin 2.4.2 требует Effect 4.1.0 и @opencode/* 2.4.2. Текущий build пока
+использовал старый SDK/runtime. Это concrete dependency mismatch и проверяемая
+гипотеза причины, не уже доказанный fix. Готовится отдельный lock/recipe-keyed
+2.4.2 dependency profile через private `.private/prepare-sdk242.py`:
+npm/archives integrity проверяется, `--ignore-scripts`, npm cache durable,
+старые shared node_modules и frozen 2.2.5 installations не изменяются.
+Dependency preparation запущена; результаты compilation/runtime под новым
+профилем ещё ожидаются.
+
+Temporary diagnostics: native-setup-phase marker в installed fixture и
+`native-governor.trace` в client logs, НЕ custody inventory. После установления
+причины убрать production trace и проверить чистый путь. Никаких model calls,
+real consent или source cleanup на новых постоянных debug stands не выполнялось.
+
+### 2.4.2 root cause установлен и устранён (измерено)
+
+Причина startup-отказа найдена изолированными экспериментами на bare managed
+service, не изменяя пользовательский рабочий OpenCode и frozen installations:
+
+1. **Event-мост работает.** Голый 2.4.2 server доставляет `session.created`
+   в promise-plugin (native bridge) и в SDK `fromPromise`-мост; raw
+   `POST /api/session` публикует событие. RPC `ctx.rpc.register` + client
+   `rpc.call({rpcID})` работают (`{"pong":true}`).
+2. **Startup race (регрессия 2.4.2).** Один и тот же сценарий
+   `service start → GET /api/agent → POST /api/session` на изолированных
+   scratch-корнях: 2.2.5 — DELIVERED (подписка attachится ~2мс после setup),
+   2.4.2 — LOST (attach ~420мс позже; событие не реплеится поздним
+   подписчикам; первый scoped-запрос возвращается до завершения загрузки
+   плагинов локации). Измерено: `/tmp/opencode/race-225` vs `/tmp/opencode/race-242`.
+3. **Compaction DTO изменён.** 2.4.2 удалил `experimental.background_compaction`
+   и добавил `compaction.background`. Union-конфиг
+   `{"compaction":{"auto":true,"background":false,"keep":{"tokens":2048},"buffer":1024},
+   "experimental":{"background_compaction":false}}` нормализуется корректно на
+   ОБЕИХ версиях (каждая сохраняет свой ключ, другой пренебрегает) — измерено
+   `config.get` на обоих CLIs.
+
+Исправления (production, без ослабления gates):
+- `native-primary.ts`: module-watermark + подписка сессий ДО регистрации хуков +
+  startup reconciliation — перечисляются только сессии, созданные после
+  вычисления модуля (ровно те, что live-стрим доставил бы); ensure() по-прежнему
+  применяет все custody/history/binding проверки; произвольные старые сессии
+  не затрагиваются (custody-scan для защищённых интентов сохранён).
+- `primary-bootstrap.ts` (оба writer) + фикстуры: union compaction-конфиг.
+- `native-context-policy.ts`: assertion принимает foreground-декларацию в
+  любой из двух репрезентаций; явный `background:true` в любой — refuse.
+- `primary-tui.ts`/`main.ts`: bounded retry (30с, тот же sessionID) только для
+  `rpc.unavailable` admission RPC — соответствует задокументированной
+  retry-семантике того же chat ID, второй native effect не создаётся.
+- `NativeWorkerPreparationJourneyTest`: pinned version из protected
+  registration (зеркально production `currentNativeVersion()`), union-конфиг
+  проекта. SDK-профиль: один build (SDK 2.4.2/Effect 4.1.0, recipe-keyed
+  install `45b868…`) работает на обоих native hosts.
+
+Измерено после устранения временной диагностики (чистый путь):
+- **2.4.2 journey batch: 2 tests, 0 failures/errors, 47.5s** (no-Git cold audit +
+  Git planner preparation; ранее — 2 failures). XML:
+  `import-001-242-qualification/evidence/native-journeys-both-versions/native242-journeys-final.xml`.
+- **2.2.5 regression: тот же batch, 2 tests, 0 failures, 47.7s** тем же build.
+  XML: `native225-journeys.xml`.
+- **Adapter suite (SDK 2.4.2 профиль): 269 tests, 268 pass, 1 fail** — единственное
+  падение и 25 GUI panel/DOM падений + 3 env-gated файла (`OC002_TEST_ROOT`/
+  `OC004_HOST_ROUTE`) ИДЕНТИЧНЫ на исходном 2.2.5 node_modules (проверено
+  apples-to-apples переключением symlink) — предсуществующие, не связаны с
+  изменениями. Новая 2.4.2-shape regression для compaction policy добавлена.
+- **Live stand control-plane probe ПРОЙДЕН** на final build
+  (`import-001-live-7a9bae84b0c7`, 2.4.2 CLI): оба проекта AWAITING_CONSENT,
+  version/generation 0, nativeMessages 0, источники/Git не тронуты, cold restart
+  сохранил идентичности. Ранее блокировавший `rpc.unavailable` устранён
+  (probe теперь ждёт active-статус плагина локации, как settled client).
+- TypeScript compilation exit=0; временные governor trace/fixture markers
+  удалены до финальных прогонов.
+
+Остаток для закрытия IMPORT-001 (без изменений): подключение Writhelm к
+production Flatpak 2.4.2 GUI через OpenCode Dev launcher, настройка реального
+provider в private установке стенда (владелец), полный semantic import
+user scenario с реальной моделью (согласие/вопросы/сверка/очистка/передача
+планировщику, включая прерывание и восстановление), итоговое независимое
+ревью и интеграция. Стенд не model-disabled по построению; consent не
+фабриковался (AWAITING_CONSENT подтверждён).
+
+## Checkpoint 56 — ребут на ZFS ломал re-admission: измерено и устранено
+
+Продолжение после падения прежней сессии этого чата на отсутствии мультимодальности
+у модели (в историю был прочитан PNG-снимок GUI; GLM-5.3 не принимает изображения).
+Контекст восстановлен по этой задаче и retained стендам, не по transcript.
+
+При воспроизведении baseline контрольный probe стенда `import-001-live-7a9bae84b0c7`
+воспроизводимо падал: `createController` для сессий, заведённых до 2 дек, возвращал
+503 (`PUBLICATION_UNKNOWN`), свежие сессии допускались. Диагностика по retained
+custody (`activation-hold`, stage `runtime-activation`, status 503) привела к
+`InstalledImportRuntime.enroll` → create-once конфликт `retained operation conflict`.
+
+**Измеренный root cause.** `/home` — ZFS; анонимный `st_dev` датасета меняется при
+каждом remount. Машина перезагружалась 3 дек 16:20; `st_dev` сменился 0x23→0x22
+(проверено JVM и brute-force по сохранённым digest: записи от 2 дек соответствуют
+`(dev=35,ino=…)`, текущие — `(dev=34,ino=…)` при неизменных inode и btime каталога).
+`ImportSourceAccess.rootIdentity()` пинила `(st_dev,st_ino)` через `fileKey`, поэтому
+после холодного рестарта (ребута) точный тот же каталог получал другой digest,
+create-once enrollment не совпадал, и re-admission всех ранее заведённых чатов стенда
+безвозвратно удерживалась. Это прямое нарушение принятого требования «прерывание и
+холодный перезапуск сохраняют точное состояние и продолжение» на поддерживаемом
+Linux-профиле (ZFS/btrfs home). Per-file `pathIdentity` (используется сверкой cleanup
+`H1ImportCleanupPlans`) нёс тот же дефект.
+
+**Fix (v2, fail-closed).** Идентичность объекта каталога/файла = digest
+`writhelm.import-file-object.v2` от remount-стабильных фактов: creation time (statx
+btime; на ФС без btime — epoch, деградация безопасна) и inode. Inode извлекается
+строгим парсингом JDK `fileKey` `"(dev=…,ino=…)"`; неизвестное представление —
+явный `ImportSourceUnavailable` (hold), не угадывание. Анонимный номер устройства
+монтирования удалён из идентичности; mount-scoped `fileKey` остаётся только как
+проверка внутрипроцессной консистентности в `at()`. Версия тега v2 гарантирует, что
+старые v1-записи не совпадут случайно: они остаются явным hold, не молчаливой rebased.
+
+Проверки Linux/JDK 21:
+- Новые регрессионные тесты `ImportSourceAccessTest`: формула root/file identity
+  пинируется без st_dev; идентичность стабильна между экземплярами; пересозданный
+  файл не наследует идентичность (первый вариант с mtime/size отвергнут измерением —
+  на ФС с грубым granularity времени тест поймал неразличимость rewrite); неизвестный
+  fileKey — hold. Suite `dev.writhelm.core.importing.*`: **33 tests, 0 failures**.
+- Комбинированная импорт/authority/cleanup регрессия: **95 tests, 0 failures/errors,
+  13 прежних условных skips**.
+- Journey-батч 2.4.2 (flatpak CLI) после фикса: **2 tests, 0 failures, 48.5s**;
+  2.2.5 — 2/0 (45.3s); TypeScript compilation exit 0; временная диагностика
+  отсутствует (grep чист).
+- Распределённый jar содержит v2-тег (проверено чтением class-файла из jar).
+
+**Новый стенд на исправленной сборке.** Recipe `f1f3e2032ddc…`, installation
+`~/.cache/writhelm/artifacts/installs/f1f3e2032ddc…`, root
+`import-001-live-f1f3e2032ddc`, projects `import-001-live-projects-f1f3e2032ddc`
+(git/no-git, authored demo content). Control-plane probe **прошёл**: оба проекта
+`AWAITING_CONSENT`, version/generation 0, nativeMessages 0, источники/Git не тронуты,
+`normalStopAndColdRestart=true`, идентичности session/project/controller/import
+сохранены; activation stage `service-connected`. Прежний стенд `7a9bae84b0c7`
+остановлен своей `stop-service` и оставлен frozen: его записи 2 дек содержат v1
+digest, поэтому re-admission его старых probe-сессий остаётся корректным hold
+(документированное следствие смены формулы, не потеря данных); новые сессии на нём
+работали.
+
+**GUI подключён к новому стенду (измерено).** `open-gui` (тот же
+`launch-import-gui.py` → system Flatpak 2.4.2, OpenCode Dev profile): сервис стенда
+поднят, `pluginActive=true` (API plugin.list), GUI-профиль засеян registration стенда,
+окно X11 `OpenCode` 1280x800 активно, `/api/info` отвечает от приватного сервиса
+стенда (127.0.0.1:45527, 2.4.2), плагин `writhelm-opencode` active для location,
+GUI-бандл импорт-панели отдаётся `GET /api/plugin/gui?id=writhelm-opencode`
+(200, ~1.45 MB). Рабочая установка OpenCode пользователя не использовалась.
+Синтетический ввод в композер через xdotool не отправляет сообщение (XTEST Return не
+доставляется Electron/Xwayland; draft сохраняется) — реальное взаимодействие в GUI
+выполняет владелец; это не подмена consent и не заявка на GUI-автоматизацию.
+
+### Известное остаточное воздействие того же класса (не изменено)
+
+Cleanup native-протокол пинит `ImportNativeObject(device,inode)` источника в
+retained plan/request (main.c сверяет до эффекта и при recovery). После ребута
+на ZFS/btrfs device не совпал бы → эффект/recovery удерживаются (fail-closed hold,
+не порча). Изменение wire-формата C-helper — отдельное решение владельца; до него
+mid-cleanup ребут означает явный hold с сохранёнными оригиналами. В демонстрационном
+сценарии без ребута между plan и effect не проявляется.
+
+### Остаток для закрытия (без изменений)
+
+Настройка реального provider в приватной установке нового стенда (интерактивно
+владельцем, credentials не копировать), полный semantic user scenario с реальным
+согласием/ответами владельца в GUI (включая прерывание и восстановление), чтение
+импортированных знаний планировщиком, точность очистки и сохранность посторонних
+байтов, итоговое независимое ревью и интеграция. Команда запуска стенда:
+`/home/stannismod/writhelm-stands/import-001-live-f1f3e2032ddc/open-gui`
+(GUI) и `open-project [dir]` (CLI).
+
+## Checkpoint 57 — provider стенда настроен по решению владельца; стенд готов к сценарию
+
+Владелец явным решением в чате уполномочил копирование credentials провайдера
+«excepto private» из его рабочей установки в приватную установку стенда (тем самым
+отменено прежнее ограничение «не копировать» в части этого провайдера). Копирование
+выполнено файловой операцией: блок `providers.excepto` (openai-compatible,
+GLM-5.3) перенесён из рабочего `~/.config/opencode/opencode.json` в
+`config/opencode/opencode.json` стенда `import-001-live-f1f3e2032ddc`; файл 0600,
+вне репозитория; значения секретов не печатались в чат и не попадали в дерево
+репозитория. Там же задан `model: excepto/appfactory-glm-glm-5.3` как модель по
+умолчанию стенда.
+
+Диагностика попутного сбоя GUI: после `windowclose` первый GUI-инстанс стенда жил
+в трее и держал single-instance lock профиля `gui-242/desktop`, поэтому повторные
+запуски не показывали окно (основное окно Withdrawn, helper-окна 10×10/200×200).
+ID основного окна X переиспользуется после смерти инстанса, а окно пользовательского
+нативного GUI `/opt/OpenCode/ai.opencode` — отдельный клиент; пользовательские
+процессы не трогались (проверено по `_NET_WM_PID`/командным строкам: сервис стенда —
+flatpak CLI 2.4.2 be3e8aed, GUI стенда — flatpak sandbox, пользовательские
+2.4.3-процессы отдельны). Связка перезапущена начисто: `stop-service` + TERM цепочки
+bwrap инстанса + `open-gui`.
+
+Измеренное состояние после перезапуска (14:11):
+- Сервис стенда 2.4.2 (pid 2272105, http://127.0.0.1:45527, запуск launch-скриптом
+  со стендовыми XDG-env); `GET /api/model` (no-git location): providers
+  `opencode` (free) и **`excepto → appfactory-glm-glm-5.3`**;
+  `GET /api/model/default` = **excepto/appfactory-glm-glm-5.3**.
+- Плагин `writhelm-opencode` **active** для no-git location стенда.
+- GUI-инстанс (flatpak 2.4.2, OpenCode Dev profile, user-data-dir стенда):
+  main.log `app starting → main window visible → v2 background service ready`,
+  окно `OpenCode` 1280×800 отображено (X11, mutter frame, +0+37).
+- Retained-состояние стенда не изменилось: 2 probe-сессии
+  (`ses_live_import_001_f1f3e2032ddc_0/_1`, AWAITING_CONSENT), 2 записи
+  `automatic-session` в bootstrap; модельных вызовов не выполнялось (листинг
+  моделей — конфиг-Driven, без inference).
+
+Остаток: полный semantic user scenario владельцем в GUI стенда (согласие на импорт
+с удалением, ответы на вопросы, сверка, cleanup, прерывание/холодный рестарт),
+затем канонические сверки, чтение импортированных знаний планировщиком, итоговое
+ревью и интеграция. Предупреждение владельцу: GUI стенда показывает pending
+обновление 2.4.5 (updater «ready») — применять его в стенде нельзя (квалификация
+на 2.4.2/2.2.5); окно обновления отклонять.

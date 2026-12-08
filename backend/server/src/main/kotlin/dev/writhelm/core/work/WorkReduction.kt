@@ -25,6 +25,8 @@ internal data class WorkSubmittedDiff(val task: WorkKey.TaskRevision,val artifac
 internal data class WorkPrebindingClosure(val task:WorkKey.TaskRevision,val manifest:WorkReference,val profile:WorkKey.Profile,val fingerprint:Digest)
 /** Qualified adapters/core supply exact facts at the same captured H. Missing entries refuse.
  * No default always-allow callback, model assertion or native execution is implemented here. */
+internal data class WorkStageBoundary(val assignment:WAssignmentSubject,val executionId:UUID,
+    val stageId:UUID,val snapshots:Set<WSnapshot>)
 internal data class WorkExternalFacts(val knowledgeSources: Set<KnowledgeReference>,
     val approvedDecisions: Set<KnowledgeReference>,val retainedSnapshots: Set<WSnapshot>,
     val native: Map<UUID,WorkNativeObservation>,val sourceCuts: Map<UUID,WorkRetainedCut>,
@@ -32,7 +34,8 @@ internal data class WorkExternalFacts(val knowledgeSources: Set<KnowledgeReferen
     val isolatedAssignments: Set<WAssignmentSubject>,val verifiedPackets: Set<WorkReference>,
     val registeredExecutions: Map<UUID,WExecution>,val integrations: Map<WorkKey.Id,WorkIntegrationObservation>,
     val submittedDiffs: Set<WorkSubmittedDiff>,val model2: Model2Facts=Model2Facts.empty(),
-    val prebindingClosures:Set<WorkPrebindingClosure> = emptySet())
+    val prebindingClosures:Set<WorkPrebindingClosure> = emptySet(),
+    val stageBoundaries:Set<WorkStageBoundary> = emptySet())
 internal data class WorkEffect(val before: WorkState,val after: WorkState,val result: WorkRecordIdentity,
     val changedRecords: List<WorkRecord>,val addedBodies: List<Utf8Content>)
 
@@ -136,9 +139,9 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
     private fun decision(d: KnowledgeReference)=workRequire(d in facts.approvedDecisions,WorkProblem.BLOCKED_INPUT)
     internal fun taskReady(task: WorkKey.TaskRevision,manifest: WorkReference,profile: WorkKey.Profile,prebinding:Boolean=false) {
         val t=h.task(task)
-        // Stage records can be prepared/restored now; the execution/checkpoint transition must
-        // enforce clean committed boundaries before this form can be launched.
-        workRequire(t.stages.isEmpty(),WorkProblem.NOT_READY)
+        // Staged tasks use the same current-profile/native launch admission.
+        // Their clean bases and append-only committed boundaries are checked by
+        // task shape, checkpoint and result handoff validation, not a blanket ban.
         workRequire(t.state=="executable" && t.unresolved.isEmpty() && t.executionProfile==profile,WorkProblem.NOT_READY)
         workRequire(t.kind !in setOf("implementation","remediation") || t.approvedDesign.isNotEmpty(),WorkProblem.BLOCKED_INPUT)
         t.approvedDesign.forEach(::decision)
@@ -239,17 +242,14 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
             if(task.stages.isNotEmpty()){
                 val checkpointRef=a.checkpoint ?: throw WorkFault(WorkProblem.INCOMPLETE_HANDOFF)
                 val checkpoint=(resolve(checkpointRef,WorkFamily.CHECKPOINTS).payload as WCheckpointsPayload).value
-                validateStageResults(task,checkpoint.stageResults)
                 workRequire(checkpoint.assignment==v.data.assignment && checkpoint.task==a.task &&
-                    checkpoint.stageResults.size==task.stages.size &&
-                    checkpoint.stageResults.last().commits.toSet()==v.data.artifacts.toSet(),WorkProblem.INCOMPLETE_HANDOFF)
+                    checkpoint.stageResults.size==task.stages.size,WorkProblem.INCOMPLETE_HANDOFF)
                 // Reuse the result's immutable retrospective provenance rather than
                 // follow a later mutable assignment checkpoint during review.
                 val retrospective=(resolve(v.data.retrospective,WorkFamily.RETROSPECTIVES).payload as WRetrospectivesPayload).value
-                workRequire(retrospective.task==a.task && retrospective.assignment==v.data.assignment &&
-                    retrospective.observations.any {
-                        (it.observed as? WSourceVariant2Value)?.value?.reference==checkpointRef
-                    },WorkProblem.INCOMPLETE_HANDOFF)
+                workRequire(retrospective.task==a.task && retrospective.assignment==v.data.assignment,WorkProblem.INCOMPLETE_HANDOFF)
+                validateStageHandoff(task,checkpoint.stageResults,v.data.artifacts,checkpointRef,
+                    retrospective.observations.map {it.observed})
             }
             v.data.artifacts.forEach { workRequire(it in facts.retainedSnapshots,WorkProblem.INVALID_SUBJECT) }
             workRequire(WorkSubmittedDiff(v.data.task,v.data.artifacts,v.data.changes) in facts.submittedDiffs,WorkProblem.INVALID_SUBJECT)
@@ -315,7 +315,10 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
         val allowed=when(v.transition) { "start"->setOf("bound");"pause"->setOf("active");"stop"->setOf("bound","active","paused");"resume"->setOf("paused");else->emptySet() }
         workRequire(a.state in allowed,WorkProblem.INVALID_TRANSITION)
         if(v.transition in setOf("start","resume")) {
-            taskReady(a.task,a.manifest,a.profile)
+            // Creating an intent is still passive. The exact native packet is
+            // installed and observed before ACTIVE/model admission, not before
+            // this canonical preparation request can exist.
+            taskReady(a.task,a.manifest,a.profile,prebinding=true)
             Model2Inspector(h).requireActivation(subject(v.assignmentId,a),false)
         }
         if(v.transition=="resume")workRequire(v.checkpoint==a.checkpoint && v.checkpoint!=null,WorkProblem.INCOMPLETE_HANDOFF)
@@ -407,18 +410,18 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
         val plan=(h.record(WorkFamily.PLANS,d.plan).payload as WPlansPayload).value
         workRequire(plan.assignment==d.assignment && plan.task==d.task && plan.generation==d.planGeneration && plan.steps==d.planSteps,WorkProblem.STALE_GENERATION)
         val task=h.task(d.task)
-        validateStageResults(task,d.stageResults)
         val prior=a.checkpoint?.let { (h.resolve(it).payload as WCheckpointsPayload).value }
             ?.takeIf { it.task==d.task }?.stageResults.orEmpty()
-        workRequire(d.stageResults.size in prior.size..prior.size+1 &&
-            d.stageResults.take(prior.size)==prior,WorkProblem.INVALID_TRANSITION)
+        validateStageAdvance(task,prior,d.stageResults,d.handoff)
         if(task.stages.isNotEmpty()) {
-            if(d.handoff=="finished")workRequire(d.stageResults.size==task.stages.size,WorkProblem.INCOMPLETE_HANDOFF)
             d.stageResults.drop(prior.size).forEach { stage ->
                 task.stages[prior.size].inputs.forEach(::source)
                 stage.selfCheck.flatMap { it.evidence }.forEach(::source)
                 workRequire(stage.commits.toSet()==d.artifacts.toSet() &&
                     stage.commits.all { it in facts.retainedSnapshots },WorkProblem.INVALID_SUBJECT)
+                workRequire(WorkStageBoundary(d.assignment,
+                    a.execution?.executionId ?: throw WorkFault(WorkProblem.INVALID_SUBJECT),
+                    stage.stageId,stage.commits.toSet()) in facts.stageBoundaries,WorkProblem.INVALID_SUBJECT)
             }
         }
         val result=put(v.key,WCheckpointsPayload(decodeWCheckpoints(encodeCRecordCheckpointData(d))))

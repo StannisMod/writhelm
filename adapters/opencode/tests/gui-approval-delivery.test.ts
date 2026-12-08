@@ -9,6 +9,7 @@ import { createRoot, createSignal } from "solid-js"
 import * as solid from "solid-js"
 import * as effect from "effect"
 import * as sdk from "@opencode/plugin/gui"
+import * as rpc from "@opencode/plugin/rpc"
 import { parseHTML } from "linkedom"
 import { reply } from "../src/contracts.js"
 import * as fs from "node:fs/promises"
@@ -51,7 +52,7 @@ function fixture(delayed=false,journal?:ApprovalDelivery,retained=new Map<string
   const sandbox:any={console,Buffer,URL,TextDecoder,TextEncoder,document,window,setTimeout,clearTimeout,
     setInterval:(fn:()=>void)=>{timers.add(fn);return fn},clearInterval:(fn:()=>void)=>timers.delete(fn),module:{exports:{}},exports:{}}
   sandbox.exports=sandbox.module.exports
-  sandbox.require=(id:string)=>id==="@opencode/plugin/gui"?sdk:id==="solid-js"?solid:id==="effect"?effect:
+  sandbox.require=(id:string)=>id==="@opencode/plugin/gui"?sdk:id==="@opencode/plugin/rpc"?rpc:id==="solid-js"?solid:id==="effect"?effect:
     id==="electron"?{dialog:{}}:require(id)
   runInNewContext(readFileSync(new URL("../../dist/gui-experimental.cjs",import.meta.url),"utf8"),sandbox)
   const definition=sandbox.module.exports.default??sandbox.module.exports

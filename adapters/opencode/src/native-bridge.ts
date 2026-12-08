@@ -33,12 +33,12 @@ export class ProtectedNativeBridge implements ConnectedNativeBridge {
   /** Protected immutable host/session observer; MUST NOT reenter service HTTP admission during
    * its connect callback. Current controller rights are independently checked by the service. */
   async startupIdentity() {
-    const session = await this.registry.inspect(this.controllerSessionID)
+    const session = this.registry.boundRecord(this.controllerSessionID)
     const identity = await this.registry.immutableControllerIdentity(this.controllerSessionID)
     if (!session || session.scope !== "controller") nativeUnavailable()
     const workRoots = new Set([session.workRoot])
     for (const id of this.#sessions) {
-      const managed = await this.registry.inspect(id)
+      const managed = this.registry.boundRecord(id)
       if (!managed) nativeUnavailable()
       workRoots.add(managed.workRoot)
     }
@@ -166,6 +166,34 @@ export class ProtectedNativeBridge implements ConnectedNativeBridge {
     const value = await this.record(key)
     if (value.kind !== "envelope") nativeUnavailable()
     return value.target as RetainedConnectedEnvelope
+  }
+  /** Binding-scoped recovery inventory, never a latest-file/timestamp selector.
+   * Returned keys identify originals only; the adapter must recapture canonical
+   * ACTIVE, exact native effect and complete packet before opening admission. */
+  async recoveryInventory(sessionID:string):Promise<Readonly<{envelopeKeys:readonly string[];connected:boolean}>> {
+    await this.manage(sessionID)
+    const actual=await this.registry.inspect(sessionID)
+    if(actual?.scope!=="assignment")nativeUnavailable()
+    const rows=await this.custody.scan("native-original")
+    if(rows.length>256)nativeUnavailable()
+    const keys:string[]=[];let connected=false
+    for(const row of rows){
+      const value=exactJSON(row.raw,nativeUnavailable)
+      if(value.target?.sessionID!==sessionID)continue
+      const retained=this.decode(row.raw)
+      if(retained.subject.assignmentId!==actual.assignmentId||retained.subject.executionGeneration!==actual.executionGeneration||
+        retained.subject.bindingJSON!==actual.bindingJSON)continue
+      connected=true
+      if(retained.kind!=="envelope")continue
+      const e=await this.retained(retained.target.key)
+      if(e.sessionID!==sessionID||e.metadata.executionGeneration!==actual.executionGeneration||e.bindingJSON!==actual.bindingJSON)nativeUnavailable()
+      keys.push(e.key)
+    }
+    if(new Set(keys).size!==keys.length)nativeUnavailable()
+    return Object.freeze({envelopeKeys:Object.freeze(keys),connected})
+  }
+  async envelopeKeys(sessionID:string):Promise<readonly string[]> {
+    return (await this.recoveryInventory(sessionID)).envelopeKeys
   }
   async bindingTarget(key: string, digest: string): Promise<ConnectedBindingTarget> {
     const value = await this.record(key)

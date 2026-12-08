@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import * as fs from "node:fs/promises"
 import path from "node:path"
-import {execFile} from "node:child_process"
+import {execFile,spawn} from "node:child_process"
+import {AsyncLocalStorage} from "node:async_hooks"
 import {createHash,randomUUID} from "node:crypto"
 import {LinuxNativeCustody} from "./native-runtime-custody.js"
 import {nativeUnavailable,uuidPattern} from "./native-runtime-client.js"
@@ -14,14 +15,84 @@ export const importGitContext=(p:ImportGitPlan)=>hash(contextJSON({projectId:p.p
   rootBinding:p.rootBinding,cleanupPlan:p.cleanupPlan}))
 type Base={repositoryId:string;algorithm:"sha1"|"sha256";head:string;tree:string;ref:string;gitIdentity:string}|null
 const hash=(b:Uint8Array|string)=>createHash("sha256").update(b).digest("hex")
+type GitHelper=Readonly<{helper:string;helperDigest:string}>
+const word=(n:number)=>{const b=Buffer.alloc(4);b.writeUInt32BE(n);return b}
+const field=(value:Uint8Array|string)=>{const b=Buffer.from(value);return Buffer.concat([word(b.length),b])}
+async function gitResource(config:GitHelper,source:string,lock:string){
+  if(process.platform!=="linux"||!path.isAbsolute(config.helper)||path.resolve(config.helper)!==config.helper||
+    !/^[0-9a-f]{64}$/.test(config.helperDigest))nativeUnavailable()
+  const stat=await fs.lstat(config.helper)
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.mode&0o6022||
+    stat.size>4*1024*1024||hash(await fs.readFile(config.helper))!==config.helperDigest)nativeUnavailable()
+  await new LinuxNativeCustody(path.dirname(config.helper),[source]).initialize()
+  const child=spawn(config.helper,["--git-resource",source,lock],{
+    env:{LANG:"C",LC_ALL:"C"},stdio:["pipe","pipe","pipe"]})
+  let error:unknown,buffer=Buffer.alloc(0)
+  child.on("error",e=>{error=e})
+  child.stdin.on("error",e=>{error=e})
+  child.stderr.on("data",()=>{error=Error("import Git resource unavailable")})
+  const closed=new Promise<number|null>(resolve=>child.on("close",resolve))
+  const chunks=child.stdout[Symbol.asyncIterator]()
+  const read=async(n:number)=>{
+    while(buffer.length<n){
+      const part=await chunks.next()
+      if(error||part.done||buffer.length+part.value.length>9*1024*1024)nativeUnavailable()
+      buffer=Buffer.concat([buffer,part.value])
+    }
+    const result=buffer.subarray(0,n);buffer=buffer.subarray(n);return result
+  }
+  const number=async()=> (await read(4)).readUInt32BE()
+  const blob=async(limit:number)=>{const n=await number();if(n>limit)nativeUnavailable();return read(n)}
+  const close=async()=>{child.stdin.end(word(0));const code=await closed;if(error||code!==0)nativeUnavailable()}
+  try{
+    let hello=""
+    while(!hello.endsWith("\n")&&hello.length<16)hello+=(await read(1)).toString("ascii")
+    if(hello!=="READY\n")nativeUnavailable()
+    return {close,run:async(args:string[],input:Buffer|undefined,index:string|undefined,directory:string)=>{
+      if(args.length<1||args.length>64||args.some(s=>s.includes("\0")||Buffer.byteLength(s)>65536)||
+        (input?.length??0)>2*1024*1024)nativeUnavailable()
+      const request=Buffer.concat([word(args.length),field(directory),...args.map(field),field(index??""),field(input??Buffer.alloc(0))])
+      await new Promise<void>((resolve,reject)=>child.stdin.write(request,e=>e?reject(e):resolve()))
+      const code=await number(),out=await blob(8*1024*1024),err=await blob(65536)
+      if(code!==0)throw Object.assign(Error("import Git unavailable or outcome unknown"),{
+        notRepository:code===128&&err.toString().startsWith("fatal: not a git repository")})
+      return out
+    }}
+  }catch(e){child.stdin.end();await closed;throw e}
+}
+type GitResource=Awaited<ReturnType<typeof gitResource>>
 /** Linux cooperative Git adapter. No checkout/reset/add-all/filters or user-file
  * writes. Unknown dispatched writes stay held, never automatically retried. */
 export class NativeImportGit {
   private repositoryRoot:string|undefined
+  private helper:GitHelper|undefined
+  private readonly resource=new AsyncLocalStorage<GitResource>()
+  /** Set only from trusted protected installation bootstrap, never owner tool input. */
+  configureProcessHelper(config:GitHelper){this.helper=Object.freeze({...config})}
   /** Shared project resource mutex, not a planner lock. Never steal an unknown
    * writer's lock after process death; explicit recovery qualification is required. */
   async exclusiveResource<T>(operation:()=>Promise<T>):Promise<T>{
     const lock=path.join(path.dirname(this.custody.root),".import-resource-"+hash(this.custody.root))
+    if(this.helper){
+      if(this.resource.getStore())nativeUnavailable()
+      // Keep a permanent v2 marker directory: older adapters must fail their
+      // mkdir rather than bypass the new inherited resource. Never adopt an
+      // unmarked legacy directory after an unknown old-process outcome.
+      const marker=JSON.stringify({profile:"linux-inherited-flock-v1",custody:this.custody.root})
+      try{
+        await fs.mkdir(lock,{mode:0o700})
+        const file=await fs.open(path.join(lock,"resource.json"),"wx",0o600)
+        try{await file.writeFile(marker);await file.sync()}finally{await file.close()}
+        const directory=await fs.open(lock,"r");try{await directory.sync()}finally{await directory.close()}
+      }catch(e){if((e as NodeJS.ErrnoException).code!=="EEXIST")throw e}
+      await new LinuxNativeCustody(lock,[this.source]).initialize()
+      const stat=await fs.lstat(path.join(lock,"resource.json"))
+      if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.mode&0o077||
+        await fs.readFile(path.join(lock,"resource.json"),"utf8")!==marker)nativeUnavailable()
+      const resource=await gitResource(this.helper,this.source,lock+".lock")
+      try{return await this.resource.run(resource,operation)}
+      finally{await resource.close()}
+    }
     await fs.mkdir(lock,{mode:0o700})
     try{return await operation()}
     finally{await fs.rmdir(lock)}
@@ -36,6 +107,8 @@ export class NativeImportGit {
     if(process.platform!=="linux"||await fs.realpath(this.source)!==this.source)nativeUnavailable()
     const git="/usr/bin/git" // explicit Linux system-Git adapter, not a portable PATH fallback
     await observeSystemGit(git,AbortSignal.timeout(9000))
+    const resource=this.resource.getStore()
+    if(resource)return resource.run(args,input,index,directory)
     return new Promise((resolve,reject)=>{
       const child=execFile(git,["--no-replace-objects","-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false",
         "-c","commit.gpgsign=false","-c","gc.auto=0","-c","maintenance.auto=false",
@@ -136,16 +209,22 @@ export class NativeImportGit {
   async checkpoint(importId:string):Promise<string>{
     return this.exclusiveResource(()=>this.checkpointLocked(importId))
   }
+  /** Separate owner action. Reacquisition of the inherited OS resource is the
+   * exclusion fact; a PID, timeout or removed directory is never used here. */
+  async recover(importId:string):Promise<string>{
+    if(!this.helper)nativeUnavailable()
+    return this.exclusiveResource(()=>this.checkpointOnce(importId,()=>{},true))
+  }
   private async checkpointLocked(importId:string):Promise<string>{
     let claim:string|undefined
     try{return await this.checkpointOnce(importId,key=>{claim=key})}
     finally {
       // This caller owns the atomic attempt. Every spawned mutating Git command
       // has settled before this point; a process crash cannot manufacture it.
-      if(claim!==undefined)await this.custody.retain("import-git-closed",claim,JSON.stringify({key:claim,writerClosed:true}))
+      if(claim!==undefined&&!this.helper)await this.custody.retain("import-git-closed",claim,JSON.stringify({key:claim,writerClosed:true}))
     }
   }
-  private async checkpointOnce(importId:string,claimed:(key:string)=>void):Promise<string>{
+  private async checkpointOnce(importId:string,claimed:(key:string)=>void,recover=false):Promise<string>{
     if(!uuidPattern.test(importId))nativeUnavailable()
     const p=await this.admit(importId)
     if(p.importId!==importId||p.projectId!==this.projectId||!p.sources.length||p.sources.length>4096||
@@ -155,13 +234,22 @@ export class NativeImportGit {
     await this.custody.retain("import-git-plan",key,plan)
     const settled=await this.custody.read("import-git-receipt",key)
     if(settled!==undefined)return settled // no second HEAD/index write after lost reply
-    if(await this.custody.read("import-git-dispatch",key)!==undefined)nativeUnavailable()
+    const attempt=await this.custody.read("import-git-attempt",key)
+    if(recover){
+      if(attempt!==plan||!this.resource.getStore()||!await this.resourceAttempt(key))nativeUnavailable()
+    }else if(attempt!==undefined||await this.custody.read("import-git-dispatch",key)!==undefined)nativeUnavailable()
     const base=await this.base(importId,context)
     for(const s of p.sources){
       const receipt=await this.custody.read("import-cleanup-receipt",s.intentId)
       if(receipt===undefined||hash(receipt)!==s.evidence)nativeUnavailable()
     }
     await this.checkFiles(p)
+    if(base!==null&&!this.helper)nativeUnavailable()
+    const prepared=await this.custody.read("import-git-prepared",key)
+    if(recover&&prepared!==undefined){
+      if(!base)nativeUnavailable()
+      return this.recoverPrepared(p,base,key,plan,prepared)
+    }
     if(base===null){
       if(await this.repository())nativeUnavailable()
       const receipt=JSON.stringify({kind:"not-a-git-project",cleanupPlan:p.cleanupPlan,
@@ -173,7 +261,9 @@ export class NativeImportGit {
     // Atomic create-once claim across native processes. A lost preparation reply
     // must not start a second Git writer that races the private temporary index.
     // Unsettled attempts remain held until explicit qualified recovery/fencing.
-    if(!await this.custody.retain("import-git-attempt",key,plan))nativeUnavailable()
+    if(this.helper)await this.custody.retain("import-git-resource-attempt",key,
+      JSON.stringify({key,source:this.source,profile:"linux-inherited-flock-v1"}))
+    if(!recover&&!await this.custody.retain("import-git-attempt",key,plan))nativeUnavailable()
     claimed(key)
     const edits:Buffer[]=[],indexBefore=new Map<string,string>()
     for(const s of p.sources){
@@ -195,14 +285,23 @@ export class NativeImportGit {
         edits.push(Buffer.from(`${match[1]} ${blob}\t${file}\0`))
       }
     }
+    await this.custody.retain("import-git-index-expectations",key,JSON.stringify([...indexBefore]))
     await new LinuxNativeCustody(this.temporaryRoot,[this.source]).initialize()
     await this.custody.requireOutside(this.temporaryRoot)
-    const temporary=path.join(this.temporaryRoot,importId+"-"+p.cleanupPlan),index=path.join(temporary,"index")
+    const temporary=path.join(this.temporaryRoot,importId+"-"+p.cleanupPlan+(recover?"-recover-"+randomUUID():"")),index=path.join(temporary,"index")
     await new LinuxNativeCustody(temporary,[this.source]).initialize()
     await this.run(["read-tree",base.head],undefined,index)
     if(edits.length)await this.run(["update-index","-z","--index-info"],Buffer.concat(edits),index)
     const tree=(await this.run(["write-tree"],undefined,index)).toString().trim()
-    const commit=(await this.run(["commit-tree",tree,"-p",base.head,"-m",`Import cleanup ${importId}`])).toString().trim()
+    const body=Buffer.from(`tree ${tree}\nparent ${base.head}\nauthor Writhelm import <import@writhelm.invalid> 946684800 +0000\ncommitter Writhelm import <import@writhelm.invalid> 946684800 +0000\n\nImport cleanup ${importId}\n`)
+    const commit=createHash(base.algorithm).update(Buffer.from(`commit ${body.length}\0`)).update(body).digest("hex")
+    await this.custody.retain("import-git-object-intent",key,JSON.stringify({commit,tree,body:body.toString("base64")}))
+    const found=(await this.run(["cat-file","--batch-check"],Buffer.from(commit+"\n"))).toString().trim()
+    if(found===`${commit} missing`){
+      const written=(await this.run(["hash-object","-w","-t","commit","--stdin","--no-filters"],body)).toString().trim()
+      if(written!==commit)nativeUnavailable()
+    }else if(found!==`${commit} commit ${body.length}`||
+      !(await this.run(["cat-file","commit",commit])).equals(body))nativeUnavailable()
     const receipt=JSON.stringify({kind:"clean-owned-cleanup-commit",cleanupPlan:p.cleanupPlan,repositoryId:base.repositoryId,
       base:{algorithm:base.algorithm,hex:base.head},commit:{algorithm:base.algorithm,hex:commit},tree:{algorithm:base.algorithm,hex:tree}})
     await this.custody.retain("import-git-prepared",key,receipt)
@@ -223,6 +322,56 @@ export class NativeImportGit {
     await this.custody.retain("import-git-receipt",key,receipt)
     return receipt
   }
+  private async recoverPrepared(p:ImportGitPlan,base:NonNullable<Base>,key:string,plan:string,raw:string){
+    const r=JSON.parse(raw)
+    if(!await this.repository()||await this.gitIdentity()!==base.gitIdentity)nativeUnavailable()
+    await this.validateCommit(p,base,r)
+    const originalIndex=await this.custody.read("import-git-index-expectations",key)
+    const object=await this.custody.read("import-git-object-intent",key)
+    if(originalIndex===undefined||object===undefined)nativeUnavailable()
+    const intent=JSON.parse(object),body=Buffer.from(intent.body??"","base64")
+    if(intent.commit!==r.commit.hex||intent.tree!==r.tree.hex||
+      createHash(base.algorithm).update(Buffer.from(`commit ${body.length}\0`)).update(body).digest("hex")!==r.commit.hex||
+      !(await this.run(["cat-file","commit",r.commit.hex])).equals(body))nativeUnavailable()
+    const rows=JSON.parse(originalIndex)
+    if(!Array.isArray(rows)||rows.length!==p.sources.length)nativeUnavailable()
+    const expected=new Map<string,string>(rows)
+    if(expected.size!==p.sources.length)nativeUnavailable()
+    const desired=new Map<string,string>(),edits:Buffer[]=[]
+    for(const source of p.sources){
+      const file=this.gitPath(source.path)
+      if(!expected.has(file)||typeof expected.get(file)!=="string")nativeUnavailable()
+      const tree=(await this.run(["ls-tree","-z",r.commit.hex,"--",file])).toString("utf8")
+      if(!tree){desired.set(file,"");continue}
+      const match=/^(100644|100755) blob ([0-9a-f]+)\t([^\0]+)\0$/.exec(tree)
+      if(!match||match[3]!==file)nativeUnavailable()
+      desired.set(file,`${match[1]} ${match[2]} 0\t${file}\0`)
+    }
+    const validateCurrent=async()=>{
+      if(JSON.stringify(await this.admit(p.importId))!==plan||!await this.repository()||
+        await this.gitIdentity()!==base.gitIdentity||await this.text(["symbolic-ref","-q","HEAD"])!==base.ref)nativeUnavailable()
+      await this.checkFiles(p)
+      const head=await this.text(["rev-parse","HEAD"])
+      if(head!==base.head&&head!==r.commit.hex)nativeUnavailable()
+      for(const [file,before] of expected){
+        const actual=(await this.run(["ls-files","--stage","-z","--",file])).toString("utf8")
+        if(actual!==before&&actual!==desired.get(file))nativeUnavailable()
+      }
+      return head
+    }
+    const head=await validateCurrent()
+    if(head===base.head)await this.run(["update-ref",base.ref,r.commit.hex,base.head])
+    if(await validateCurrent()!==r.commit.hex)nativeUnavailable()
+    for(const [file,wanted] of desired){
+      const actual=(await this.run(["ls-files","--stage","-z","--",file])).toString("utf8")
+      if(actual===wanted)continue
+      if(!wanted)edits.push(Buffer.from(`0 ${"0".repeat(base.head.length)}\t${file}\0`))
+      else edits.push(Buffer.from(wanted.replace(" 0\t","\t")))
+    }
+    if(edits.length)await this.run(["update-index","-z","--index-info"],Buffer.concat(edits))
+    await this.custody.retain("import-git-receipt",key,raw)
+    return raw
+  }
   async safeToTransfer(importId:string):Promise<boolean>{
     for(const entry of await this.custody.scan("import-git-attempt")){
       const p=JSON.parse(entry.raw) as ImportGitPlan
@@ -230,12 +379,17 @@ export class NativeImportGit {
       const key=importId+":"+p.cleanupPlan
       if(hash(key)!==entry.keyDigest)nativeUnavailable()
       if(await this.custody.read("import-git-receipt",key)!==undefined)continue
+      if(this.resource.getStore()&&await this.resourceAttempt(key))continue
       const closed=await this.custody.read("import-git-closed",key)
       if(closed===undefined)return false
       const f=JSON.parse(closed)
       if(f.key!==key||f.writerClosed!==true)nativeUnavailable()
     }
     return true
+  }
+  private async resourceAttempt(key:string){
+    const raw=await this.custody.read("import-git-resource-attempt",key)
+    return raw===JSON.stringify({key,source:this.source,profile:"linux-inherited-flock-v1"})
   }
   /** Fresh readiness only, no H1 callback and no write/retry during audit/read. */
   async proof(importId:string,cleanupPlan:string):Promise<string|null>{
@@ -255,7 +409,19 @@ export class NativeImportGit {
     if(r.repositoryId!==base.repositoryId||r.base?.hex!==base.head||r.base?.algorithm!==base.algorithm||
       r.commit?.algorithm!==base.algorithm||r.tree?.algorithm!==base.algorithm||
       await this.text(["rev-list","--parents","-n","1",r.commit.hex])!==`${r.commit.hex} ${base.head}`)nativeUnavailable()
-    const items=(JSON.parse(plan) as ImportGitPlan).sources
+    await this.validateCommit(JSON.parse(plan) as ImportGitPlan,base,r)
+    if((await this.run(["status","--porcelain=v1","--untracked-files=all"])).length)return null
+    await this.run(["merge-base","--is-ancestor",r.commit.hex,"HEAD"])
+    return raw
+  }
+  private async validateCommit(plan:ImportGitPlan,base:NonNullable<Base>,r:any){
+    const oid=new RegExp(`^[0-9a-f]{${base.head.length}}$`)
+    if(r.kind!=="clean-owned-cleanup-commit"||r.cleanupPlan!==plan.cleanupPlan||r.repositoryId!==base.repositoryId||
+      r.base?.hex!==base.head||r.base?.algorithm!==base.algorithm||r.commit?.algorithm!==base.algorithm||
+      r.tree?.algorithm!==base.algorithm||!oid.test(r.commit?.hex??"")||!oid.test(r.tree?.hex??""))nativeUnavailable()
+    if(await this.text(["rev-list","--parents","-n","1",r.commit.hex])!==`${r.commit.hex} ${base.head}`||
+      await this.text(["rev-parse",`${r.commit.hex}^{tree}`])!==r.tree.hex)nativeUnavailable()
+    const items=plan.sources
     const changed=(await this.run(["diff-tree","--no-commit-id","--name-only","-r","-z",base.head,r.commit.hex]))
       .toString("utf8").split("\0").filter(Boolean)
     if(changed.some(file=>!items.some(s=>this.gitPath(s.path)===file)))nativeUnavailable()
@@ -274,9 +440,5 @@ export class NativeImportGit {
         if(!a||a[1]!==b[1]||a[3]!==file||hash(await this.run(["cat-file","blob",a[2]!]))!==s.after)nativeUnavailable()
       }
     }
-    if((await this.run(["status","--porcelain=v1","--untracked-files=all"])).length)return null
-    await this.run(["merge-base","--is-ancestor",r.commit.hex,"HEAD"])
-    if(await this.text(["rev-parse",`${r.commit.hex}^{tree}`])!==r.tree.hex)nativeUnavailable()
-    return raw
   }
 }

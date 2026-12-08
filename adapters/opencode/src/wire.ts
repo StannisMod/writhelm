@@ -83,6 +83,23 @@ export function loopback(origin: string): string {
   return exactLoopback(origin, () => { throw new Fault("INVALID_INPUT") })
 }
 export async function http(origin: string, token: string, route: "reads" | "commands", body: string, fetcher: typeof fetch = fetch): Promise<{ raw: string, value: Json, status: number }> {
+  const result=await httpRaw(origin,token,route,body,fetcher)
+  return {...result,value:serviceResult(result.raw)}
+}
+/** Bounded native transport only. Each protocol caller must validate its own envelope;
+ * import reads are not members of the frozen ordinary-service read union. */
+/** Import polling can collide with an owner action's preparatory read at the
+ * single-flight ingress. Recapture only reads refused before admission.
+ * No command/native effect, transport exception or authority failure is retried. */
+export async function httpImport(origin:string,token:string,route:"reads"|"commands",body:string,fetcher:typeof fetch=fetch){
+  let response=await httpRaw(origin,token,route,body,fetcher)
+  for(let attempt=0;route==="reads"&&response.status===429&&attempt<3;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,1100))
+    response=await httpRaw(origin,token,route,body,fetcher)
+  }
+  return response
+}
+export async function httpRaw(origin: string, token: string, route: "reads" | "commands", body: string, fetcher: typeof fetch = fetch): Promise<{ raw: string, status: number }> {
   loopback(origin)
   const response = await fetcher(origin + "/api/v1/" + route, { method: "POST", redirect: "error", credentials: "omit", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body, signal: AbortSignal.timeout(10000) })
   requireThat(response.body, "UNAVAILABLE")
@@ -91,5 +108,5 @@ export async function http(origin: string, token: string, route: "reads" | "comm
   try { while (true) { const next = await reader.read(); if (next.done) break; size += next.value.byteLength; requireThat(size <= 4 * 1024 * 1024, "UNAVAILABLE"); chunks.push(next.value) } }
   finally { reader.releaseLock() }
   const raw = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))
-  return { raw, value: serviceResult(raw), status: response.status }
+  return { raw, status: response.status }
 }

@@ -122,6 +122,14 @@ tasks.test {
 }
 
 tasks.withType<Test>().configureEach {
+    // Optional native GUI prerequisites change which acceptance cases execute.
+    // A previous skipped campaign must not be reused after supplying the tool.
+    listOf("WRITHELM_ELECTRON","WRITHELM_DESKTOP").forEach { name ->
+        val selected=providers.environmentVariable(name)
+        inputs.property(name,selected.getOrElse(""))
+        if(selected.isPresent)inputs.file(selected.get())
+    }
+    inputs.property("WRITHELM_IMPORT_EXTERNAL_TRACE",providers.environmentVariable("WRITHELM_IMPORT_EXTERNAL_TRACE").getOrElse(""))
     val nativeJS = providers.environmentVariable("WRITHELM_NATIVE_JS")
     inputs.property("nativeJSConfigured", nativeJS.isPresent)
     if (nativeJS.isPresent) inputs.files(fileTree(nativeJS.get()) { include("**/*.js", "**/*.cjs") })
@@ -140,6 +148,13 @@ tasks.withType<Test>().configureEach {
         inputs.file(driver)
         inputs.files(fileTree(driver.parentFile.parentFile.resolve("src")) { include("**/*.js", "**/*.cjs") })
         inputs.file(driver.parentFile.parentFile.parentFile.resolve("dist/gui-experimental.cjs"))
+    }
+    val preparationClient = providers.environmentVariable("WRITHELM_PROJECT_PREPARATION_CLIENT")
+    inputs.property("preparationClientConfigured", preparationClient.isPresent)
+    if (preparationClient.isPresent) {
+        val driver = file(preparationClient.get())
+        inputs.file(driver)
+        inputs.files(fileTree(driver.parentFile.parentFile.resolve("src")) { include("**/*.js") })
     }
     val fixtures = layout.projectDirectory.dir("src/test/resources/h1")
     mapOf(

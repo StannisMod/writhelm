@@ -22,6 +22,15 @@ import {importerTools,importerInstructions} from "./native-import-role.js"
 import {importerCommands,importerReads} from "./connected-tools.js"
 import importProtocol from "./generated/model-import.js"
 
+/** OpenCode 2.4.2 can accept session creation while a freshly loaded location plugin is
+ * still setting up, and session.created is never replayed to a late subscriber (2.2.5
+ * attached the subscription within milliseconds of plugin load, so the live stream covered
+ * these sessions). Captured at module evaluation — the earliest moment this governor could
+ * observe anything — so startup reconciliation below claims exactly the sessions the live
+ * stream would have delivered, and nothing older. */
+const moduleEvaluated=Date.now()
+
+
 export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_command", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_checks", "writhelm_prepare_dispatch", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
 primaryTools.add("writhelm_work_contract")
 primaryTools.add("writhelm_prepare_staged_task")
@@ -42,7 +51,7 @@ Use writhelm_prepare_task to bind complete selected approved request packets, ap
 Use writhelm_prepare_checks to select fixed trusted recipes within the agreed technical design; missing tests in a new empty project are expected until implementation creates them. Recipes run no checks and install no dependencies during preparation. Never invent command argv or treat an empty passing runner as test coverage. Material stack/design choices still require exact owner approval. An unsupported check recipe holds affected verification, not all safe planning/preparation. Historical campaigns or qualified=true are not per-task readiness. Only after the exact graph is prepared ask for native launch-order selection.
 Before implementation launch, complete required exact contract approval, show a concise dependency graph, and propose the exact dispatch plan with writhelm_request_launch_order. Ask the owner to choose in the native launch-order panel. A proposal or contract approval is NOT launch authorization. Empty edges permit all independently ready work; explicit owner ordering edges wait for prior launch, not completion/acceptance. A changed exact plan/task needs a new choice. Never submit an owner choice yourself.
 Use writhelm_prepare_dispatch with the prepared task intent IDs and bounded check IDs to record that exact graph first. It generates service-bound resource/preparation/start identities without reserving or launching work. Declare safeRepeat honestly for each check; unknown effects never become permission to rerun. Missing verificationConfigured is a visible later verification hold, not permission to invent a command or waive tests.
-Read tools default to readable text and adapter-managed wr1_ references. Follow those references with the SAME read tool; do not reconstruct hashes or substitute latest versions after a stale/expired/denied read. Query references explicitly re-list current navigation; exact references pin immutable selectors/generations. Read handles are not canonical knowledge/work references, approval or authority: request format:canonical only when exact wire metadata is needed to construct an authorized command. Preserve completeness, source text and recorded provenance/status; a proposed or merely read document is not automatically approved.
+Read tools default to readable text and adapter-managed wr1_ references. Knowledge read parameters are flat named values (operation plus cursor/pageSize/ids/digests), never a nested or JSON-encoded subject; the adapter composes the exact wire input. Follow those references with the SAME read tool; do not reconstruct hashes or substitute latest versions after a stale/expired/denied read. Query references explicitly re-list current navigation; exact references pin immutable selectors/generations. Read handles are not canonical knowledge/work references, approval or authority: request format:canonical only when exact wire metadata is needed to construct an authorized command. Preserve completeness, source text and recorded provenance/status; a proposed or merely read document is not automatically approved.
 Project mutation belongs to exact service-bound execution, never unrestricted editing by this primary session or a generic subagent. A ready task is not itself a native execution permit. Current rights, complete pinned inputs, resource claims and native safety must pass immediately before launch. If runtime qualification is unavailable, say work is held; do not claim implementation has started.
 Use writhelm_prepare_worker for the ready-task reservation/passive-receiver/enrollment/bind sequence, not hand-written native IDs or a generic subagent. Its binding-confirmed phase is NOT active execution or evidence that a model started. Retain preparationId and exact selection for recovery. If preparation is held, resolve its actual blocker without inventing a profile qualification or bypassing the service.
 After recording a canonical dispatch plan through the service, activate that exact plan with writhelm_activate_dispatch. This is an internal planning step, not a user button or mode switch. The client reconciles the retained plan automatically after restart; activation does not override task, authority or qualification checks. Never invent another plan identity to bypass an uncertain original effect.
@@ -75,7 +84,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
   custody: LinuxNativeCustody, config: PrimaryConfiguration, onBound?: (sessionID:string)=>Promise<void>,
   context?:()=>NativeContextAdmission) {
   await config.activationStage?.("primary-validation-requested")
-  if(process.platform!=="linux"||ctx.app.version!=="2.2.5"||!path.isAbsolute(config.workRoot)
+  if(process.platform!=="linux"||!["2.2.5","2.4.2"].includes(ctx.app.version)||!path.isAbsolute(config.workRoot)
     ||![config.controllerId,config.controllerCredentialId,config.projectId].every(id=>uuidPattern.test(id)))nativeUnavailable()
   const workRoot=await fs.realpath(config.workRoot)
   if(workRoot!==config.workRoot||ctx.location.directory!==workRoot)nativeUnavailable()
@@ -249,6 +258,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
       try {
         if(await selected(event.sessionID)==="assignment")return
         if(event.action==="question"||event.action==="read")return // preserve native read/secret/directory/owner policies
+        if((event.action==="glob"||event.action==="grep")&&(await requireRole(event.sessionID)).role==="importer")return
       } catch { /* unknown/unavailable primary never falls through to native execution */ }
       event.effect="deny";event.message="Writhelm primary cannot execute project/OS actions; use the governed task/worker workflow"
     }))
@@ -272,7 +282,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
       for(const [name,route,allowed] of [["writhelm_knowledge_command","commands",planningKnowledgeCommands],
         ["writhelm_knowledge_read","reads",planningKnowledgeReads]] as const)editor.add({name,
         description:route==="reads"
-           ?"Typed current-authorized knowledge read: operation + subject, or an exact wr1_ reference. Project/version injected by adapter. Readable output by default; no manual hashes or latest fallback. Operation help uses writhelm_schema(name='knowledge-read1')."
+           ?"Typed current-authorized knowledge read with FLAT parameters: operation plus its named parameters (cursor, pageSize, pendingOnly, documentId, revisionId, clauseId, id, exact digests), or an exact wr1_ reference. Never nest or JSON-encode parameters; the adapter composes the exact subject and injects project/version. Readable output by default; no manual hashes or latest fallback. Operation help uses writhelm_schema(name='knowledge-read1')."
            :"Typed canonical knowledge command: operation, requestKey, payload. Prefer writhelm_propose_document and writhelm_request_review for document/review authoring; they prepare byte ranges, hashes and exact source refs. No owner actions.",
           input:route==="reads"?typedKnowledgeReadInput:{
             type:"object",
@@ -283,13 +293,14 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
                 properties:{operation:{const:operation},requestKey:{type:"string",pattern:uuidPattern.source},payload}}
             })},
          execute:async(input,actual)=>{
-          if(await selected(actual.sessionID)!=="controller")nativeUnavailable()
+          if(await selected(actual.sessionID)!=="controller")
+            throw new Error("Writhelm "+(route==="reads"?"knowledge read":"knowledge command")+" held: this chat is not the planning controller for this project. No command was sent.")
           if(route==="reads"){
             try{
               const channel=await registry.planningKnowledgeChannel(actual)
                return await modelReads.read("knowledge",channel,actual.sessionID,typedReadInput(input,config.projectId),allowed,actual.signal)
             }catch(error){
-               if(error instanceof ModelReadFault)return {content:`Writhelm knowledge read held: ${error.code}\nNo source content returned. Use typed operation/subject inputs; references are never refreshed automatically.`}
+               if(error instanceof ModelReadFault)return {content:`Writhelm knowledge read held: ${error.code}\nNo source content returned. Use flat operation parameters or an exact reference; references are never refreshed automatically.`}
               throw error
             }
           }
@@ -357,7 +368,8 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
         input:{type:"object",additionalProperties:false,required:["name"],properties:{name:{type:"string",enum:Object.keys(config.schemas)},
           operation:{type:"string",maxLength:128},definition:{type:"string",maxLength:128},file:{type:"string",maxLength:256},offset:{type:"integer",minimum:0}}},
         execute:async(input,actual)=>{
-          if(await selected(actual.sessionID)!=="controller")nativeUnavailable()
+          if(await selected(actual.sessionID)!=="controller")
+            throw new Error("Writhelm schema help held: this chat is not the planning controller for this project. No help was returned.")
           return {content:modelContractHelp(config.schemas,input)}
         },options:{codemode:false}})
     }))
@@ -386,7 +398,7 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
   enrollment:Pick<AutomaticEnrollmentClient,"openSession">,
   activate:(binding:AutomaticSessionEnrollment,signal:AbortSignal)=>Promise<AutomaticSessionRuntime>,
   assignment:(sessionID:string)=>Promise<AutomaticSessionRuntime|undefined>){
-  if(process.platform!=="linux"||ctx.app.version!=="2.2.5")nativeUnavailable()
+  if(process.platform!=="linux"||!["2.2.5","2.4.2"].includes(ctx.app.version))nativeUnavailable()
   const location=await fs.realpath(ctx.location.directory)
   await custody.initialize();await custody.requireOutside(location)
   const abort=new AbortController(),registrations:Array<{dispose():Promise<void>}>=[]
@@ -396,9 +408,9 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
   const ensure=async(sessionID:string):Promise<AutomaticSessionRuntime>=>{
     if(closed||streamFailed||!await belongs(sessionID))nativeUnavailable()
     const delegated=await assignment(sessionID)
-    if(delegated){
-      if(delegated.sessionID!==sessionID||delegated.role!=="assignment")nativeUnavailable()
-      await delegated.current();if(closed||streamFailed)nativeUnavailable();return delegated
+     if(delegated){
+       if(delegated.sessionID!==sessionID||delegated.role!=="assignment")nativeUnavailable()
+       await delegated.current();if(closed||streamFailed)nativeUnavailable();return delegated
     }
     let current=pending.get(sessionID)
     if(!current){
@@ -455,6 +467,24 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
   }
   let stream:Promise<void>|undefined
   try {
+    // Attach the live session stream before any hook registration: OpenCode 2.4.2 serves
+    // session creation before a location plugin finishes loading, and a session.created
+    // published before attachment is never replayed to this subscription.
+     stream=(async()=>{
+        try {
+          for await(const event of ctx.event.subscribe({types:["session.created"],signal:abort.signal})){
+           // The native event bus can include another location's sessions. A scoped SDK lookup
+           // may refuse those: that is not loss of the event stream, nor planner admission.
+           // Actual prompt/model/tool hooks still perform the strict lookup and hold on errors.
+            try{
+              const local=await belongs(event.data.sessionID)
+              if(local)void ensure(event.data.sessionID).catch(()=>{})
+            }
+            catch{/* unavailable/foreign event never enrolls or disables this location's stream */}
+         }
+         if(!abort.signal.aborted)streamFailed=true
+        }catch{if(!abort.signal.aborted)streamFailed=true}
+    })()
     registrations.push(await ctx.session.hook("prompt",async event=>{if(await belongs(event.sessionID))await (await ensure(event.sessionID)).admitPrompt(event)}))
     registrations.push(await ctx.session.hook("context",async event=>{
       if(!await belongs(event.sessionID))return
@@ -485,23 +515,26 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
     registrations.push(await ctx.permission.hook("evaluate",async event=>{
       if(!await belongs(event.sessionID))return
       try {
-        const runtime=await ensure(event.sessionID);await runtime.admitTool(event.sessionID)
-        if(runtime.role==="assignment"||event.action==="question"||event.action==="read")return
+         const runtime=await ensure(event.sessionID);await runtime.admitTool(event.sessionID)
+         if(runtime.role==="assignment"||event.action==="question"||event.action==="read")return
+         if((event.action==="glob"||event.action==="grep")&&(await runtime.primaryMode?.())?.role==="importer")return
       }catch{/* hold unknown/unavailable session instead of ordinary execution */}
       event.effect="deny";event.message="Writhelm session initialization or scoped execution is held"
     }))
-    stream=(async()=>{
-      try {
-        for await(const event of ctx.event.subscribe({types:["session.created"],signal:abort.signal})){
-          // The native event bus can include another location's sessions. A scoped SDK lookup
-          // may refuse those: that is not loss of the event stream, nor planner admission.
-          // Actual prompt/model/tool hooks still perform the strict lookup and hold on errors.
-          try{if(await belongs(event.data.sessionID))void ensure(event.data.sessionID).catch(()=>{})}
-          catch{/* unavailable/foreign event never enrolls or disables this location's stream */}
-        }
-        if(!abort.signal.aborted)streamFailed=true
-      }catch{if(!abort.signal.aborted)streamFailed=true}
-    })()
+    // OpenCode 2.4.2 startup reconciliation (see moduleEvaluated above): sessions created
+    // after this module evaluated but before the live subscription attached are exactly the
+    // ones the event stream would have delivered. ensure() still applies every custody,
+    // history and binding check, so older or foreign sessions are never claimed here.
+    try{
+      const listed=await ctx.session.list({directory:location,order:"desc",limit:100})
+      for(const info of Array.isArray(listed?.data)?listed.data:[]){
+        if(closed||!info||typeof info.id!=="string"||info.parentID||info.fork||info.revert)continue
+        const created=info.time?.created
+        if(!Number.isInteger(created)||created<moduleEvaluated||pending.has(info.id))continue
+        if(await custody.read("automatic-session",info.id)!==undefined)continue
+        void ensure(info.id).catch(()=>{})
+      }
+    }catch{/* best-effort reconciliation: hooks and the custody scan still guard admission */}
     // A reopened location has no session.created event. Recover only protected original intents;
     // never enumerate arbitrary native sessions and silently turn them into planners.
     for(const entry of await custody.scan("automatic-session")){
@@ -510,7 +543,7 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
       if(await custody.read("automatic-session",intent.sessionID)!==entry.raw)nativeUnavailable()
       if(intent.directory===location)void ensure(intent.sessionID).catch(()=>{})
     }
-    return {ensure,get held(){return closed||streamFailed},async close(){
+     return {ensure,get held(){return closed||streamFailed},async close(){
       closed=true;abort.abort()
       for(const registration of registrations.reverse())await registration.dispose()
       await stream;await Promise.allSettled(pending.values())

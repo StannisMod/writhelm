@@ -7,6 +7,7 @@ import { createRoot } from "solid-js"
 import * as solid from "solid-js"
 import * as effect from "effect"
 import * as sdk from "@opencode/plugin/gui"
+import * as rpc from "@opencode/plugin/rpc"
 import { createRequire } from "node:module"
 import { runInNewContext } from "node:vm"
 import { readFileSync } from "node:fs"
@@ -84,7 +85,7 @@ try{
   const sandbox:any={console,process,Buffer,URL,TextDecoder,TextEncoder,document,window,setTimeout,clearTimeout,setInterval,clearInterval,
     AbortSignal,AbortController,fetch,performance,module:{exports:{}},exports:{}}
   sandbox.exports=sandbox.module.exports
-  sandbox.require=(id:string)=>id==="@opencode/plugin/gui"?sdk:id==="solid-js"?solid:id==="effect"?effect:
+  sandbox.require=(id:string)=>id==="@opencode/plugin/gui"?sdk:id==="@opencode/plugin/rpc"?rpc:id==="solid-js"?solid:id==="effect"?effect:
     id==="electron"?{dialog:{}}:require(id)
   runInNewContext(readFileSync(new URL("../../dist/gui-experimental.cjs",import.meta.url),"utf8"),sandbox)
   const definition=sandbox.module.exports.default??sandbox.module.exports

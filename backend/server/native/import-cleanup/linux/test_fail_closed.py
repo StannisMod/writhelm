@@ -168,6 +168,21 @@ class FailClosedTest(unittest.TestCase):
             self.assertEqual(self.call(request(2)), "SOURCE_CHANGED")
             self.assertEqual(source.read_bytes(), b"changed")
 
+    def test_repeated_generation_handoff_keeps_original_pending_intent(self):
+        with tempfile.TemporaryDirectory(dir=self.base) as directory:
+            source, custody, original, remainder, request = self.fixture(directory, True)
+            self.assertEqual(self.call(request(1)), "FENCED")
+            self.call(request(2), "captured")
+            retained = next(custody.glob("*/*/request")).read_bytes()
+            self.assertEqual(self.call(request(1, b"n" * 16, b"t" * 16)), "FENCED")
+            self.assertEqual(self.call(request(1, b"z" * 16, b"n" * 16)), "FENCED")
+            self.assertFalse(source.exists())
+            self.assertEqual(self.call(request(4, b"n" * 16, b"t" * 16)), "STALE")
+            self.assertEqual(self.call(request(4, b"z" * 16, b"t" * 16)), "AFTER")
+            self.assertEqual(source.read_bytes(), remainder)
+            self.assertEqual(next(custody.glob("*/*/request")).read_bytes(), retained)
+            self.assertEqual(next(custody.glob("*/*/before")).read_bytes(), original)
+
     def test_old_generation_cannot_apply(self):
         with tempfile.TemporaryDirectory(dir=self.base) as directory:
             source, _, original, _, request = self.fixture(directory)

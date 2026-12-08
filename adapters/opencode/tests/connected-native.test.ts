@@ -102,6 +102,24 @@ function fixture(reviewer=false) {
     lose() { loseReply = true }, noWake() { admitWithoutWake = true }, forge() { badBody = true } }
 }
 
+test("confirmed later-generation continuation restores without another wake, interrupt or packet mutation",async()=>{
+  const f=fixture()
+  await f.adapter.register();await f.adapter.prepare("k");await f.adapter.deliver("k");f.active()
+  const restored=f.freshAdapter()
+  try{
+    assert.equal(await restored.restoreActive("ses_mock",["k"]),true)
+    await restored.admitTool("ses_mock","read")
+    assert.equal(await restored.restoreActive("ses_mock",["k"]),true)
+    assert.equal(f.wakes,1);assert.equal(f.interrupts,0);assert.equal(f.puts,0)
+    await assert.rejects(restored.restoreActive("ses_foreign",["k"]))
+    await assert.rejects(restored.restoreActive("ses_mock",["k","k"]))
+    f.revoke()
+    assert.equal(await restored.restoreActive("ses_mock",["k"]),false)
+    await assert.rejects(restored.admitTool("ses_mock","read"))
+    assert.equal(f.wakes,1)
+  }finally{await restored.close(true);await f.adapter.close(true)}
+})
+
 test("MOCK exact service packet installs only behind qualified hold; changed source is not overwritten", async () => {
   const f = fixture(); await f.adapter.register(); f.emptyPacket()
   assert.equal(await f.adapter.prepare("k"), true); assert.equal(f.puts, 1)

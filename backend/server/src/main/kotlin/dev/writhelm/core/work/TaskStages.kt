@@ -105,3 +105,45 @@ internal fun validateStageResults(task:WTaskRevisions,results:List<WStageResult>
         encodeWStageResult(result)
     }
 }
+
+/** Bind final result consumers to an immutable completed-stage checkpoint,
+ * never the assignment's subsequently mutable checkpoint pointer. */
+internal fun validateStageHandoff(task:WTaskRevisions,results:List<WStageResult>,artifacts:List<WSnapshot>,
+    checkpoint:WorkReference,observations:List<WSource>) {
+    validateStageResults(task,results)
+    workRequire(task.stages.isNotEmpty() && results.size==task.stages.size &&
+        results.last().commits.toSet()==artifacts.toSet() &&
+        artifacts.distinct().size==artifacts.size,WorkProblem.INCOMPLETE_HANDOFF)
+    workRequire(observations.any {
+        (it as? WSourceVariant2Value)?.value?.reference==checkpoint
+    },WorkProblem.INCOMPLETE_HANDOFF)
+}
+
+internal fun validateStageAdvance(task:WTaskRevisions,prior:List<WStageResult>,next:List<WStageResult>,handoff:String) {
+    validateStageResults(task,next)
+    workRequire(next.size in prior.size..prior.size+1 &&
+        next.take(prior.size)==prior,WorkProblem.INVALID_TRANSITION)
+    if(task.stages.isNotEmpty() && handoff=="finished")
+        workRequire(next.size==task.stages.size,WorkProblem.INCOMPLETE_HANDOFF)
+}
+
+/** Review access follows selected immutable result provenance, not producer
+ * assignment state or arbitrary checkpoint references in other records. */
+internal fun stageReviewCheckpoints(task:WTaskRevisions,result:WResults,retrospective:WRetrospectives,
+    resolve:(WorkReference)->WCheckpoints):Set<WorkReference> {
+    if(task.stages.isEmpty())return emptySet()
+    workRequire(retrospective.task==result.task && retrospective.assignment==result.assignment,WorkProblem.INVALID_SUBJECT)
+    val refs=retrospective.observations.mapNotNull {
+        (it.observed as? WSourceVariant2Value)?.value?.reference?.takeIf {ref->ref.identity.family==WorkFamily.CHECKPOINTS}
+    }.filter {ref->
+        val checkpoint=resolve(ref)
+        if(checkpoint.task!=result.task || checkpoint.assignment!=result.assignment ||
+            checkpoint.stageResults.size!=task.stages.size || checkpoint.stageResults.last().commits.toSet()!=result.artifacts.toSet())false
+        else {
+            validateStageHandoff(task,checkpoint.stageResults,result.artifacts,ref,retrospective.observations.map {it.observed})
+            true
+        }
+    }.toSet()
+    workRequire(refs.isNotEmpty(),WorkProblem.INCOMPLETE_HANDOFF)
+    return refs
+}

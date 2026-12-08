@@ -37,6 +37,7 @@ export async function loadNativeImportCleanup(bootstrap:LinuxNativeCustody,custo
     typeof p.helper!=="string"||typeof p.helperDigest!=="string"||typeof p.recoveryRoot!=="string")nativeUnavailable()
   await custody.requireOutside(enrolledSourceRoot)
   await custody.requireOutside(p.recoveryRoot)
+  git?.configureProcessHelper({helper:p.helper,helperDigest:p.helperDigest})
   return new NativeImportCleanup(custody,{helper:p.helper,helperDigest:p.helperDigest,
     sourceRoot:enrolledSourceRoot,recoveryRoot:p.recoveryRoot},admit,git)
 }

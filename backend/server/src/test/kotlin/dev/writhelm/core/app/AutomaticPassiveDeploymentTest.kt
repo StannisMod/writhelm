@@ -32,7 +32,10 @@ class AutomaticPassiveDeploymentTest {
         deployment.provision(UUID.randomUUID(),UUID.randomUUID(),source,third)
         assertNotEquals(original.repository,PassiveRuntimeLayout.read(third)!!.repository)
         assertFails {AutomaticPassiveDeployment(source.resolve("worktrees"),private,git,pin).provision(project,one,source,controller)}
-        assertFails {AutomaticPassiveDeployment(root.resolve("worktrees"),private,git,Digest.of(byteArrayOf(1))).provision(project,one,source,controller)}
+        AutomaticPassiveDeployment(root.resolve("worktrees"),private,git,Digest.of(byteArrayOf(1))).provision(project,one,source,controller)
+        assertContentEquals(original.bytes,PassiveRuntimeLayout.read(controller)!!.bytes,
+            "Historical Git digest is not an executable pin or permission to rewrite the original")
+        assertFails {AutomaticPassiveDeployment(root.resolve("worktrees"),private,Path.of("/usr/bin/false"),pin).provision(project,one,source,controller)}
         val catalogue=Files.list(controller.resolve("bootstrap")).use {it.findFirst().orElseThrow()}
         Files.writeString(catalogue,"unknown original")
         assertFails {deployment.provision(project,one,source,controller)}

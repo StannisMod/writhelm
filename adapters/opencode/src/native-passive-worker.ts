@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import * as fs from "node:fs/promises"
 import path from "node:path"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type { OpenCodeClient } from "@opencode/client"
 import { isSessionNotFoundError } from "@opencode/client"
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
@@ -20,6 +20,8 @@ export type PassiveWorkerConfiguration=Readonly<{
 const parse=(raw:string)=>exactJSON(raw,nativeUnavailable)
 const same=(a:unknown,b:unknown)=>contextJSON(a)===contextJSON(b)
 const permission=Object.freeze([Object.freeze({action:"*",resource:"*",effect:"deny" as const})])
+export type StageBoundaryRequest=Readonly<{assignmentId:string;generation:string;executionId:string;stageId:string;
+  requestKey:string;commandFingerprint:string;snapshot:GitSnapshot}>
 
 /** Reserve precedes this helper. It creates ONLY passive receivers, never a native prompt/wake,
  * delegation, bind, resource release or a writer-fencing fact. Original dispatch is durable before
@@ -45,9 +47,15 @@ export class NativePassiveWorkers {
       !same(i.payload.assignment,{assignmentId,generation:BigInt(generation)})||i.payload.expectedSession!==intended.nativeSessionId||i.payload.expectedWorkspace!==data.workspaceId||
       task.family!=="task-revisions"||!same(task.key,data.task)||task.payload?.state!=="executable"||
        profile.family!=="profiles"||!same(profile.key,data.profile)||!same(manifest.key,data.manifest?.key))nativeUnavailable()
-    await this.launchAdmission?.({task:task.key,manifest:data.manifest,profile:data.profile,
-      resources:data.requiredResources,reviewSubjects:data.reviewSubjects},signal)
+    await this.launchAdmission?.({key:a.key,generation:data.generation},signal)
     return {raw,a,i,task,profile,manifest}
+  }
+  /** Read-only source observation under service capture; never reenter service authority. */
+  async reservationSource(snapshotJSON:string,signal:AbortSignal){
+    const snapshot=closedObject(parse(snapshotJSON),["repositoryId","commit","tree","dirtyContentDigest","retainedLocatorId"])
+    if(snapshot.repositoryId!==this.config.repositoryId)nativeUnavailable()
+    await this.git.verifyRetainedSource(this.config.sourceRoot,snapshot as GitSnapshot,signal)
+    return {requestDigest:createHash("sha256").update(snapshotJSON).digest("hex")}
   }
   private async project(signal:AbortSignal){
     const projects=await this.native.project.list({},{signal})
@@ -64,7 +72,6 @@ export class NativePassiveWorkers {
   async prepare(assignmentId:string,generation:string,signal:AbortSignal){
     if(process.platform!=="linux"||!uuidPattern.test(assignmentId)||!/^(0|[1-9][0-9]{0,18})$/.test(generation)||
       BigInt(generation)>9223372036854775807n||signal.aborted)nativeUnavailable()
-    if(generation!=="0")throw new Error("fresh passive preparation cannot replace a rebind/recovery protocol")
     if(await fs.realpath(this.config.sourceRoot)!==this.config.sourceRoot||await fs.realpath(this.config.worktreeParent)!==this.config.worktreeParent)nativeUnavailable()
     const parent=await fs.lstat(this.config.worktreeParent)
     if(!parent.isDirectory()||parent.uid!==process.getuid!()||parent.mode&0o022)nativeUnavailable()
@@ -86,6 +93,26 @@ export class NativePassiveWorkers {
     const modelRef={providerID:model.providerId,id:model.modelId,variant:model.variant??"default"}
     const directory=path.join(this.config.worktreeParent,a.workspaceId)
     const key=contextJSON([assignmentId,generation])
+    // A successor is not a fresh workspace reservation. Only the current service's
+    // explicit rebind state may reuse the immediately preceding owned area. This
+    // observes neither completion nor exclusion: those belong to canonical rebind.
+    if(generation!=="0"){
+      if(a.checkpoint?.family!=="checkpoints"||a.recovery?.family!=="recoveries"||
+        a.checkpoint.key?.projectId!==basis.a.key.projectId||a.recovery.key?.projectId!==basis.a.key.projectId)
+        nativeUnavailable()
+      const priorKey=contextJSON([assignmentId,(BigInt(generation)-1n).toString()])
+      const priorRaw=await this.custody.read("worker-preparation",priorKey)
+      const priorProof=await this.proof(assignmentId,(BigInt(generation)-1n).toString())
+      if(priorRaw===undefined||priorProof===null)nativeUnavailable()
+      const prior=parse(priorRaw)
+      if(prior.assignmentId!==assignmentId||prior.generation!==(BigInt(generation)-1n).toString()||
+        prior.workspaceId!==a.workspaceId||prior.directory!==directory||
+        prior.intendedExecution?.controllerId!==this.config.controllerId||
+        prior.intendedExecution?.nativeHostId!==this.config.hostId||
+        prior.intendedExecution?.executionId===intended.executionId||
+        prior.intendedExecution?.nativeSessionId===intended.nativeSessionId||
+        priorProof.preparationJSON!==priorRaw)nativeUnavailable()
+    }
     const controller=await this.registry.inspect(this.controllerSessionID)
     if(controller?.scope!=="controller"||controller.hostId!==this.config.hostId||!/^[0-9a-f]{64}$/.test(controller.epoch))nativeUnavailable()
     const previous=await this.custody.read("worker-preparation",key)
@@ -100,6 +127,7 @@ export class NativePassiveWorkers {
     const unchanged=async()=>{
       const now=await this.current(assignmentId,generation,signal)
       if(!same(now.a.payload.intendedExecution,intended)||now.a.payload.workspaceId!==a.workspaceId||now.i.key.id!==basis.i.key.id||
+        !same(now.a.payload.checkpoint??null,a.checkpoint??null)||!same(now.a.payload.recovery??null,a.recovery??null)||
         !same(now.task,basis.task)||!same(now.profile,basis.profile)||!same(now.manifest,basis.manifest))nativeUnavailable()
       await this.project(signal)
     }
@@ -117,7 +145,12 @@ export class NativePassiveWorkers {
     if(await this.custody.read("session-create",key)===undefined)await unusedSession()
     const before=await this.inventory(signal)
     const issued=await this.custody.read("worktree-create",key)
-    if(issued===undefined){
+    if(generation!=="0"){
+      // Never recreate, reset, clean or adopt a suffixed area for a successor.
+      // The unchanged inventory and Git verification below must observe the
+      // already-owned exact area with the newly selected canonical clean base.
+      if(issued!==undefined)nativeUnavailable()
+    }else if(issued===undefined){
       if(before.some(p=>p.directory.startsWith(directory)))throw new Error("worktree name collision; no creation attempted")
       try{await fs.lstat(directory);throw new Error("worktree path already exists")}catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}
       await unchanged()
@@ -174,7 +207,8 @@ export class NativePassiveWorkers {
    * no current service request, SDK query, new creation or authority decision is made here. Native
    * cost/time numbers stay opaque; only known scalar identity/model/permission fields are lowered. */
   async proof(assignmentId:string,generation:string){
-    if(!uuidPattern.test(assignmentId)||generation!=="0")nativeUnavailable()
+    if(!uuidPattern.test(assignmentId)||!/^(0|[1-9][0-9]{0,18})$/.test(generation)||
+      BigInt(generation)>9223372036854775807n)nativeUnavailable()
     const raw=await this.custody.read("worker-prepared",contextJSON([assignmentId,generation]))
     if(raw===undefined)return null
     const observed=closedObject(parse(raw),["formatVersion","kind","preparationJSON","nativeInfoJSON","contextCount","inboxCount","nativeRunning","workspaceDirectory","qualification"])
@@ -190,7 +224,8 @@ export class NativePassiveWorkers {
   /** Private read-only observation from the original retained worktree identity. The requested
    * result is a selector, never authority or proof of retention; no service callback occurs here. */
   async resultDiffProof(assignmentId:string,generation:string,resultJSON:string,signal:AbortSignal){
-    if(!uuidPattern.test(assignmentId)||generation!=="0"||typeof resultJSON!=="string"||signal.aborted)nativeUnavailable()
+    if(!uuidPattern.test(assignmentId)||typeof generation!=="string"||!/^(0|[1-9][0-9]{0,18})$/.test(generation)||
+      BigInt(generation)>9223372036854775807n||typeof resultJSON!=="string"||signal.aborted)nativeUnavailable()
     const raw=await this.custody.read("worker-preparation",contextJSON([assignmentId,generation]))
     if(raw===undefined)return null
     const job=closedObject(parse(raw),["formatVersion","assignmentId","generation","intentId","workspaceId","intendedExecution","taskJSON","profileJSON",
@@ -211,5 +246,48 @@ export class NativePassiveWorkers {
     if(!proof)return false
     const job=parse(proof.preparationJSON)
     return job.intendedExecution?.executionId===executionId && proof.resultJSON===contextJSON(parse(resultJSON))
+  }
+  private stageBoundaryKey(requestKey:string,commandFingerprint:string){
+    if(!uuidPattern.test(requestKey)||!/^[a-f0-9]{64}$/.test(commandFingerprint))nativeUnavailable()
+    return contextJSON([requestKey,commandFingerprint])
+  }
+  /** Current observation and historical original are deliberately separate.
+   * Even a repeated uncommitted command must recheck today's clean boundary.
+   * Retention neither publishes the checkpoint nor authorizes a writer. */
+  async retainStageBoundary(input:StageBoundaryRequest,signal:AbortSignal):Promise<string>{
+    const request=closedObject(parse(contextJSON(input)),["assignmentId","generation","executionId","stageId",
+      "requestKey","commandFingerprint","snapshot"]) as StageBoundaryRequest
+    const key=this.stageBoundaryKey(request.requestKey,request.commandFingerprint)
+    if(!uuidPattern.test(request.stageId)||!uuidPattern.test(request.executionId))nativeUnavailable()
+    const proof=await this.resultDiffProof(request.assignmentId,request.generation,contextJSON(request.snapshot),signal)
+    if(!proof)nativeUnavailable()
+    const job=parse(proof.preparationJSON)
+    if(job.intendedExecution?.executionId!==request.executionId)nativeUnavailable()
+    const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
+    const raw=contextJSON({formatVersion:1,request,controllerId:this.config.controllerId,hostId:this.config.hostId,
+      task:parse(job.taskJSON),preparationDigest:hash(proof.preparationJSON),
+      diffSha256:proof.diffSha256,diffByteLength:proof.diffByteLength})
+    await this.custody.retain("stage-boundary",key,raw)
+    const original=await this.stageBoundaryOriginal(request.requestKey,request.commandFingerprint)
+    if(original!==raw)nativeUnavailable()
+    return raw
+  }
+  /** Immutable original only: no source observation, native request, ref write or
+   * recovery effect. Missing originals remain missing after host/service restart. */
+  async stageBoundaryOriginal(requestKey:string,commandFingerprint:string):Promise<string|null>{
+    const raw=await this.custody.read("stage-boundary",this.stageBoundaryKey(requestKey,commandFingerprint))
+    if(raw===undefined)return null
+    const frame=closedObject(parse(raw),["formatVersion","request","controllerId","hostId","task",
+      "preparationDigest","diffSha256","diffByteLength"])
+    const request=closedObject(frame.request,["assignmentId","generation","executionId","stageId",
+      "requestKey","commandFingerprint","snapshot"])
+    if(frame.formatVersion?.value!=="1"||frame.controllerId!==this.config.controllerId||frame.hostId!==this.config.hostId||
+      request.requestKey!==requestKey||request.commandFingerprint!==commandFingerprint||
+      ![request.assignmentId,request.executionId,request.stageId].every(v=>typeof v==="string"&&uuidPattern.test(v))||
+       typeof request.generation!=="string"||!/^(0|[1-9][0-9]{0,18})$/.test(request.generation)||
+       BigInt(request.generation)>9223372036854775807n||!/^[a-f0-9]{64}$/.test(frame.preparationDigest)||
+      !/^[a-f0-9]{64}$/.test(frame.diffSha256)||!frame.diffByteLength||
+      !/^(0|[1-9][0-9]*)$/.test(frame.diffByteLength.value)||contextJSON(frame)!==raw)nativeUnavailable()
+    return raw
   }
 }

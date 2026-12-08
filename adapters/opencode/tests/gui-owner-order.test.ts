@@ -13,6 +13,7 @@ import { createRoot } from "solid-js"
 import * as solid from "solid-js"
 import * as effect from "effect"
 import * as sdk from "@opencode/plugin/gui"
+import * as rpc from "@opencode/plugin/rpc"
 import { parseHTML } from "linkedom"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { LinuxProtectedFiles } from "../src/protected.js"
@@ -48,8 +49,12 @@ test("built owner panel requires explicit exact native selection; same persisted
   const proposal=await order.propose({proposalId:id(8),planRefJSON:contextJSON({family:"dispatch-plans",key:{projectId:id(2),id:id(7)},digest:sha(plan)}),
     tasks:[{taskJSON:contextJSON({family:"task-revisions",key:record.key,digest:sha(raw)}),after:[]}]})
   const {document,window}=parseHTML("<html><body></body></html>")
+  // Electron documents have a real URL; Linkedom's null default cannot resolve the
+  // GUI bundle's import.meta.url compatibility expression.
+  Object.defineProperty(document,"baseURI",{value:new URL("../../dist/gui-experimental.cjs",import.meta.url).href})
   Object.assign(globalThis,{document,window})
   const provided=new Map<any,any>(),panels:any[]=[],opens:any[]=[],timers=new Set<()=>void>()
+  const importAdmissions:any[]=[]
   let selects=0,selectedReply=false,dispose=()=>{},disposePanel=()=>{},close=async()=>{},allowRead=true
   const fetcher:typeof fetch=async(_url,input)=>{
     const request=JSON.parse(String(input?.body))
@@ -62,14 +67,26 @@ test("built owner panel requires explicit exact native selection; same persisted
     document,window,AbortController,AbortSignal,fetch:fetcher,performance,setTimeout,clearTimeout,
     setInterval:(fn:()=>void)=>{timers.add(fn);return fn},clearInterval:(fn:()=>void)=>timers.delete(fn),module:{exports:{}},exports:{}}
   sandbox.exports=sandbox.module.exports
-  sandbox.require=(name:string)=>name==="@opencode/plugin/gui"?sdk:name==="solid-js"?solid:name==="effect"?effect:name==="electron"?{dialog:{}}:require(name)
+  sandbox.require=(name:string)=>name==="@opencode/plugin/gui"?sdk:name==="@opencode/plugin/rpc"?rpc:name==="solid-js"?solid:name==="effect"?effect:name==="electron"?{dialog:{}}:require(name)
   runInNewContext(readFileSync(new URL("../../dist/gui-experimental.cjs",import.meta.url),"utf8"),sandbox)
   const definition=sandbox.module.exports.default??sandbox.module.exports
   const caller={window:1,signal:new AbortController().signal}
   try{
     close=await definition.main({app:{platform:"desktop",version:"2.2.5"},options:{},
-      client:{session:{get:async()=>({id:session.id,location:{directory:work}})},project:{list:async()=>[{canonical:work,sandboxes:[]}]}},
+      client:{session:{get:async()=>({id:session.id,location:{directory:work}})},project:{list:async()=>[{canonical:work,sandboxes:[]}]},
+        rpc:()=>({admitController:async(input:any,options:any)=>{
+          importAdmissions.push({input,location:options.location})
+          return runInNewContext("("+JSON.stringify({kind:"governed-planning",role:"controller",
+            sessionID:"ses_wrong_import_chat",projectId:id(2)})+")",sandbox)
+        }})},
       windows:{get:()=>({}),on:()=>{}},storage:{store:()=>({value:{root:""},set(){}})},provide:(token:any,value:any)=>provided.set(token,value)})
+    const imports=[...provided.values()].find(p=>p.start&&p.freeze&&p.activate&&p.view)
+    // Match structured RPC/IPC decoding into the plugin realm, not foreign VM prototypes.
+    const importInput=runInNewContext("("+JSON.stringify({session:{key:session.key,id:session.id,server:"sidecar",directory:work,projectRoot:work}})+")",sandbox)
+    const rejectedImport=await imports.view(importInput,caller)
+    assert.equal(rejectedImport.ok,false,"Wrong native admission cannot proceed to importer enrollment or owner action")
+    assert.equal(rejectedImport.code,"UNAVAILABLE")
+    assert.deepEqual(JSON.parse(JSON.stringify(importAdmissions)),[{input:{sessionID:session.id},location:{directory:work}}])
     createRoot(d=>{
       dispose=d
       definition.setup({app:{platform:"desktop",version:"2.2.5"},id:"writhelm-opencode",sessions:{current:()=>session},

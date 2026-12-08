@@ -322,6 +322,15 @@ internal fun validateWorkShape(p: WorkPayload) {
         is WIntegrationsPayload -> { family(p.value.result,WorkFamily.RESULTS);family(p.value.applicability,WorkFamily.EVIDENCE_APPLICABILITY);p.value.evidence.forEach { family(it,WorkFamily.EVIDENCE) } }
         is WSourceCutsPayload -> shape(p.value.nativeMessages.map { it.messageId }.distinct().size==p.value.nativeMessages.size)
         is WControllerContinuationsPayload -> p.value.let { v ->
+            shape(v.continuationVersion in 1L..2L && (v.continuationVersion==2L)==(v.progress!=null))
+            if(v.continuationVersion==1L)shape(v.entries.all { it.tasks.isNotEmpty() })
+            if(v.continuationVersion==2L && v.frontier.isEmpty())
+                shape(v.entries.all { it.tasks.isEmpty() && it.entry.remainingObligationIds.isEmpty() } && v.pending.isEmpty())
+            v.progress?.let { progress ->
+                shape((progress.completedWork+progress.remainingWork).all { it>=0 && it<v.entries.size })
+                shape(progress.completedWork.distinct()==progress.completedWork &&
+                    progress.remainingWork.distinct()==progress.remainingWork)
+            }
             shape(v.frontier.map { it.task }.distinct().size==v.frontier.size)
             unique(v.frontier.flatMap { it.assignments }.map { it.assignmentId })
             shape(v.source.nativeMessages.map { it.messageId }.distinct().size==v.source.nativeMessages.size)

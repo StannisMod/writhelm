@@ -144,6 +144,12 @@ internal class H1Imports(private val storeId: UUID,private val evidence: H1Impor
         if(operation in setOf("register_project","register_controller","revoke_credential","rotate_credential","revoke_access","replace_grants",
                 "revoke_delegation","revoke_delegated_credential","rotate_delegated_credential"))
             return credential.scope==CredentialScope.Project && base.authority.owner(credential,project)
+        // Shared chat continuation is not ordinary task planning or an import
+        // effect. Existing native cut/current-rights admission still applies.
+        if(operation=="record_controller_continuation")
+            return !active.state.ownershipFrozen && active.state.phase!=ImportPhase.AWAITING_CONSENT &&
+                base.authority.controller(credential,project)==active.state.owner.controllerId &&
+                base.authority.workAllows(credential,project,WorkPermission.TASK_PLAN)
         // Writing recovered documents is an import operation, not ordinary planning/dispatch.
         return operation=="propose_revision" && !active.state.ownershipFrozen && active.state.phase==ImportPhase.RECONSTRUCTING &&
             base.authority.controller(credential,project)==active.state.owner.controllerId &&

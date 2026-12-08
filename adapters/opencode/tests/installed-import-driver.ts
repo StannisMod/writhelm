@@ -15,6 +15,19 @@ const c=JSON.parse(await fs.readFile(process.argv[2]!,"utf8"))
 const custody=new LinuxNativeCustody(path.join(c.root,"native"),[c.source]);await custody.initialize()
 const bootstrap=new LinuxNativeCustody(path.join(c.root,"bootstrap"),[c.source]);await bootstrap.initialize()
 const importCustody=await loadImportCustody(bootstrap,custody,c.source)
+if(c.gitCut){
+  const retain=importCustody.retain.bind(importCustody)
+  importCustody.retain=async(kind,key,raw)=>{
+    const result=await retain(kind,key,raw)
+    if(kind==="import-git-dispatch"){
+      try{
+        await fs.writeFile(path.join(c.root,"git-crash-once"),"original dispatch retained\n",{mode:0o600,flag:"wx"})
+      }catch(error){if((error as NodeJS.ErrnoException).code==="EEXIST")return result;throw error}
+      process.exit(86) // Actual coordinator loss, not a fabricated closed/receipt.
+    }
+    return result
+  }
+}
 const client=new NativeRuntimeClient(c.serviceOrigin,c.serviceProof,c.storeId,c.projectId,c.controllerId,c.hostId)
 const git=new NativeImportGit(c.source,c.projectId,importCustody,path.join(path.dirname(importCustody.root),"import-git"),
   id=>client.importGitPlan(c.token,id,AbortSignal.timeout(7000)))

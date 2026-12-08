@@ -83,7 +83,7 @@ export class ConnectedNativeAdapter {
       && e.instructions.every(expected => managed.some(entry => entry.key === expected.key && entry.value === expected.value))
   }
   async register(include:(sessionID:string)=>boolean=()=>true) {
-    check(process.platform === "linux" && this.ctx.app.version === "2.2.5", "unqualified native platform/version")
+    check(process.platform === "linux" && ["2.2.5","2.4.2"].includes(this.ctx.app.version), "unqualified native platform/version")
     const context = await this.ctx.session.hook("context", async event => {
       if (!include(event.sessionID)||!this.bridge.managed(event.sessionID)) return
       await this.admitContext(event.sessionID)
@@ -363,14 +363,37 @@ export class ConnectedNativeAdapter {
     check(this.gates.get(e.sessionID) === gate && !this.bindingHolds.has(e.sessionID) && current === "active", "native gate changed during release recapture")
     if (gate.closed) { gate.closed = false; gate.resolve() }
   }
-  async close() {
+  /** Restore an already-confirmed cooperative continuation. No synthetic input,
+   * prompt, interrupt, permission mutation or new dispatch claim is issued. */
+  async restoreActive(sessionID:string,keys:readonly string[]):Promise<boolean> {
+    check(!this.closed&&keys.length<=256&&new Set(keys).size===keys.length,"invalid recovery inventory")
+    const matches:RetainedConnectedEnvelope[]=[]
+    for(const key of keys){
+      const e=await this.envelope(key)
+      check(e.sessionID===sessionID,"foreign recovery receiver")
+      if(await this.bridge.current(e)==="active"&&await this.packet(e)&&await this.reconcile(key)==="matched-wake")matches.push(e)
+    }
+    check(matches.length<=1,"ambiguous current continuation originals")
+    if(!matches.length)return false
+    const next=matches[0]!,previous=this.gates.get(sessionID)
+    if(previous&&previous.envelope.digest!==next.digest){
+      check(previous.envelope.bindingJSON===next.bindingJSON,"recovery cannot change a native binding")
+      previous.closed=true;previous.reject(new Error("Previous local continuation admission replaced by confirmed original"))
+      this.gates.delete(sessionID)
+    }
+    // A binding-only pause hold is not silently erased by restoration.
+    await this.release(next.key)
+    return true
+  }
+  async close(releaseOwnedHooks=false) {
     this.closed = true
     for (const gate of this.gates.values()) if (gate.closed) gate.reject(new Error("native adapter closed while admission held"))
     // Closing a controller is not proof that managed writers stopped. Keep fail-closed admission
     // hooks for still-managed sessions; qualified shutdown/reload must reconcile their actual effects.
-    if ([...this.gates.values()].some(gate => this.bridge.managed(gate.envelope.sessionID))
-      || [...this.bindingHolds.keys()].some(session => this.bridge.managed(session))) return
+    if (!releaseOwnedHooks&&([...this.gates.values()].some(gate => this.bridge.managed(gate.envelope.sessionID))
+      || [...this.bindingHolds.keys()].some(session => this.bridge.managed(session)))) return
     for (const dispose of this.disposals.splice(0)) await dispose()
     this.gates.clear()
+    this.bindingHolds.clear();this.cooperativePauses.clear();this.cooperativeTargets.clear()
   }
 }

@@ -15,14 +15,17 @@ export class NativeImportOwner {
   constructor(private readonly scope:Scope,private readonly custody:Pick<LinuxNativeCustody,"retain"|"read">,
     private readonly mode:()=>Promise<Mode>,private readonly enrollment:()=>Promise<{rootBinding:string}>,
     private readonly send:(route:"commands"|"reads",raw:string)=>Promise<string>,
-    private readonly native?:(operation:string,payload:Record<string,unknown>)=>Promise<any>){}
+    private readonly native?:(operation:string,payload:Record<string,unknown>)=>Promise<any>,
+    private readonly hostId?:string){}
   private key(purpose:string){return contextJSON([this.scope,purpose])}
   private warningDigest(){return hash(contextJSON({scope:this.scope,warning:importWarning}))}
   private async command(requestKey:string,operation:string,payload:unknown){
     const raw=contextJSON({formatVersion:3,projectId:this.scope.projectId,requestKey,operation,payload})
     await this.custody.retain("import-owner-command",this.key(requestKey),raw)
     const result=exactJSON(await this.send("commands",raw),nativeUnavailable)
-    if(result.kind!=="settled"||result.outcome?.kind!=="success")nativeUnavailable()
+    if(result.kind!=="settled"||result.outcome?.kind!=="success"||
+      result.identity?.projectId!==this.scope.projectId||result.identity?.requestKey!==requestKey||
+      result.identity?.operation!==operation)nativeUnavailable()
   }
   async view(){
     const mode=await this.mode()
@@ -30,11 +33,13 @@ export class NativeImportOwner {
     if(mode.importId){
       const read=exactJSON(await this.send("reads",contextJSON({formatVersion:1,projectId:this.scope.projectId,
         operation:"read_import",subject:{importId:mode.importId}})),nativeUnavailable)
-      if(read.kind!=="read"||read.operation!=="read_import")nativeUnavailable()
+      if(read.kind!=="read"||read.operation!=="read_import"||
+        read.data?.projectId!==this.scope.projectId||read.data?.importId!==mode.importId)nativeUnavailable()
       state=read.data
     }
     return {mode,warning:importWarning,warningDigest:this.warningDigest(),
-      startIntentId:identity(this.key("explicit-user-start")),state}
+      startIntentId:identity(this.key("explicit-user-start")),state,
+      targetBinding:{controllerId:this.scope.controllerId,sessionId:this.scope.sessionID,hostId:this.hostId??null}}
   }
   async start(intentId:string,warningDigest:string,editorsClosed:boolean){
     if(!uuidPattern.test(intentId)||warningDigest!==this.warningDigest()||editorsClosed!==true)nativeUnavailable()
@@ -121,12 +126,65 @@ export class NativeImportOwner {
       operation:"observe_cleanup_effect",payload:{sourceId,evidence:result.receiptDigest}}})
     return {view:await this.view(),effect:result}
   }
-  async checkpoint(version:string){
+  async checkpoint(version:string,recover=false){
     if(!this.native)nativeUnavailable()
     const view=await this.view()
     if(view.mode.role!=="importer"||view.mode.phase!=="FINALIZING"||view.mode.version!==version)nativeUnavailable()
-    const receipt=await this.native("import-git-checkpoint",{importId:view.mode.importId})
+    const receipt=await this.native(recover?"import-git-recover":"import-git-checkpoint",{importId:view.mode.importId})
     if(typeof receipt!=="string")nativeUnavailable()
     return {view:await this.view(),checkpoint:exactJSON(receipt,nativeUnavailable)}
+  }
+  /** Owner-directed handoff only. Freeze, native fence and activation are separate;
+   * none resumes a pending cleanup intent. Exact requests survive lost replies. */
+  async freeze(version:string,targetControllerId:string,targetSessionId:string,hostId:string){
+    if(![targetControllerId,hostId].every(v=>uuidPattern.test(v))||
+      !/^ses.{0,253}$/.test(targetSessionId)||!/^(0|[1-9][0-9]{0,18})$/.test(version))nativeUnavailable()
+    const key=this.key("freeze:"+version)
+    let raw=await this.custody.read("import-owner-transfer",key)
+    if(raw===undefined){
+      const view=await this.view()
+      if(!view.mode.importId||view.mode.version!==version||view.mode.role!=="importer"&&view.mode.role!=="awaiting-consent")
+        nativeUnavailable()
+      const generation=(BigInt(view.mode.generation!)+1n).toString()
+      raw=contextJSON({importId:view.mode.importId,version,generation:view.mode.generation,
+        target:{controllerId:targetControllerId,sessionId:targetSessionId,generation},host:hostId,
+        id:identity(this.key("transfer:"+view.mode.importId+":"+version))})
+      await this.custody.retain("import-owner-transfer",key,raw)
+    }
+    const original=exactJSON(raw,nativeUnavailable)
+    if(original.target.controllerId!==targetControllerId||original.target.sessionId!==targetSessionId||original.host!==hostId)
+      nativeUnavailable()
+    const requestKey=identity(this.key("freeze-command:"+original.id))
+    await this.command(requestKey,"import_freeze_ownership",{command:{formatVersion:1,projectId:this.scope.projectId,
+      importId:original.importId,requestKey,expectedVersion:original.version,
+      expectedOwnershipGeneration:original.generation,operation:"freeze_ownership",
+      payload:{id:original.id,target:original.target,host:original.host}}})
+    return this.view()
+  }
+  async activate(version:string){
+    if(!this.native||!/^(0|[1-9][0-9]{0,18})$/.test(version))nativeUnavailable()
+    const key=this.key("activate:"+version)
+    let raw=await this.custody.read("import-owner-activation",key)
+    if(raw===undefined){
+      const view=await this.view(),state=(view.state as any)?.state
+      const transfer=state?.ownership?.at(-1)
+      if(view.mode.version!==version||view.mode.role!=="held"||!transfer||transfer.fence!==null||
+        transfer.target.controllerId!==this.scope.controllerId||transfer.target.sessionId!==this.scope.sessionID)
+        nativeUnavailable()
+      // The native fence is idempotent and independently checks current canonical
+      // target/host. An unknown writer holds here; never activate from old receipts.
+      const fenced=await this.native("import-ownership-fence",{importId:view.mode.importId,transferId:transfer.id})
+      if(fenced?.status!=="FENCED"||!/^[a-f0-9]{64}$/.test(fenced.evidence))nativeUnavailable()
+      const requestKey=identity(this.key("activate-command:"+transfer.id))
+      raw=contextJSON({formatVersion:3,projectId:this.scope.projectId,requestKey,
+        operation:"import_activate_ownership",payload:{command:{formatVersion:1,projectId:this.scope.projectId,
+          importId:view.mode.importId,requestKey,expectedVersion:version,
+          expectedOwnershipGeneration:view.mode.generation,operation:"activate_ownership",
+          payload:{id:transfer.id,evidence:fenced.evidence}}}})
+      await this.custody.retain("import-owner-activation",key,raw)
+    }
+    const original=exactJSON(raw,nativeUnavailable)
+    await this.command(original.requestKey,original.operation,original.payload)
+    return this.view()
   }
 }

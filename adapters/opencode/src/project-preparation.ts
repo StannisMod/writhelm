@@ -11,6 +11,7 @@ import type {BoundWorkChannel} from "./connected-tools.js"
 import {provisionHarnessExecutionDeployment} from "./primary-bootstrap.js"
 import {workOperationSchema} from "./model-work.js"
 import {validateModelContract} from "./model-contracts.js"
+import {sendContext} from "./native-context-protocol.js"
 
 const parse=(raw:string)=>exactJSON(raw,nativeUnavailable)
 const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
@@ -107,9 +108,9 @@ export class ProjectPreparation {
     private readonly activity?:{before(raw:string):Promise<void>;after(raw:string,reply:string):Promise<void>}){}
   private async sendCommand(channel:BoundWorkChannel,raw:string,signal:AbortSignal){
     await this.activity?.before(raw)
-    const reply=await channel.send("commands",raw,signal)
-    await this.activity?.after(raw,reply)
-    return parse(reply)
+    const reply=await sendContext(channel,"commands",raw,signal)
+    await this.activity?.after(raw,contextJSON(reply))
+    return reply
   }
   private id(intent:string,purpose:string){return preparationIdentity(this.scope,intent,purpose)}
   private key(intent:string){return contextJSON([this.scope.storeId,this.scope.projectId,this.scope.controllerId,this.scope.sessionID,intent])}
@@ -167,7 +168,7 @@ export class ProjectPreparation {
   /** Full selected approval packets, not a convenience subset of their clauses. Additional norms
    * may be included by their separately approved request IDs. Current pin_consumer checks closure. */
   private async approved(channel:BoundWorkChannel,ids:readonly string[],signal:AbortSignal){
-    if(!Array.isArray(ids)||!ids.length||ids.length>32||new Set(ids).size!==ids.length||ids.some(id=>!uuidPattern.test(id)))nativeUnavailable()
+    if(!Array.isArray(ids)||ids.length>32||new Set(ids).size!==ids.length||ids.some(id=>!uuidPattern.test(id)))nativeUnavailable()
     const refs:any[]=[]
     for(const id of ids){
       const read=async(operation:string)=>parse(await channel.send("reads",contextJSON({formatVersion:1,projectId:this.scope.projectId,operation,subject:{id}}),signal))

@@ -20,11 +20,11 @@ const same = (a: unknown, b: unknown) => contextJSON(a) === contextJSON(b)
  * identify exact task applicability, not a claim that task text proves the observation. */
 export class NativeControllerContinuations {
   constructor(private readonly registry: NativeCredentialRegistry, private readonly sources: NativeContextSources,
-    private readonly custody: LinuxNativeCustody, private readonly profileJSON: string, private readonly governingTaskJSON: string) {}
+    private readonly custody: LinuxNativeCustody, private readonly profileJSON: string, private readonly governingTaskJSON: string | null) {}
   async prepare(sessionID: string, basis: Record<string, any>, extracted: ContextExtraction): Promise<string> {
     const scope = await this.sources.currentScope(sessionID)
     if (scope.scope !== "controller" || extracted.gaps.length || !same(extracted.source.scope, scope)
-      || extracted.source.profileJSON !== this.profileJSON || extracted.source.packet !== basis.packet) nativeUnavailable()
+      || !extracted.progress || extracted.source.profileJSON !== this.profileJSON || extracted.source.packet !== basis.packet) nativeUnavailable()
     const actual = await this.sources.read(sessionID, extracted.source.locatorId, extracted.sourceDigest)
     if (!same(actual, extracted.source) || !same(await this.sources.proof(actual.locatorId), extracted.proof)) nativeUnavailable()
     const renderedBasis = parse(parse(actual.prompt).basis).basis
@@ -32,8 +32,9 @@ export class NativeControllerContinuations {
     const current = await this.registry.controllerContext(sessionID, this.profileJSON)
     if (current.frontierJSON !== basis.frontierJSON || !same(current.plansJSON, basis.plansJSON)
       || current.packet !== basis.packet || current.previousReferenceJSON !== basis.previousReferenceJSON) nativeUnavailable()
-    const frontier = parse(basis.frontierJSON), governingTask = parse(this.governingTaskJSON)
-    if (!Array.isArray(frontier) || !frontier.length || !frontier.some(f => same(f.task, governingTask))) nativeUnavailable()
+    const frontier = parse(basis.frontierJSON), governingTask = this.governingTaskJSON === null ? null : parse(this.governingTaskJSON)
+    if (!Array.isArray(frontier) || governingTask !== null && !frontier.some(f => same(f.task, governingTask))
+      || !frontier.length && governingTask !== null) nativeUnavailable()
     const coverage = new Set(extracted.entries.flatMap(e => [...e.obligationIds]))
     if (basis.obligationIds.some((id: string) => !coverage.has(id))
       || extracted.entries.some(e => e.obligationIds.some(id => !basis.obligationIds.includes(id)))) nativeUnavailable()
@@ -52,7 +53,7 @@ export class NativeControllerContinuations {
     const taskRecords = parse(parse(basis.packet)[0].value).exactTaskContracts
     const entries = extracted.entries.map(e => {
       const applicable = frontier.filter(f => e.obligationIds.some(id => f.obligationIds.includes(id)))
-      const tasks = applicable.length ? applicable.map(f => f.task) : [governingTask]
+      const tasks = applicable.length ? applicable.map(f => f.task) : governingTask === null ? [] : [governingTask]
       const taskSources = tasks.map((task: unknown) => {
         const row = taskRecords.find((r: any) => same(r.key, task))
         if (!row) nativeUnavailable()
@@ -60,24 +61,33 @@ export class NativeControllerContinuations {
       })
       const content = body(contextJSON({ statement: e.text, controllerContinuation: key, originalNativeMessageIds: e.sourceMessageIds,
         nativeSourceLocatorId: actual.locatorId, sourceRoles: "enclosing source is observation provenance; work references are task applicability, not truth/approval" }))
-      return { tasks, entry: { id: randomUUID(), status: e.status, content, sources: taskSources, remainingObligationIds: e.obligationIds,
+      return { ...(tasks.length ? {tasks} : {}), entry: { id: randomUUID(), status: e.status, content, sources: taskSources, remainingObligationIds: e.obligationIds,
         uncertainty: e.uncertainty, exactRequiredFragments: e.exactFragments.map(body) } }
     })
     const pending = new Map<string, any>()
     for (const p of previous?.payload.pending ?? []) pending.set(p.id, p)
+    const chatPending = new Set<string>(previous?.payload.progress?.chatPending ?? [])
     for (const m of actual.pendingNativeMessages) {
+      if (governingTask === null) {
+        chatPending.add(`Native input ${m.messageId} remains outside cut; original subject/body retained in ${actual.locatorId}`)
+        continue
+      }
       const p = { id: randomUUID(), kind: "event", source: null,
         description: `Native input ${m.messageId} remains outside cut; original subject/body retained in ${actual.locatorId}`, responsibleTask: governingTask }
       pending.set(p.id, p)
     }
     for (const description of extracted.pending) {
+      if (governingTask === null) { chatPending.add(description); continue }
       const p = { id: randomUUID(), kind: "obligation", source: null, description, responsibleTask: governingTask }; pending.set(p.id, p)
     }
-    if (pending.size > 256) nativeUnavailable()
-    const report = body(contextJSON({ kind: "controller-context-not-executor-result", controllerContinuation: key, governingTask,
-      source: nativeSource, frontier, statement: "No approval, acceptance, integration, verification or physical completion is asserted" }))
-    const data = { profile: parse(this.profileJSON), previous: previousRef === null ? null : { key: previousRef.key, digest: previousRef.digest },
-      source: nativeSource, frontier, entries, gaps: [], pending: [...pending.values()], report }
+    if (pending.size > 256 || chatPending.size > 256) nativeUnavailable()
+    const report = body(contextJSON({ kind: "controller-context-not-executor-result", controllerContinuation: key,
+      ...(governingTask === null ? {} : {governingTask}),
+      source: nativeSource, ...(frontier.length ? {frontier} : {}), progress: extracted.progress,
+      statement: "No approval, acceptance, integration, verification or physical completion is asserted" }))
+    const data = { continuationVersion: 2, progress: {...extracted.progress,chatPending:[...chatPending]},
+      profile: parse(this.profileJSON), previous: previousRef === null ? null : { key: previousRef.key, digest: previousRef.digest },
+      source: nativeSource, ...(frontier.length ? {frontier} : {}), entries, gaps: [], pending: [...pending.values()], report }
     if (!Array.isArray(basis.reusableBodies)) nativeUnavailable()
     const reusable = new Map(basis.reusableBodies.map((b: any) => [b.digest, b.byteLength.value]))
     const attachments = [...bodies].filter(([digest, text]) => {

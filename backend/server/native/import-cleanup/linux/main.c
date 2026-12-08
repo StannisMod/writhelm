@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
- * Narrow unprivileged Linux import-cleanup helper. No shell, subprocess, recursive
+ * Narrow unprivileged Linux import-cleanup helper. Cleanup mode has no subprocess,
+ * shell, recursive
  * deletion, overwrite/rollback of source paths, or source permission repair.
  * Original inodes move to private recovery custody; they are never unlinked here.
  * Cooperative editor profile: external editors must be closed by the user.
@@ -25,6 +26,114 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
+
+/* Service-owned Git calls only. The inherited flock survives loss of the JS
+ * coordinator AND this helper while Git still owns it. This is lifecycle
+ * exclusion, not a filesystem sandbox or authority granted by process metadata. */
+static int git_read(int fd,void *out,size_t n) {
+    size_t at=0;while(at<n){ssize_t r=read(fd,(char *)out+at,n-at);
+        if(r<0&&errno==EINTR)continue;
+        if(r<=0)return 0;
+        at+=(size_t)r;
+    }return 1;
+}
+static int git_write(int fd,const void *out,size_t n) {
+    size_t at=0;while(at<n){ssize_t r=write(fd,(const char *)out+at,n-at);
+        if(r<0&&errno==EINTR)continue;
+        if(r<=0)return 0;
+        at+=(size_t)r;
+    }return 1;
+}
+static int git_num(uint32_t *n) {
+    unsigned char b[4];if(!git_read(0,b,4))return 0;
+    *n=((uint32_t)b[0]<<24)|((uint32_t)b[1]<<16)|((uint32_t)b[2]<<8)|b[3];return 1;
+}
+static char *git_bytes(uint32_t limit,uint32_t *length,int text) {
+    uint32_t n;if(!git_num(&n)||n>limit)return NULL;
+    char *s=malloc((size_t)n+1);if(!s)return NULL;
+    if(!git_read(0,s,n)||(text&&memchr(s,0,n))){free(s);return NULL;}
+    s[n]=0;*length=n;return s;
+}
+static int git_send_num(uint32_t n) {
+    unsigned char b[4]={(unsigned char)(n>>24),(unsigned char)(n>>16),(unsigned char)(n>>8),(unsigned char)n};
+    return git_write(1,b,4);
+}
+static int git_memory(const char *name,size_t maximum) {
+    int fd=memfd_create(name,MFD_CLOEXEC|MFD_ALLOW_SEALING);
+    if(fd<0||ftruncate(fd,(off_t)maximum)||fcntl(fd,F_ADD_SEALS,F_SEAL_GROW)<0){if(fd>=0)close(fd);return -1;}
+    return fd;
+}
+static int git_output(int fd) {
+    off_t n=lseek(fd,0,SEEK_CUR);if(n<0||n>8*1024*1024||!git_send_num((uint32_t)n)||lseek(fd,0,SEEK_SET)<0)return 0;
+    char buffer[16384];while(n){size_t size=n>(off_t)sizeof buffer?sizeof buffer:(size_t)n;
+        if(!git_read(fd,buffer,size)||!git_write(1,buffer,size))return 0;
+        n-=(off_t)size;
+    }return 1;
+}
+static int git_resource(int argc,char **argv) {
+    if(argc!=4||geteuid()!=getuid()||getegid()!=getgid()||argv[2][0]!='/'||argv[3][0]!='/')return 80;
+    /* Node validates protected ancestors with the same custody policy before entry. */
+    int lock=open(argv[3],O_RDWR|O_CREAT|O_NOFOLLOW,0600);struct stat s;
+    if(lock<0||fstat(lock,&s)||!S_ISREG(s.st_mode)||s.st_uid!=geteuid()||s.st_nlink!=1||(s.st_mode&07777)!=0600)return 81;
+    if(flock(lock,LOCK_EX|LOCK_NB)){git_write(1,"HELD\n",5);close(lock);return 0;}
+    if(!git_write(1,"READY\n",6))return 82;
+    const char *allowed[]={"rev-parse","symbolic-ref","ls-tree","ls-files","cat-file","hash-object",
+        "read-tree","update-index","write-tree","commit-tree","update-ref","status","diff-tree","merge-base","rev-list",NULL};
+    for(;;) {
+        uint32_t count;if(!git_num(&count))break;if(!count)break;if(count>64)return 83;
+        char *args[96];int at=0;
+        args[at++]="/usr/bin/git";args[at++]="--no-replace-objects";
+        const char *settings[]={"core.hooksPath=/dev/null","core.fsmonitor=false","commit.gpgsign=false",
+            "gc.auto=0","maintenance.auto=false","protocol.allow=never",NULL};
+        for(size_t i=0;settings[i];i++){args[at++]="-c";args[at++]=(char *)settings[i];}
+        uint32_t n;char *directory=git_bytes(4096,&n,1);if(!directory||directory[0]!='/')return 84;
+        args[at++]="-C";args[at++]=directory;
+        int first=at;
+        for(uint32_t i=0;i<count;i++){args[at]=git_bytes(65536,&n,1);if(!args[at])return 85;at++;}
+        args[at]=NULL;int valid=0;
+        for(size_t i=0;allowed[i];i++)if(!strcmp(args[first],allowed[i]))valid=1;
+        if(!valid)return 86;
+        char *index=git_bytes(4096,&n,1);if(!index||(*index&&index[0]!='/'))return 87;
+        uint32_t input_length;char *input=git_bytes(2*1024*1024,&input_length,0);if(!input)return 88;
+        int in=git_memory("writhelm-git-input",input_length);
+        int out=git_memory("writhelm-git-output",8*1024*1024),err=git_memory("writhelm-git-error",65536);
+        if(in<0||out<0||err<0||!git_write(in,input,input_length)||lseek(in,0,SEEK_SET)<0)return 89;
+        free(input);
+        char *environment[]={"PATH=/usr/bin:/bin","LANG=C","LC_ALL=C","GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null","GIT_TERMINAL_PROMPT=0","GIT_OPTIONAL_LOCKS=0","GIT_NO_REPLACE_OBJECTS=1",
+            "GIT_LITERAL_PATHSPECS=1","GIT_AUTHOR_NAME=Writhelm import","GIT_AUTHOR_EMAIL=import@writhelm.invalid",
+            "GIT_COMMITTER_NAME=Writhelm import","GIT_COMMITTER_EMAIL=import@writhelm.invalid",
+            "GIT_AUTHOR_DATE=2000-01-01T00:00:00Z","GIT_COMMITTER_DATE=2000-01-01T00:00:00Z",NULL,NULL};
+        char *index_env=NULL;
+        if(*index){if(asprintf(&index_env,"GIT_INDEX_FILE=%s",index)<0)return 90;environment[15]=index_env;}
+        pid_t child=fork();if(child<0)return 91;
+        if(!child){
+            if(dup2(in,0)<0||dup2(out,1)<0||dup2(err,2)<0)_exit(92);
+            /* Deliberately keep lock inherited across exec; close-on-exec memfds
+             * have already been duplicated to standard descriptors. */
+            execve("/usr/bin/git",args,environment);_exit(93);
+        }
+        int status;struct timespec start,now;clock_gettime(CLOCK_MONOTONIC,&start);
+        for(;;){
+            pid_t done=waitpid(child,&status,WNOHANG);if(done==child)break;
+            if(done<0&&errno!=EINTR)return 94;
+            clock_gettime(CLOCK_MONOTONIC,&now);
+            int64_t elapsed=((int64_t)now.tv_sec-start.tv_sec)*1000000000LL+now.tv_nsec-start.tv_nsec;
+            if(elapsed>=10000000000LL){kill(child,SIGKILL);while(waitpid(child,&status,0)<0)if(errno!=EINTR)return 95;break;}
+            struct timespec pause={0,1000000};nanosleep(&pause,NULL);
+        }
+        uint32_t code=WIFEXITED(status)?(uint32_t)WEXITSTATUS(status):256u;
+        int sent=git_send_num(code)&&git_output(out)&&git_output(err);
+        close(in);close(out);close(err);free(index);free(index_env);
+        for(int i=first;i<at;i++)free(args[i]);
+        free(directory);
+        if(!sent)break;
+    }
+    close(lock);return 0;
+}
 
 #define MAX_FILE (1024u * 1024u)
 #define CLEANUP_MAX_INPUT (2u * MAX_FILE + 16384u)
@@ -354,6 +463,7 @@ static void parse(void) {
         (!q.replace && q.after_len))finish("INVALID");
 }
 int main(int argc,char **argv) {
+    if(argc>=2&&!strcmp(argv[1],"--git-resource"))return git_resource(argc,argv);
     if(argc==2 && !strcmp(argv[1],"--probe")){
         puts("{\"formatVersion\":1,\"profile\":\"linux-cooperative-v1\",\"protocol\":\"writhelm-import-cleanup-v1\"}");return 0;
     }

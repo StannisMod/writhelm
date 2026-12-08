@@ -100,9 +100,10 @@ test("generated schemas drive both tool registration and closed runtime validati
     assert.equal(validate(bad),false);assert.throws(()=>validateModelContract(schema,bad))
   }
   const typed=ajv.compile(typedKnowledgeReadInput)
-  assert.equal(typed({operation:"list_documents",subject:{cursor:null,pageSize:32}}),true)
-  assert.equal(typed({operation:"list_documents",subject:{cursor:null,pageSize:33}}),false)
-  assert.equal(typed({operation:"revoke_access",subject:{principalId:uuid(1)}}),false)
+  assert.equal(typed({operation:"list_documents",cursor:null,pageSize:32}),true)
+  assert.equal(typed({operation:"list_documents",pageSize:33}),false)
+  assert.equal(typed({operation:"list_documents",subject:{cursor:null,pageSize:32}}),false) // nested subjects are retired from the model surface
+  assert.equal(typed({operation:"revoke_access",principalId:uuid(1)}),false)
 })
 test("logical intent retries keep identity; a different chat or purpose cannot inherit the effect",()=>{
   const a=knowledgeIntentIdentity("exact-chat-binding","review-1","command")
@@ -125,7 +126,24 @@ test("operation/definition help and source pages stay bounded, no whole-bundle o
   assert.equal(page.source.length,4000);assert.equal(page.nextOffset,4000)
   assert.throws(()=>modelContractHelp(schemas,{name:"work-command3",file:"../../private/profile.json"}))
   assert.throws(()=>modelContractHelp(schemas,{name:"knowledge-command1",operation:"resolve_approval",definition:"missing"}))
-  const read=typedReadInput({operation:"list_documents",subject:{cursor:null,pageSize:32}},uuid(1))
+  const read=typedReadInput({operation:"list_documents"},uuid(1))
   assert.equal(JSON.parse(read.json).projectId,uuid(1))
-  assert.throws(()=>typedReadInput({operation:"list_documents",subject:{cursor:null,pageSize:32},projectId:uuid(2)},uuid(1)))
+  assert.deepEqual(JSON.parse(read.json).subject,{cursor:null,pageSize:32})
+  const paged=typedReadInput({operation:"list_revisions",documentId:uuid(3),pageSize:16,cursor:"next"},uuid(1))
+  assert.deepEqual(JSON.parse(paged.json).subject,{cursor:"next",pageSize:16,documentId:uuid(3)})
+  const clause=typedReadInput({operation:"read_clause",documentId:uuid(3),revisionId:uuid(4),
+    revisionDigest:"a".repeat(64),clauseId:"TECH-01",contentDigest:"b".repeat(64)},uuid(1))
+  const clauseSubject=JSON.parse(clause.json).subject
+  assert.equal(clauseSubject.kind,"clause");assert.equal(clauseSubject.revision.document.projectId,uuid(1))
+  const trace=typedReadInput({operation:"read_approval_trace",documentId:uuid(3),revisionId:uuid(4),
+    revisionDigest:"a".repeat(64),contextDigest:"c".repeat(64)},uuid(1))
+  assert.equal(JSON.parse(trace.json).subject.kind,"context")
+  assert.throws(()=>typedReadInput({operation:"list_documents",subject:'{"cursor":null,"pageSize":32}'},uuid(1)),/UNKNOWN_PARAMETER: 'subject'/)
+  assert.throws(()=>typedReadInput({formatVersion:"1",operation:"list_projects",pageSize:"32"},uuid(1)),/UNKNOWN_PARAMETER: 'formatVersion'/)
+  assert.throws(()=>typedReadInput({operation:"list_projects",projectId:uuid(2)},uuid(1)),/UNKNOWN_PARAMETER: 'projectId'/) // projectId is adapter-injected
+  assert.throws(()=>typedReadInput({operation:"list"},uuid(1)),/UNKNOWN_OPERATION/)
+  assert.throws(()=>typedReadInput({operation:"read_manifest"},uuid(1)),/MISSING_PARAMETER: knowledge read 'read_manifest' requires id/)
+  assert.throws(()=>typedReadInput({operation:"read_manifest",id:uuid(3),clauseId:"TECH-01"},uuid(1)),/UNKNOWN_PARAMETER: 'clauseId'/)
+  assert.throws(()=>typedReadInput({operation:"list_documents",pageSize:"32"},uuid(1)),/expected type integer/)
+  assert.throws(()=>typedReadInput({reference:"wr1_"+"A".repeat(24),operation:"list_projects"},uuid(1)),/AMBIGUOUS_PARAMETER/)
 })

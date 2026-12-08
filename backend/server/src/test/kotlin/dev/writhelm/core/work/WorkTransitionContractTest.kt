@@ -588,6 +588,39 @@ class WorkTransitionContractTest {
         assertEquals(1,f.state.listSelectors(WorkFamily.CONTROLLER_CONTINUATIONS,f.taskKey.taskId).size)
         assertEquals(0,f.state.listSelectors(WorkFamily.CONTROLLER_CONTINUATIONS,uid(999)).size)
     }
+    @Test fun `D30 no-task controller progress restores exact bytes and legacy remains unchanged`() {
+        val f=WorkFixture()
+        f.state=WorkState.restore(f.project,listOf(f.state.record(WorkFamily.PROFILES,f.profileKey)),emptyList())
+        val locator=uid(170);val digest=Digest.of(byteArrayOf(1))
+        val source=WNativeSourceBasis(f.execution.nativeHostId,"ses_controller",1,digest,digest,locator,emptyList(),emptyList())
+        f.facts=f.facts.copy(sourceCuts=mapOf(locator to WorkRetainedCut(f.execution.nativeHostId,"ses_controller",digest,digest,emptyList())))
+        val entry=WMemoryEntry(uid(172),"reported",f.reportRef,emptyList(),emptyList(),"Not verified",emptyList())
+        val data=WControllerContinuations(f.profileKey,null,source,emptyList(),
+            listOf(WControllerContinuationsEntriesItem(emptyList(),entry)),emptyList(),emptyList(),f.reportRef,
+            2,WControllerProgress(listOf(0),emptyList(),listOf("Unknown effect remains pending")))
+        val key=WorkKey.ControllerContinuation(f.project,f.controller,uid(171))
+        val value=CRecordControllerContinuation(key,data,listOf(CRecordControllerContinuationBodiesItem(f.report.digest,f.report.text())))
+        f.apply(CRecordControllerContinuationOperation(value))
+        val row=f.state.record(WorkFamily.CONTROLLER_CONTINUATIONS,key)
+        val bytes=f.codec.encodeRecord(row)
+        val payload=(StrictJson.decode(bytes) as JObject).entries.getValue("payload") as JObject
+        assertFalse("frontier" in payload.entries)
+        assertFalse("tasks" in (payload.entries.getValue("entries").list().single() as JObject).entries)
+        assertEquals(row,f.codec.decodeRecord(bytes))
+        val cold=WorkState.restore(f.project,f.state.records.values,f.state.bodies.values)
+        assertContentEquals(bytes,f.codec.encodeRecord(cold.record(WorkFamily.CONTROLLER_CONTINUATIONS,key)))
+        assertEquals(data,(cold.record(WorkFamily.CONTROLLER_CONTINUATIONS,key).payload as WControllerContinuationsPayload).value)
+        for(bad in listOf(data.copy(progress=null),data.copy(progress=data.progress!!.copy(completedWork=listOf(1))),
+            data.copy(progress=data.progress!!.copy(remainingWork=listOf(-1))),
+            data.copy(continuationVersion=1,progress=null))) {
+            assertFails { f.codec.encodeRecord(row.copy(payload=WControllerContinuationsPayload(bad))) }
+        }
+        val legacy=WControllerContinuations(f.profileKey,null,source,emptyList(),emptyList(),emptyList(),emptyList(),f.reportRef)
+        val legacyRow=row.copy(payload=WControllerContinuationsPayload(legacy))
+        val legacyBytes=f.codec.encodeRecord(legacyRow)
+        assertFalse("continuationVersion" in (StrictJson.decode(legacyBytes) as JObject).entries.getValue("payload").let { (it as JObject).entries })
+        assertContentEquals(legacyBytes,f.codec.encodeRecord(f.codec.decodeRecord(legacyBytes)))
+    }
     @Test fun `WORK S21 grouped reviewer checks every producer and exact ordered bound subjects`() {
         val f=WorkFixture();f.active();val ev=f.evidence();val r1=f.result(evidence=ev);val r2=f.result(120,ev)
         val group=listOf(r1,r2);val task=WorkKey.TaskRevision(f.project,uid(200),0);val planKey=WorkKey.Revision(f.project,uid(201),0)

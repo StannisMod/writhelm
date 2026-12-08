@@ -147,6 +147,41 @@ test("observed base is retained without staging owner files; foreign base and di
   assert.equal(await fs.readFile(path.join(s.workRoot,"untracked.txt"),"utf8"),"owner bytes\n")
   await assert.rejects(()=>witness.observeSource(s.workRoot,"not-a-uuid",randomUUID(),signal))
 })
+test("project preparation retries a rate-limited original command without changing its retained identity",async()=>{
+  const {s,custody,witness}=await fixture(),calls:string[]=[],activity:string[]=[]
+  const selectedNative=native()
+  selectedNative.session.get=async()=>({id:s.sessionID,location:{directory:s.workRoot},model:selected})
+  const prep=new ProjectPreparation(s,custody,witness,selectedNative,{
+    before:async raw=>{activity.push(raw)},
+    after:async(raw,reply)=>{assert.equal(raw,activity[0]);assert.equal(JSON.parse(reply).kind,"settled")}
+  })
+  const work:any={scope:"controller",projectID:s.projectId,send:async(route:string,raw:string)=>{
+    if(route==="reads")return '{"kind":"read"}'
+    calls.push(raw)
+    return calls.length===1?'{"kind":"error","code":"RATE_LIMIT"}':'{"kind":"settled","outcome":{"kind":"success"}}'
+  }}
+  const result=await prep.prepare("rate-limited-original",work,new AbortController().signal)
+  assert.equal(result.kind,"project-prepared");assert.equal(result.launchAuthorized,false)
+  assert.equal(calls.length,2);assert.equal(calls[0],calls[1]);assert.deepEqual(activity,[calls[0]])
+  const original=JSON.parse(calls[0]!)
+  assert.equal(await custody.read("preparation-command",original.requestKey),calls[0])
+})
+test("exhausted project preparation retries retain the original command and never authorize launch",async()=>{
+  const {s,custody,witness}=await fixture(),calls:string[]=[]
+  const selectedNative=native()
+  selectedNative.session.get=async()=>({id:s.sessionID,location:{directory:s.workRoot},model:selected})
+  const prep=new ProjectPreparation(s,custody,witness,selectedNative)
+  const work:any={scope:"controller",projectID:s.projectId,send:async(route:string,raw:string)=>{
+    assert.equal(route,"commands");calls.push(raw)
+    return '{"kind":"error","code":"RATE_LIMIT"}'
+  }}
+  await assert.rejects(()=>prep.prepare("held-original",work,new AbortController().signal),/RATE_LIMIT/)
+  assert.equal(calls.length,3);assert.equal(new Set(calls).size,1)
+  const original=JSON.parse(calls[0]!)
+  assert.equal(await custody.read("preparation-command",original.requestKey),calls[0])
+  await assert.rejects(()=>prep.prepare("held-original",work,new AbortController().signal),/RATE_LIMIT/)
+  assert.equal(calls.length,6);assert.equal(new Set(calls).size,1,"A later retry must still use the original key and bytes")
+})
 test("check recipes select fixed commands without requiring tests or replacing installer policy",async()=>{
   const {s,custody}=await fixture()
   const deployment=new LinuxNativeCustody(path.join(s.root,"bootstrap"),[s.workRoot,s.worktreeParent])

@@ -18,6 +18,19 @@ import { NativeResultRetention, NativeCandidateAssembly, NativeCandidateTests, r
 import { listenNativeTransport } from "../src/native-transport.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
+test("reservation source proof reads only the exact retained input ref without creating a receiver or retention effect",async()=>{
+  const f=await fixture(),signal=new AbortController().signal,raw=JSON.stringify(f.snapshot)
+  await assert.rejects(f.preparer.reservationSource(raw,signal),"A commit without the retained input ref is not a retained source")
+  await f.witness.retainSource(f.source,f.snapshot,signal)
+  const before=git(f.source,"show-ref")
+  assert.deepEqual(await f.preparer.reservationSource(raw,signal),{
+    requestDigest:createHash("sha256").update(raw).digest("hex")})
+  await assert.rejects(f.preparer.reservationSource(JSON.stringify({...f.snapshot,repositoryId:id(999)}),signal))
+  await assert.rejects(f.preparer.reservationSource(JSON.stringify({...f.snapshot,retainedLocatorId:id(998)}),signal))
+  await assert.rejects(f.preparer.reservationSource(JSON.stringify({...f.snapshot,dirtyContentDigest:"a".repeat(64)}),signal))
+  assert.equal(git(f.source,"show-ref"),before)
+  assert.equal(f.nativeSessions.size,0)
+})
 test("equivalent plan JSON cannot bypass blocked or unknown final-review custody",async()=>{
   const f=await fixture(),signal=new AbortController().signal
   const custody=new LinuxNativeCustody(path.join(f.root,"review-subjects"),[f.source,f.parent]);await custody.initialize()
@@ -189,11 +202,83 @@ async function fixture(){
   const registry={inspect:async()=>({scope:"controller",hostId:id(7),epoch:"a".repeat(64)}),
     preparationContext:async()=>{if(!readable)throw Error("MOCK current dispatch/read revoked");return frame}} as unknown as NativeCredentialRegistry
   const witness=new LinuxGitWitness({path:"/usr/bin/git",sha256:createHash("sha256").update(await fs.readFile("/usr/bin/git")).digest("hex")})
-  const preparer=new NativePassiveWorkers(native,registry,new LinuxNativeCustody(path.join(root,"custody"),[source,parent]),"ses_controller",
+  const create=(custody:LinuxNativeCustody)=>new NativePassiveWorkers(native,registry,custody,"ses_controller",
     {sourceRoot:source,worktreeParent:parent,nativeProjectId:"native-project",repositoryId:id(20),controllerId:id(5),hostId:id(7),agents:{"executor-v1":"build","reviewer-v1":"plan"}},witness)
+  const preparer=create(new LinuxNativeCustody(path.join(root,"custody"),[source,parent]))
+  const restart=async()=>{
+    const custody=new LinuxNativeCustody(path.join(root,"custody"),[source,parent]);await custody.initialize()
+    return create(custody)
+  }
   return {root,source,parent,frame,snapshot,witness,preparer,nativeSessions,revoke:()=>{readable=false},
-    lose:()=>{lost=true},startup:(value:string)=>{startup=value},counts:()=>({creates,sessions})}
+    successor:()=>{
+      const a=JSON.parse(frame.assignmentJSON),i=JSON.parse(frame.intentJSON)
+      a.payload.executionGeneration=1
+      a.payload.intendedExecution={...a.payload.intendedExecution,executionId:id(60),nativeSessionId:"ses_passive_successor"}
+      a.payload.currentIntent={projectId:id(1),id:id(61)}
+      a.payload.checkpoint={family:"checkpoints",key:{projectId:id(1),id:id(62)},digest:"b".repeat(64)}
+      a.payload.recovery={family:"recoveries",key:{projectId:id(1),id:id(63)},digest:"c".repeat(64)}
+      i.key=a.payload.currentIntent;i.payload.assignment.generation=1;i.payload.expectedSession="ses_passive_successor"
+      frame.assignmentJSON=JSON.stringify(a);frame.intentJSON=JSON.stringify(i)
+    },
+    restart,lose:()=>{lost=true},startup:(value:string)=>{startup=value},counts:()=>({creates,sessions})}
 }
+
+test("explicit successor preparation reuses only its exact predecessor area and reconciles a lost new receiver acknowledgement",async()=>{
+  const f=await fixture(),signal=new AbortController().signal
+  const first=await f.preparer.prepare(id(8),"0",signal)
+  const originals=await fs.readdir(path.join(f.root,"custody"))
+  const originalBytes=await Promise.all(originals.map(async name=>[name,await fs.readFile(path.join(f.root,"custody",name))] as const))
+  f.successor();f.lose()
+  await assert.rejects(f.preparer.prepare(id(8),"1",signal))
+  assert.deepEqual(f.counts(),{creates:1,sessions:2})
+  const restored=await f.restart()
+  const next=await restored.prepare(id(8),"1",signal)
+  assert.equal(next.directory,first.directory);assert.equal(next.sessionID,"ses_passive_successor")
+  assert.equal((await restored.proof(id(8),"1"))?.contextCount,0)
+  assert.deepEqual(f.counts(),{creates:1,sessions:2})
+  for(const [name,bytes]of originalBytes)assert.deepEqual(await fs.readFile(path.join(f.root,"custody",name)),bytes)
+  await assert.rejects(restored.prepare(id(8),"0",signal))
+  assert.deepEqual(f.counts(),{creates:1,sessions:2})
+})
+
+test("successor preparation holds missing predecessor custody, missing explicit recovery and dirty reused area without native creation",async()=>{
+  const signal=new AbortController().signal
+  const absent=await fixture();absent.successor()
+  await assert.rejects(absent.preparer.prepare(id(8),"1",signal))
+  assert.deepEqual(absent.counts(),{creates:0,sessions:0})
+  for(const field of ["checkpoint","recovery"]){
+    const f=await fixture();await f.preparer.prepare(id(8),"0",signal);f.successor()
+    const a=JSON.parse(f.frame.assignmentJSON);a.payload[field]=null;f.frame.assignmentJSON=JSON.stringify(a)
+    await assert.rejects(f.preparer.prepare(id(8),"1",signal))
+    assert.deepEqual(f.counts(),{creates:1,sessions:1})
+  }
+  const dirty=await fixture();const original=await dirty.preparer.prepare(id(8),"0",signal);dirty.successor()
+  await fs.writeFile(path.join(original.directory,"score.txt"),"unowned dirty bytes\n")
+  await assert.rejects(dirty.preparer.prepare(id(8),"1",signal))
+  assert.equal(await fs.readFile(path.join(original.directory,"score.txt"),"utf8"),"unowned dirty bytes\n")
+  assert.deepEqual(dirty.counts(),{creates:1,sessions:1})
+})
+
+test("successor preparation cannot reuse the old execution or repeat an unknown receiver creation",async()=>{
+  const signal=new AbortController().signal
+  for(const field of ["executionId","nativeSessionId"]){
+    const f=await fixture();await f.preparer.prepare(id(8),"0",signal)
+    const old=JSON.parse(f.frame.assignmentJSON).payload.intendedExecution
+    f.successor()
+    const a=JSON.parse(f.frame.assignmentJSON);a.payload.intendedExecution[field]=old[field]
+    f.frame.assignmentJSON=JSON.stringify(a)
+    const i=JSON.parse(f.frame.intentJSON);i.payload.expectedSession=a.payload.intendedExecution.nativeSessionId
+    f.frame.intentJSON=JSON.stringify(i)
+    await assert.rejects(f.preparer.prepare(id(8),"1",signal))
+    assert.deepEqual(f.counts(),{creates:1,sessions:1})
+  }
+  const unknown=await fixture();await unknown.preparer.prepare(id(8),"0",signal);unknown.successor();unknown.lose()
+  await assert.rejects(unknown.preparer.prepare(id(8),"1",signal))
+  unknown.nativeSessions.delete("ses_passive_successor")
+  const cold=await unknown.restart()
+  await assert.rejects(cold.prepare(id(8),"1",signal))
+  assert.deepEqual(unknown.counts(),{creates:1,sessions:2})
+})
 
 test("original lost passive-session acknowledgement reconciles exact receiver without another create or wake",async()=>{
   const f=await fixture(),signal=new AbortController().signal
@@ -268,7 +353,8 @@ test("Linux diff observation binds exact clean worktree snapshots and rejects fo
   const proof=await f.preparer.resultDiffProof(id(8),"0",JSON.stringify(result),signal)
   assert.equal(proof?.diffSha256,observed.sha256);assert.equal(proof?.diffByteLength,observed.byteLength)
   assert.equal(await f.preparer.resultDiffProof(id(777),"0",JSON.stringify(result),signal),null)
-  await assert.rejects(f.preparer.resultDiffProof(id(8),"1",JSON.stringify(result),signal))
+  assert.equal(await f.preparer.resultDiffProof(id(8),"1",JSON.stringify(result),signal),null,
+    "An absent successor preparation is not a reusable predecessor proof")
   const mutated=observed.bytes;mutated.fill(0)
   assert.deepEqual(observed.bytes,expected) // callers cannot mutate the retained observation bytes
   await assert.rejects(f.witness.observeDiff(prepared.directory,f.source,f.snapshot,{...result,tree:f.snapshot.tree},signal))
@@ -281,6 +367,91 @@ test("Linux diff observation binds exact clean worktree snapshots and rejects fo
   git(f.source,"gc","--prune=now")
   const reopened=new LinuxGitWitness({path:"/usr/bin/git",sha256:createHash("sha256").update(await fs.readFile("/usr/bin/git")).digest("hex")})
   await reopened.verifyRetainedRef(f.source,result,signal)
+})
+
+test("stage boundary private transport observes a fresh clean committed worktree, not a retained historical result",async()=>{
+  const f=await fixture(),signal=new AbortController().signal
+  const prepared=await f.preparer.prepare(id(8),"0",signal)
+  await fs.writeFile(path.join(prepared.directory,"score.txt"),"score=stage-one\n")
+  git(prepared.directory,"add","score.txt")
+  git(prepared.directory,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
+    "commit","--no-gpg-sign","-m","Synthetic stage boundary")
+  const snapshot:GitSnapshot={...f.snapshot,commit:{algorithm:"sha1",hex:git(prepared.directory,"rev-parse","HEAD")},
+    tree:{algorithm:"sha1",hex:git(prepared.directory,"rev-parse","HEAD^{tree}")},retainedLocatorId:id(900)}
+  const port=await new Promise<number>((resolve,reject)=>{
+    const server=createServer();server.once("error",reject)
+    server.listen(0,"127.0.0.1",()=>{
+      const address=server.address()
+      if(!address||typeof address==="string"){server.close();reject(Error("missing port"));return}
+      server.close(error=>error?reject(error):resolve(address.port))
+    })
+  })
+  const origin=`http://127.0.0.1:${port}`,proof=Buffer.alloc(32,9)
+  const transport=await listenNativeTransport(origin,proof,{} as never,{} as never,undefined,f.preparer)
+  const observe=async(change:Record<string,unknown>={},authorized=true)=>{
+    const response=await fetch(origin+"/native/v1",{method:"POST",
+      headers:{"Content-Type":"application/json",...(authorized?{"X-Writhelm-Native-Proof":proof.toString("base64url")}:{})},
+      body:JSON.stringify({formatVersion:1,operation:"stage-boundary-proof",assignmentId:id(8),generation:"0",
+        executionId:id(6),snapshot,...change})})
+    return {status:response.status,body:await response.json() as any}
+  }
+  try{
+    assert.equal((await observe({},false)).status,403)
+    assert.equal((await observe()).body.result,true)
+    assert.notEqual((await observe({executionId:id(901)})).body.result,true)
+    assert.equal((await observe({snapshot:{...snapshot,tree:f.snapshot.tree}})).status,403)
+    // A historical retained ref cannot certify today's boundary after new writes.
+    await f.witness.pinRetainedRefOnce(f.source,snapshot,signal)
+    const request={assignmentId:id(8),generation:"0",executionId:id(6),stageId:id(902),
+      requestKey:id(903),commandFingerprint:"b".repeat(64),snapshot}
+    const control=async(operation:string,payload:Record<string,unknown>)=>{
+      const response=await fetch(origin+"/native/v1",{method:"POST",
+        headers:{"Content-Type":"application/json","X-Writhelm-Native-Proof":proof.toString("base64url")},
+        body:JSON.stringify({formatVersion:1,operation,...payload})})
+      return {status:response.status,body:await response.json() as any}
+    }
+    const select={requestKey:request.requestKey,commandFingerprint:request.commandFingerprint}
+    assert.equal((await control("stage-boundary-original",select)).body.result,null)
+    const retained=await control("stage-boundary-retain",{request})
+    assert.equal(retained.status,200)
+    const original=retained.body.result
+    assert.equal(typeof original,"string")
+    assert.deepEqual(JSON.parse(original).request,request)
+    assert.equal((await control("stage-boundary-retain",{request})).body.result,original)
+    assert.equal((await control("stage-boundary-retain",{request:{...request,stageId:id(904)}})).status,403)
+    assert.equal((await control("stage-boundary-original",{...select,commandFingerprint:"c".repeat(64)})).body.result,null)
+    // The direct native port also snapshots caller-owned input before its first
+    // asynchronous observation; a caller cannot retarget the retained command.
+    const observeDiff=f.preparer.resultDiffProof.bind(f.preparer)
+    let entered!:()=>void,release!:()=>void
+    const paused=new Promise<void>(resolve=>{entered=resolve}),resume=new Promise<void>(resolve=>{release=resolve})
+    f.preparer.resultDiffProof=async(...args)=>{entered();await resume;return observeDiff(...args)}
+    const mutable={...request,requestKey:id(905),snapshot:{...snapshot,tree:{...snapshot.tree}}}
+    const expected=JSON.parse(JSON.stringify(mutable))
+    try{
+      const pending=f.preparer.retainStageBoundary(mutable,signal)
+      await paused
+      mutable.stageId=id(906);mutable.snapshot.tree.hex="0".repeat(40)
+      release()
+      const captured=JSON.parse(await pending)
+      assert.deepEqual(captured.request,expected)
+      assert.equal(JSON.parse((await f.preparer.stageBoundaryOriginal(expected.requestKey,expected.commandFingerprint))!).request.stageId,
+        expected.stageId)
+    }finally{release();f.preparer.resultDiffProof=observeDiff}
+    await fs.writeFile(path.join(prepared.directory,"untracked-stage.txt"),"pending work")
+    assert.equal((await observe()).status,403)
+    assert.equal((await control("stage-boundary-retain",{request})).status,403)
+    assert.equal((await control("stage-boundary-original",select)).body.result,original)
+    await fs.unlink(path.join(prepared.directory,"untracked-stage.txt"))
+    await fs.writeFile(path.join(prepared.directory,"score.txt"),"dirty stage")
+    assert.equal((await observe()).status,403)
+    await fs.writeFile(path.join(prepared.directory,"score.txt"),"score=stage-one\n")
+    assert.equal((await observe()).body.result,true)
+    assert.equal(git(f.source,"rev-parse","HEAD"),f.snapshot.commit.hex)
+    // A new adapter/custody instance reads history after source worktree removal.
+    git(f.source,"worktree","remove",prepared.directory)
+    assert.equal(await (await f.restart()).stageBoundaryOriginal(request.requestKey,request.commandFingerprint),original)
+  }finally{await transport.close()}
 })
 
 test("retention records original binding, refuses collision and never repeats an unknown effect",async()=>{
@@ -323,6 +494,38 @@ test("retention records original binding, refuses collision and never repeats an
   assert.equal(await lostControl.proof(lost,signal),null)
   await assert.rejects(new NativeResultRetention(f.source,reopenedCustody,gitControl,async()=>true,async()=>true).retain(lost,signal))
   assert.equal(calls,2) // an observed ref cannot manufacture a receipt
+})
+
+test("successor diff, stage originals and result retention preserve exact generation and execution without borrowing predecessor custody",async()=>{
+  const f=await fixture(),signal=new AbortController().signal
+  await f.preparer.prepare(id(8),"0",signal);f.successor()
+  await f.preparer.prepare(id(8),"1",signal)
+  const snapshot={...f.snapshot,retainedLocatorId:id(940)}
+  const diff=await f.preparer.resultDiffProof(id(8),"1",JSON.stringify(snapshot),signal)
+  assert.ok(diff);assert.equal(JSON.parse(diff.preparationJSON).generation,"1")
+  const request={assignmentId:id(8),generation:"1",executionId:id(60),stageId:id(941),
+    requestKey:id(942),commandFingerprint:"c".repeat(64),snapshot}
+  const original=await f.preparer.retainStageBoundary(request,signal)
+  assert.equal(await (await f.restart()).stageBoundaryOriginal(request.requestKey,request.commandFingerprint),original)
+  await assert.rejects(f.preparer.retainStageBoundary({...request,generation:"0"},signal))
+  await assert.rejects(f.preparer.retainStageBoundary({...request,executionId:id(6),requestKey:id(943)},signal))
+  const custody=new LinuxNativeCustody(path.join(f.root,"successor-retention"),[f.source,f.parent]);await custody.initialize()
+  let writes=0
+  const control=new NativeResultRetention(f.source,custody,{
+    qualifySource:f.witness.qualifySource.bind(f.witness),verifyRetainedRef:f.witness.verifyRetainedRef.bind(f.witness),
+    pinRetainedRefOnce:async(...args)=>{writes++;await f.witness.pinRetainedRefOnce(...args)}
+  },async r=>r.generation==="1"&&r.executionId===id(60),
+    (r,s)=>f.preparer.resultRetentionWorktree(r.assignmentId,r.generation,r.executionId,JSON.stringify(r.snapshot),s))
+  const result={assignmentId:id(8),generation:"1",executionId:id(60),snapshot}
+  await control.retain(result,signal);await control.retain(result,signal)
+  assert.equal(JSON.parse((await control.proof(result,signal))!).generation,"1");assert.equal(writes,1)
+  assert.equal(await control.proof({...result,generation:"0"},signal),null)
+  await assert.rejects(control.retain({...result,generation:"0",executionId:id(6)},signal))
+  for(const generation of ["-1","01","1.5","9223372036854775808"]){
+    await assert.rejects(control.retain({...result,generation},signal))
+    await assert.rejects(f.preparer.resultDiffProof(id(8),generation,JSON.stringify(snapshot),signal))
+  }
+  assert.equal(writes,1)
 })
 
 test("Linux process loss after ref write leaves original retention unknown without a second effect",{timeout:30000},async()=>{

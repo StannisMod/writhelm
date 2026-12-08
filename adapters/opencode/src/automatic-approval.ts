@@ -11,7 +11,7 @@ import {LinuxNativeCustody} from "./native-runtime-custody.js"
 import {AutomaticEnrollmentClient} from "./primary-bootstrap.js"
 import {NativeRuntimeClient,nativeUnavailable} from "./native-runtime-client.js"
 import {NativeImportOwner} from "./native-import-owner.js"
-import {http} from "./wire.js"
+import {httpImport} from "./wire.js"
 import {exactJSON} from "./strict-json.js"
 
 export const approvalClientDirectory=(root:string,sessionID:string)=>
@@ -94,7 +94,11 @@ export class AutomaticApprovalClients {
       return new NativeImportOwner({storeId:client.storeId,projectId:client.projectId,
         controllerId:client.controllerId,sessionID:session.id},custody,
         ()=>service.importMode(binding.token),()=>service.importEnrollment(binding.token),
-        async(route,body)=>(await http(profile.origin,profile.active.token,route,body,this.fetcher)).raw,
+        async(route,body)=>{
+          const response=await httpImport(profile.origin,profile.active.token,route,body,this.fetcher)
+          if(response.status<200||response.status>=300)nativeUnavailable()
+          return response.raw // NativeImportOwner exact-parses and validates the import envelope.
+        },
         async(operation,payload)=>{
           const response=await this.fetcher(selected.transportOrigin+"/native/v1",{method:"POST",redirect:"error",
             credentials:"omit",headers:{"Content-Type":"application/json","X-Writhelm-Native-Proof":selected.transportProof},
@@ -108,7 +112,7 @@ export class AutomaticApprovalClients {
             ["formatVersion","kind","result"])
           if(result.kind!=="native-result")nativeUnavailable()
           return result.result
-        })
+        },selected.hostId)
     }finally{await files.close()}
   }
   closeWindow(window:number){for(const client of this.clients.values())void client.then(x=>x.controller.closeWindow(window),()=>{})}

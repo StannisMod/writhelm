@@ -114,10 +114,13 @@ class H1JournalTest {
             val codes=fields(fields(fields(rejected).getValue("properties")).getValue("code")).getValue("enum").list().map { it.string() }.toSet()
             assertEquals(codes,H1Catalog.workCodes.getValue(operation),operation); checked.add(operation)
         }
-        assertEquals(H1Catalog.workOperations,checked)
+        val dispatch=mapOf("record_dispatch_plan" to "dispatch-plans","bind_dispatch_attempt" to "dispatch-attempts",
+            "materialize_dispatch_dependency" to "dispatch-materializations","close_dispatch_inputs" to "dispatch-closures")
+        assertEquals(H1Catalog.workOperations-dispatch.keys,checked,
+            "Frozen model-2 receipt vectors must remain exact, not be rewritten for model 4")
         val replies=fields(frozen("concrete-command-replies-v2.json"))
         val newReplies=composed("examples/effects.json").list().associate { row -> fields(row).getValue("operation").string() to fields(row).getValue("reply") }
-        H1Catalog.workOperations.forEach { op ->
+        checked.forEach { op ->
             val outcome=if(op=="replace_isolated_assignment")fields(fields(composed("examples/replacement-260-receipt.json")).getValue("payload")).getValue("outcome")
                 else fields(replies[op] ?: newReplies.getValue(op)).getValue("outcome")
             val result=fields(outcome).getValue("result")
@@ -126,6 +129,20 @@ class H1JournalTest {
             val invalid=JObject(fields(result)+("generation" to if(key.mutable)JNull else num(0)))
             assertFails(op) { H1Catalog.result(op,invalid) }
         }
+        dispatch.forEach { (operation,family) ->
+            assertEquals(family,H1Catalog.resultFamilies.getValue(operation))
+            val result=obj("key" to obj("projectId" to str("00000000-0000-0000-0000-000000000001"),
+                "id" to str("00000000-0000-0000-0000-000000000002")),"generation" to JNull,"digest" to str("1".repeat(64)))
+            assertFalse(H1Catalog.result(operation,result).mutable)
+            assertFails {H1Catalog.result(operation,JObject(result.entries+("generation" to num(0))))}
+        }
+        assertEquals(setOf("DUPLICATE_ID","FOREIGN_REFERENCE","INVALID_REFERENCE","INVALID_BINDING","NOT_READY"),
+            H1Catalog.workCodes.getValue("record_dispatch_plan"))
+        assertEquals(setOf("DUPLICATE_ID","FOREIGN_REFERENCE","INVALID_REFERENCE","INVALID_BINDING","INVALID_TRANSITION","NOT_READY"),
+            H1Catalog.workCodes.getValue("bind_dispatch_attempt"))
+        assertEquals(setOf("BLOCKED_INPUT","DIGEST_MISMATCH","DUPLICATE_ID","FOREIGN_REFERENCE","INVALID_REFERENCE","INVALID_BINDING","INVALID_SUBJECT","MISSING_BODY","NOT_FOUND","NOT_READY"),
+            H1Catalog.workCodes.getValue("materialize_dispatch_dependency"))
+        assertEquals(setOf("BLOCKED_INPUT","STALE_GENERATION"),H1Catalog.workCodes.getValue("close_dispatch_inputs"))
     }
 
     @Test fun `all31 composed work keys bodies and seven auth keys use closed generated paths and descriptors`() {

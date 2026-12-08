@@ -38,7 +38,7 @@ export class NativeControllerRestoration {
     for (const item of row.payload.entries) {
       const exactRequiredFragments: string[] = []
       for (const fragment of item.entry.exactRequiredFragments) exactRequiredFragments.push(await body(fragment))
-      entries.push({ tasks: item.tasks, id: item.entry.id, status: item.entry.status, content: await body(item.entry.content),
+       entries.push({ ...(item.tasks === undefined ? {} : {tasks:item.tasks}), id: item.entry.id, status: item.entry.status, content: await body(item.entry.content),
         sources: item.entry.sources, remainingObligationIds: item.entry.remainingObligationIds,
         uncertainty: item.entry.uncertainty, exactRequiredFragments })
     }
@@ -47,8 +47,11 @@ export class NativeControllerRestoration {
     if (latest.previousReferenceJSON !== frame.previousReferenceJSON || latest.frontierJSON !== frame.frontierJSON
       || latest.packet !== frame.packet || !same(latest.plansJSON,frame.plansJSON)) nativeUnavailable()
     return Object.freeze({ reference: ref, packet: frame.packet, residual: contextJSON({ formatVersion: 1,
-      kind: "restored-controller-residual-not-norms", continuation: ref, originalFrontier: row.payload.frontier,
-      currentFrontier: parse(frame.frontierJSON), currentPlans: frame.plansJSON.map(parse), entries, pending: row.payload.pending, report,
+       kind: "restored-controller-residual-not-norms", continuation: ref,
+       ...(row.payload.frontier === undefined ? {} : {originalFrontier:row.payload.frontier}),
+       ...(parse(frame.frontierJSON).length ? {currentFrontier:parse(frame.frontierJSON)} : {}),
+       ...(row.payload.progress === undefined ? {} : {progress:row.payload.progress}),
+       currentPlans: frame.plansJSON.map(parse), entries, pending: row.payload.pending, report,
       sourceLocatorId: source.locatorId, rule: "Exact mandatory sources restore separately; no authority is granted by this continuation" },256*1024) })
   }
 }

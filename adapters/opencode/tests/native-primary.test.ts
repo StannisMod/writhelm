@@ -12,10 +12,44 @@ import { registerPrimaryGovernor, primaryInstructions, registerAutomaticPrimaryG
 import { NativeCredentialRegistry } from "../src/native-credentials.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { boundedPlanningKnowledgeChannel } from "../src/connected-tools.js"
-import primaryServer from "../src/primary-server.js"
+import {promisePrimaryServer as primaryServer,automaticWorkerLocationResolver,retainAutomaticWorkerRuntime,automaticWorkerContextReference} from "../src/primary-server.js"
 import { installFreshPrimaryPolicy, primaryPermissionRules, primaryPolicyStatements, requirePrimaryPolicy } from "../src/primary-policy.js"
 import { AutomaticEnrollmentClient, provisionAutomaticPrimary, provisionAutomaticContractRelease, provisionExecutionDeployment, provisionHarnessExecutionDeployment } from "../src/primary-bootstrap.js"
 import { contextJSON } from "../src/native-context-codec.js"
+
+test("production worker locator holds unbound receivers without enrollment and ignores another native project",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"worker-locator-")),root=path.join(area,"runtime")
+  const source=path.join(area,"source"),work=path.join(area,"worker")
+  await fs.mkdir(source);await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
+  const id=(n:number)=>`00000000-0000-4000-a000-${n.toString(16).padStart(12,"0")}`
+  const bootstrap=new LinuxNativeCustody(path.join(root,"bootstrap"),[source,work]);await bootstrap.initialize()
+  const nativeOrigin="http://127.0.0.1:43551",serviceOrigin="http://127.0.0.1:43552"
+  let effects=0
+  const ctx={app:{version:"2.2.5"},location:{directory:work,project:{canonical:source}}}
+  const native={server:{info:async()=>({version:"2.2.5",urls:[nativeOrigin]})},
+    session:{create:async()=>{effects++;throw Error("No enrollment or wake allowed")},prompt:async()=>{effects++;throw Error("No prompt allowed")}}}
+  const make=()=>automaticWorkerLocationResolver(ctx as never,native as never,root,bootstrap,id(1),nativeOrigin,serviceOrigin)
+  const empty=make();assert.equal(await empty.resolve("ses_unbound"),undefined);await empty.close()
+  const controllerRoot=path.join(root,"controller-"+id(3));await fs.mkdir(controllerRoot,{mode:0o700})
+  const config={storeId:id(1),projectId:id(2),controllerId:id(3),hostId:id(4),root:controllerRoot,
+    controllerSessionID:"ses_controller",sourceRoot:source,nativeOrigin,serviceOrigin,
+    serviceProof:Buffer.alloc(32,17).toString("base64url"),ownerOrderRoot:root}
+  await retainAutomaticWorkerRuntime(bootstrap,config)
+  const retained=await bootstrap.read("automatic-worker-runtime",id(3))
+  await retainAutomaticWorkerRuntime(bootstrap,config)
+  assert.equal(await bootstrap.read("automatic-worker-runtime",id(3)),retained)
+  const worker=make()
+  for(let attempt=0;attempt<2;attempt++)
+    await assert.rejects(worker.resolve("ses_unbound"),/not yet canonically bound/)
+  assert.equal(effects,0)
+  await worker.close();await assert.rejects(worker.resolve("ses_unbound"))
+  const foreign=automaticWorkerLocationResolver({...ctx,location:{directory:work,project:{canonical:area}}} as never,
+    native as never,root,bootstrap,id(1),nativeOrigin,serviceOrigin)
+  assert.equal(await foreign.resolve("ses_foreign"),undefined)
+  await foreign.close()
+  assert.equal(effects,0)
+})
 import { decodeNativeExecutionDeployment } from "../src/native-initial.js"
 import { NativeContextExtraction } from "../src/native-context-extraction.js"
 import { assertNativeContextPolicy } from "../src/native-context-policy.js"
@@ -25,6 +59,79 @@ import { NativeSessionToolRouter } from "../src/native-runtime.js"
 import { registerAutomaticClientUI } from "../src/primary-tui.js"
 import {prepareKnowledgeDocument} from "../src/knowledge-preparation.js"
 import {contractBundleDigest,selectedContractSchemas} from "../src/contract-release.js"
+import {createNativeCredentialRegistry} from "../src/native-host-identity.js"
+import {NativeRuntimeClient} from "../src/native-runtime-client.js"
+import {LinuxWorkRequestCustody} from "../src/connected-tools.js"
+
+test("worker-location resolves exact next-generation custody, refuses revoked generation zero and never invents a launch witness",async()=>{
+  const {createServer}=await import("node:http")
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"next-generation-locator-")),root=path.join(area,"private")
+  const source=path.join(area,"source"),work=path.join(area,"worker")
+  await fs.mkdir(root,{mode:0o700});await fs.mkdir(source);await fs.mkdir(work)
+  const u=(n:number)=>`00000000-0000-4000-a000-${n.toString(16).padStart(12,"0")}` as const
+  const store=u(1),project=u(2),controller=u(3),host=u(4),assignment=u(5)
+  const binding=(generation:number)=>contextJSON({family:"assignment-bindings",
+    key:{projectId:project,assignmentId:assignment,generation},digest:String(generation+1).repeat(64)})
+  let revoked=false,effects=0
+  const server=createServer(async(request,response)=>{
+    let raw="";for await(const part of request)raw+=part
+    const input=JSON.parse(raw),key=String(request.headers.authorization).split(".")[2]
+    const worker=key!==u(9),generation=key===u(10)?"0":"1"
+    if(revoked&&key===u(10)){response.writeHead(403);response.end("{}");return}
+    response.setHeader("Content-Type","application/json")
+    response.end(contextJSON(input.operation.endsWith("identity")?{formatVersion:1,storeId:store,projectId:project,
+      controllerId:controller,nativeHostId:host,principalId:worker?(key===u(10)?u(20):u(21)):u(19),
+      credentialId:key,scope:worker?"assignment":"controller",delegationId:worker?(key===u(10)?u(30):u(31)):null,
+      assignmentId:worker?assignment:null,executionGeneration:worker?generation:null}:
+      {formatVersion:1,basis:{},active:false,prepare:false,dispatch:false,pause:false,delivery:false,quiescent:false,
+        freshEnvelope:false,freshPause:false,bindingJSON:binding(Number(input.subject?.executionGeneration??generation)),
+        nativeHostId:host,nativeSessionId:String(input.subject?.executionGeneration??generation)==="0"?"ses_old_worker":"ses_next_worker",
+        intentId:null,intentOperation:null,attemptId:null,envelopeDigest:null}))
+  })
+  await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve))
+  const address=server.address();assert.ok(address&&typeof address!=="string")
+  const origin="http://127.0.0.1:"+address.port,nativeOrigin="http://127.0.0.1:43556"
+  const hooks=new Set<unknown>()
+  const hook=async(_name:string,callback:unknown)=>{hooks.add(callback);return {dispose:async()=>{hooks.delete(callback)}}}
+  const ctx={app:{version:"2.2.5"},location:{directory:work,project:{canonical:source,id:"native-project"}},
+    session:{get:async({sessionID}:any)=>({id:sessionID,location:{directory:sessionID==="ses_controller"?source:work}}),hook,
+      instructions:{entry:{list:async()=>[],put:async()=>{effects++}}}},
+    tool:{hook,transform:async()=>({dispose:async()=>{}}),reload:async()=>{}}}
+  const native={server:{info:async()=>({version:"2.2.5",urls:[nativeOrigin]})},session:{
+    get:ctx.session.get,prompt:async()=>{effects++;throw Error("No prompt permitted")}}}
+  const controllerRoot=path.join(root,"controller-"+controller)
+  const custody=new LinuxNativeCustody(path.join(controllerRoot,"native"),[source,work]);await custody.initialize()
+  const registry=await createNativeCredentialRegistry(ctx as never,native as never,nativeOrigin,custody,
+    new NativeRuntimeClient(origin,Buffer.alloc(32,17).toString("base64url"),store,project,controller,host),origin,
+    new LinuxWorkRequestCustody(path.join(controllerRoot,"requests"),[source,work]))
+  await registry.prepare(u(19),u(9));await registry.bind("ses_controller",u(9),source)
+  for(const generation of [0,1]){
+    await registry.prepare(generation===0?u(20):u(21),generation===0?u(10):u(11))
+    await registry.bind(generation===0?"ses_old_worker":"ses_next_worker",generation===0?u(10):u(11),work,
+      {assignmentId:assignment,executionGeneration:String(generation),bindingJSON:binding(generation)})
+  }
+  const bootstrap=new LinuxNativeCustody(path.join(root,"bootstrap"),[source,work]);await bootstrap.initialize()
+  await retainAutomaticWorkerRuntime(bootstrap,{storeId:store,projectId:project,controllerId:controller,hostId:host,
+    root:controllerRoot,controllerSessionID:"ses_controller",sourceRoot:source,nativeOrigin,serviceOrigin:origin,
+    serviceProof:Buffer.alloc(32,17).toString("base64url"),ownerOrderRoot:root})
+  const resolver=automaticWorkerLocationResolver(ctx as never,native as never,root,bootstrap,store,nativeOrigin,origin)
+  try{
+    const old=await resolver.resolve("ses_old_worker");assert.equal(old?.role,"assignment")
+    const oldContext=automaticWorkerContextReference(controllerRoot,host,work,"ses_old_worker");assert.ok(oldContext)
+    revoked=true
+    const next=await resolver.resolve("ses_next_worker");assert.equal(next?.role,"assignment");await next!.current()
+    const nextContext=automaticWorkerContextReference(controllerRoot,host,work,"ses_next_worker");assert.ok(nextContext)
+    assert.notEqual(oldContext,nextContext,"Two chats in the same area must not share a context runtime")
+    assert.equal(automaticWorkerContextReference(controllerRoot,host,work,"ses_unknown_worker"),undefined)
+    await assert.rejects(next!.admitContext({sessionID:"ses_next_worker"}),"No protected original must remain held")
+    await assert.rejects(resolver.resolve("ses_old_worker"))
+    await next!.current();assert.equal(effects,0)
+  }finally{await resolver.close();await new Promise<void>(resolve=>server.close(()=>resolve()))}
+  assert.equal(hooks.size,0)
+  assert.equal(automaticWorkerContextReference(controllerRoot,host,work,"ses_old_worker"),undefined)
+  assert.equal(automaticWorkerContextReference(controllerRoot,host,work,"ses_next_worker"),undefined)
+})
 
 test("planner instructions preserve the original product across bounded qualification operations",()=>{
   assert.match(primaryInstructions,/originating owner's project objective/)
@@ -462,6 +569,10 @@ test("native compatibility ignores process metadata and historical executable pi
     await assert.rejects(linuxHostEpoch(changed,origin,digest))
   await assert.rejects(linuxHostEpoch(info,"http://0.0.0.0:18671",digest))
   assert.equal(await linuxHostEpoch(info,origin,"0".repeat(64)),original)
+  assert.equal(await linuxHostEpoch({...info,version:"2.4.2"},origin,digest),original,
+    "A supported upgrade retains logical host identity, not process/version identity")
+  for(const version of ["2.4.1","2.4.3","3.0.0","2.4.2-dev"])
+    await assert.rejects(linuxHostEpoch({...info,version},origin,digest))
 })
 test("shared custody serializes separate location instances without weakening exclusive records",async()=>{
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
@@ -662,6 +773,15 @@ test("canonical import role replaces planner in the same chat and freezes cached
     f.setRole("awaiting-consent")
     await assert.rejects(()=>f.invoke("session:context",{sessionID:"ses_primary",system:[],tools:{read:{}}}))
     f.setRole("importer")
+    for(const action of ["glob","grep"]){
+      const permission={sessionID:"ses_primary",action,effect:"allow"}
+      await f.invoke("permission:evaluate",permission)
+      assert.equal(permission.effect,"allow","Current importer needs native read-only discovery")
+    }
+    for(const action of ["shell","edit","execute","subagent"]){
+      const permission={sessionID:"ses_primary",action,effect:"allow"}
+      await f.invoke("permission:evaluate",permission);assert.equal(permission.effect,"deny")
+    }
     const event={sessionID:"ses_primary",system:[] as any[],tools:{read:{},shell:{},writhelm_import_read:{},writhelm_prepare_task:{}}}
     await f.invoke("session:context",event)
     assert.match(event.system[0].text,/IMPORTER/)
@@ -669,8 +789,16 @@ test("canonical import role replaces planner in the same chat and freezes cached
     assert.deepEqual(Object.keys(event.tools),["read","writhelm_import_read"])
     await assert.rejects(()=>f.invoke("tool:execute.before",{sessionID:"ses_primary",tool:"writhelm_prepare_task"}))
     f.setRole("held")
+    for(const action of ["glob","grep"]){
+      const permission={sessionID:"ses_primary",action,effect:"allow"}
+      await f.invoke("permission:evaluate",permission);assert.equal(permission.effect,"deny")
+    }
     await assert.rejects(()=>f.invoke("tool:execute.before",{sessionID:"ses_primary",tool:"read"}))
     f.setRole("planner")
+    for(const action of ["glob","grep"]){
+      const permission={sessionID:"ses_primary",action,effect:"allow"}
+      await f.invoke("permission:evaluate",permission);assert.equal(permission.effect,"deny")
+    }
     const finished={sessionID:"ses_primary",system:[] as any[],tools:{read:{},writhelm_import_read:{},writhelm_prepare_task:{}}}
     await f.invoke("session:context",finished)
     assert.match(finished.system[0].text,/primary PLANNER/)
@@ -687,8 +815,9 @@ test("typed review uses a single submit command and delivers the exact native pa
     const revision=prepareKnowledgeDocument(id,id,id,[{id:"TECH-01",title:"Proposal",text:"Exact text."}],"")
     f.reply(contextJSON({formatVersion:1,kind:"read",operation:"read_revision",basis:{algorithm:"sha1",hex:"a".repeat(40)},
       data:{...revision,bodyDigest:createHash("sha256").update(revision.body).digest("hex"),proposedBy:id}}))
-    const observed=await f.tools.get("writhelm_knowledge_read").execute({operation:"read_revision",subject:{
-      revisionKey:revision.revisionKey,revisionDigest:revision.revisionDigest},format:"canonical"},actual)
+    const observed=await f.tools.get("writhelm_knowledge_read").execute({operation:"read_revision",
+      documentId:revision.revisionKey.document.documentId,revisionId:revision.revisionKey.revisionId,
+      revisionDigest:revision.revisionDigest,format:"canonical"},actual)
     let commands=0,reads=0,requestId=""
     const bundleFixture=JSON.parse(await fs.readFile(new URL("../../tests/fixtures/bundle.json",import.meta.url),"utf8"))
     f.respond((route,raw)=>{
@@ -800,6 +929,28 @@ test("malformed knowledge listing points to its read contract, not service unava
     assert.equal(JSON.parse(valid.content).kind,"read");assert.equal(f.knowledgeReads(),1)
     f.revoke()
     await assert.rejects(tool.execute({json:'{"operation":"list"}'},actual))
+  }finally{await f.governor.close()}
+})
+
+test("flat knowledge read parameters work first try and misshapen input returns named recoverable faults",async()=>{
+  const f=await fixture()
+  try{
+    await f.invoke("session:prompt",{sessionID:"ses_primary",messageID:"msg_flat",prompt:{text:"Inspect current project"}})
+    const tool=f.tools.get("writhelm_knowledge_read"),actual={sessionID:"ses_primary",signal:new AbortController().signal}
+    let sent:{route:string;value:any}|undefined
+    f.respond((route,raw)=>{sent={route,value:JSON.parse(raw)};return contextJSON({formatVersion:1,kind:"read",operation:"list_documents",
+      basis:{algorithm:"sha1",hex:"a".repeat(40)},data:{snapshotId:id,nextCursor:null,complete:true,items:[]}})})
+    const listed=await tool.execute({operation:"list_documents"},actual)
+    assert.equal(f.knowledgeReads(),1)
+    assert.equal(sent?.route,"reads")
+    assert.deepEqual(sent?.value.subject,{cursor:null,pageSize:32})
+    assert.match(listed.content,/complete/)
+    await assert.rejects(tool.execute({operation:"list_documents",subject:'{"cursor":null}'},actual),/UNKNOWN_PARAMETER: 'subject'/)
+    await assert.rejects(tool.execute({formatVersion:"1",operation:"list_projects",pageSize:"32"},actual),/UNKNOWN_PARAMETER: 'formatVersion'/)
+    await assert.rejects(tool.execute({operation:"no_such_read"},actual),/UNKNOWN_OPERATION/)
+    await assert.rejects(tool.execute({operation:"read_manifest"},actual),/MISSING_PARAMETER: knowledge read 'read_manifest' requires id/)
+    await assert.rejects(tool.execute({reference:"wr1_"+"A".repeat(24),cursor:"x"},actual),/AMBIGUOUS_PARAMETER/)
+    assert.equal(f.knowledgeReads(),1) // input faults send nothing to the service
   }finally{await f.governor.close()}
 })
 
@@ -932,7 +1083,8 @@ test("native fallback policy is mandatory and existing project configuration is 
     assert.equal(await fs.readFile(path.join(other,"opencode.json"),"utf8"),original)
     const policy=JSON.parse(await fs.readFile(path.join(f.work,"opencode.json"),"utf8"))
     assert.deepEqual(policy.policies,[{action:"tool.use",resource:"*",effect:"deny"},
-      {action:"tool.use",resource:"question:*",effect:"allow"},{action:"tool.use",resource:"read:*",effect:"allow"},
+       {action:"tool.use",resource:"question:*",effect:"allow"},{action:"tool.use",resource:"read:*",effect:"allow"},
+       {action:"tool.use",resource:"glob:*",effect:"allow"},{action:"tool.use",resource:"grep:*",effect:"allow"},
       {action:"tool.use",resource:"writhelm_*:*",effect:"allow"}])
   }finally{await f.governor.close()}
 })

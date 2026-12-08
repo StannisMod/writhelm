@@ -134,9 +134,54 @@ internal fun decodeWControllerContinuationsFrontierItemAssignmentsItem(v: JsonVa
 
 internal fun decodeWControllerContinuationsFrontierItem(v: JsonValue): WControllerContinuationsFrontierItem { val f=v.fields("task","assignments","obligationIds"); return WControllerContinuationsFrontierItem(identityCodec.decodeKey(WorkFamily.TASK_REVISIONS, StrictJson.encode(f.getValue("task"))) as WorkKey.TaskRevision,workList(f.getValue("assignments"), 0, 256, false) { element -> decodeWControllerContinuationsFrontierItemAssignmentsItem(element) },workList(f.getValue("obligationIds"), 0, 256, true) { element -> uuid(element) }) }
 
-internal fun decodeWControllerContinuationsEntriesItem(v: JsonValue): WControllerContinuationsEntriesItem { val f=v.fields("tasks","entry"); return WControllerContinuationsEntriesItem(workList(f.getValue("tasks"), 1, 256, false) { element -> identityCodec.decodeKey(WorkFamily.TASK_REVISIONS, StrictJson.encode(element)) as WorkKey.TaskRevision },decodeWMemoryEntry(f.getValue("entry"))) }
+internal fun decodeWControllerContinuationsEntriesItem(v: JsonValue): WControllerContinuationsEntriesItem {
+    val taskless=(v as? JObject)?.entries?.containsKey("tasks")==false
+    val f=if(taskless)v.fields("entry") else v.fields("tasks","entry")
+    return WControllerContinuationsEntriesItem(if(taskless)emptyList() else workList(f.getValue("tasks"),1,256,false) {
+        identityCodec.decodeKey(WorkFamily.TASK_REVISIONS,StrictJson.encode(it)) as WorkKey.TaskRevision
+    },decodeControllerMemoryEntry(f.getValue("entry"),taskless))
+}
 
-internal fun decodeWControllerContinuations(v: JsonValue): WControllerContinuations { val f=v.fields("profile","previous","source","frontier","entries","gaps","pending","report"); return WControllerContinuations(identityCodec.decodeKey(WorkFamily.PROFILES, StrictJson.encode(f.getValue("profile"))) as WorkKey.Profile,f.getValue("previous").let { if(it === JNull) null else decodeWControllerContinuationsPrevious(it) },decodeWNativeSourceBasis(f.getValue("source")),workList(f.getValue("frontier"), 0, 256, false) { element -> decodeWControllerContinuationsFrontierItem(element) },workList(f.getValue("entries"), 0, 256, false) { element -> decodeWControllerContinuationsEntriesItem(element) },workList(f.getValue("gaps"), 0, 256, false) { element -> workText(element, 1, 65536) },workList(f.getValue("pending"), 0, 256, false) { element -> decodeWPending(element) },identityCodec.decodeBodyReference(StrictJson.encode(f.getValue("report")))) }
+private fun decodeControllerMemoryEntry(v: JsonValue, taskless: Boolean): WMemoryEntry {
+    if(!taskless)return decodeWMemoryEntry(v)
+    val fields=v.fields("id","status","content","sources","remainingObligationIds","uncertainty","exactRequiredFragments")
+    // Enclosing native source basis supplies observation provenance. Do not invent
+    // a task/work reference just to satisfy the ordinary worker-memory codec.
+    shape(fields.getValue("sources").list().isEmpty())
+    return WMemoryEntry(uuid(fields.getValue("id")),
+        workText(fields.getValue("status"),0,1048576).also {
+            shape(it in setOf("reported","observed","inferred","hypothesis","proposed"))
+        },identityCodec.decodeBodyReference(StrictJson.encode(fields.getValue("content"))),emptyList(),
+        workList(fields.getValue("remainingObligationIds"),0,256,true) { uuid(it) },
+        workText(fields.getValue("uncertainty"),0,65536),
+        workList(fields.getValue("exactRequiredFragments"),0,256,false) {
+            identityCodec.decodeBodyReference(StrictJson.encode(it))
+        })
+}
+
+internal fun decodeWControllerContinuations(v: JsonValue): WControllerContinuations {
+    val version=(v as? JObject)?.entries?.get("continuationVersion")?.long() ?: 1L
+    shape(version in 1L..2L)
+    val taskless=version==2L && !(v as JObject).entries.containsKey("frontier")
+    val names=listOf("profile","previous","source","entries","gaps","pending","report")+
+        (if(taskless)emptyList() else listOf("frontier"))+
+        (if(version==2L)listOf("continuationVersion","progress") else emptyList())
+    val f=v.fields(*names.toTypedArray())
+    val progress=if(version==2L)f.getValue("progress").fields("completedWork","remainingWork","chatPending").let { p ->
+        WControllerProgress(workList(p.getValue("completedWork"),0,256,true) { it.long() },
+            workList(p.getValue("remainingWork"),0,256,true) { it.long() },
+            workList(p.getValue("chatPending"),0,256,false) { workText(it,1,65536) })
+    } else null
+    return WControllerContinuations(
+        identityCodec.decodeKey(WorkFamily.PROFILES,StrictJson.encode(f.getValue("profile"))) as WorkKey.Profile,
+        f.getValue("previous").let { if(it===JNull)null else decodeWControllerContinuationsPrevious(it) },
+        decodeWNativeSourceBasis(f.getValue("source")),
+        if(taskless)emptyList() else workList(f.getValue("frontier"),if(version==2L)1 else 0,256,false) { decodeWControllerContinuationsFrontierItem(it) },
+        workList(f.getValue("entries"),0,256,false) { decodeWControllerContinuationsEntriesItem(it) },
+        workList(f.getValue("gaps"),0,256,false) { workText(it,1,65536) },
+        workList(f.getValue("pending"),0,256,false) { decodeWPending(it) },
+        identityCodec.decodeBodyReference(StrictJson.encode(f.getValue("report"))),version,progress)
+}
 
 internal fun decodeCCreateTaskRevisionNewVerificationPlan(v: JsonValue): CCreateTaskRevisionNewVerificationPlan { val f=v.fields("key","data"); return CCreateTaskRevisionNewVerificationPlan(identityCodec.decodeKey(WorkFamily.PLANS, StrictJson.encode(f.getValue("key"))) as WorkKey.Revision,decodeWVerificationPlans(f.getValue("data"))) }
 

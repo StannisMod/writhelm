@@ -82,6 +82,14 @@ internal class H1ProtectedReads {
         val ownContinuation=p.retainedOwnContinuation.flatMap(::resources)
         val review=linkedSetOf<ProtectedResource>()
         if(binding.template==DelegationTemplate.REVIEWER) {
+            val stageCheckpoints=p.reviewSubjects.flatMap { selected ->
+                val result=(work.resolve(WorkReference(selected.identity,selected.digest)).payload as? WResultsPayload)?.value
+                    ?: return@flatMap emptySet()
+                val retrospective=(work.resolve(result.retrospective).payload as WRetrospectivesPayload).value
+                stageReviewCheckpoints(work.task(result.task),result,retrospective) {
+                    (work.resolve(it).payload as WCheckpointsPayload).value
+                }
+            }.toSet()
             val queue=ArrayDeque(p.reviewSubjects);val seen=HashSet<WorkRecordIdentity>();var edges=0
             val families=setOf(WorkFamily.RESULTS,WorkFamily.EVIDENCE,WorkFamily.TASK_REVISIONS,WorkFamily.INPUT_MANIFESTS,
                 WorkFamily.VERIFICATION_PLANS,WorkFamily.RETROSPECTIVES,WorkFamily.APPLICABILITY,WorkFamily.EVIDENCE_APPLICABILITY)
@@ -89,7 +97,7 @@ internal class H1ProtectedReads {
                 val facts=queue.removeFirst();if(!seen.add(facts.identity))continue
                 if(seen.size>4096)fail(StoreProblem.UNAVAILABLE)
                 review.addAll(resources(facts));review.addAll(facts.knowledge.map { ProtectedResource.Knowledge(it) })
-                facts.references.filter { it.identity.family in families }.forEach { ref ->
+                facts.references.filter { it.identity.family in families || it in stageCheckpoints }.forEach { ref ->
                     if(++edges>16384)fail(StoreProblem.UNAVAILABLE)
                     queue.add(workRecordFacts(work.resolve(ref)))
                 }

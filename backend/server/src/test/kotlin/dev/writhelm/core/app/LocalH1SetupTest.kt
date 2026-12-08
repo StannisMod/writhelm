@@ -328,6 +328,15 @@ class LocalH1SetupTest {
             observations.trustedFallback=installed?.trustedFacts
             try {
             val git=Path.of("/usr/bin/git").toRealPath()
+            // This composition fixture needs a retained Git base. Import-aware
+            // production enrollment deliberately does not initialize user Git;
+            // create the test-owned empty base explicitly instead.
+            for(args in listOf(listOf("init","--quiet"),listOf("-c","user.name=Composition fixture",
+                "-c","user.email=fixture@invalid","commit","--allow-empty","--quiet","-m","Test-owned composition base"))) {
+                val child=ProcessBuilder(listOf(git.toString(),"-C",workspace.toString())+args).redirectErrorStream(true).start()
+                val output=child.inputStream.readAllBytes().decodeToString()
+                assertTrue(child.waitFor(10,TimeUnit.SECONDS));assertEquals(0,child.exitValue(),output)
+            }
             val broker=installed?.broker ?: LinuxTestClientEnrollment(instance.app,root.resolve("private/enrollment"),instance.storeId,
                 instance.anchorProjectId,instance.ownerToken,LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git)))) {session->
                 // Native-session observation is explicitly synthetic in this harness unit test;
@@ -1432,8 +1441,13 @@ class LocalH1SetupTest {
             val isolated=broker.session("ses_other_project")
             assertNotEquals(enrolled.projectId,different.projectId);assertNotEquals(first.controllerId,isolated.controllerId)
             moved=true;assertFailsWith<IllegalArgumentException> {broker.session("ses_new_one")};moved=false
-            assertEquals(listOf(".git"),Files.list(workspace).use { paths ->paths.map { it.fileName.toString() }.toList() }) // no secret/config files in work area
-            assertEquals(enrolled.projectId,broker.project(Files.createDirectory(workspace.resolve("nested"))).projectId)
+            assertTrue(Files.list(workspace).use {paths->paths.findAny().isEmpty},
+                "Enrollment must create neither source Git nor secret/config files in the user area")
+            val nested=Files.createDirectory(workspace.resolve("nested"))
+            val nestedProject=broker.project(nested)
+            assertNotEquals(enrolled.projectId,nestedProject.projectId,
+                "Without a Git root, explicitly selected distinct documentation roots must not be merged by ancestry")
+            assertEquals(nestedProject.projectId,broker.project(nested).projectId)
             val pool=java.util.concurrent.Executors.newFixedThreadPool(2)
             try {
                 val parallel=(1..2).map { pool.submit<java.util.UUID> {

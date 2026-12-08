@@ -14,7 +14,7 @@ import {importPanel} from "./import-panel.js"
 export default Plugin.define({ main, stores:{
   reviewLink:Store.session(Schema.Struct({reference:Schema.String}),{reference:""})
 },setup(ctx) {
-  if (ctx.app.platform !== "desktop" || ctx.app.version !== "2.2.5") return
+  if (ctx.app.platform !== "desktop" || !["2.2.5","2.4.2"].includes(ctx.app.version)) return
   const [links, setLinks] = createSignal<Record<string, ExactLink>>({})
   createEffect(()=>{
     const current=ctx.sessions.current();if(!current)return

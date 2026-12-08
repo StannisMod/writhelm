@@ -87,9 +87,12 @@ internal class ReviewAppFixture {
         val observe=WorkCommand(id(114),project,CObserveNativeTransitionOperation(CObserveNativeTransition(assignment,3,startId,0,"confirmed",listOf(source),emptyList())))
         install(key(plannerKey) { bridge.work(base,observe,it,H1ObservedFacts(head,observations.facts.copy(native=mapOf(startId to start)),observations.qualifiedProfiles)) })
     }
-    fun publishedActiveApp(onCapture: ()->Unit={},publication: PublicationDriver=PublicationDriver.Native): H1Application {
+    fun publishedActiveApp(onCapture: ()->Unit={},publication: PublicationDriver=PublicationDriver.Native,
+        nativeSafety: NativeRuntimeSafety=UnavailableNativeRuntimeSafety,
+        retentionEffectQualification:RetentionEffectQualification=RetentionEffectQualification { _,_,_,_,_->false }): H1Application {
         val options=H1Options(H1RuntimeFacts { state,command -> onCapture();H1ObservedFacts(state.basis,runtimeFacts,observations.qualifiedProfiles,
-            NativeExecutionAdmission.expected(state,command)) },AppOptions(admission=AdmissionPolicy(formatVersion=2),publication=publication))
+            NativeExecutionAdmission.expected(state,command)) },AppOptions(admission=AdmissionPolicy(formatVersion=2),publication=publication),
+            nativeSafety=nativeSafety,retentionEffectQualification=retentionEffectQualification)
         val app=H1Application.initialize(directory(),storeId,H1Genesis(base.core,base.authority.records(),base.work),options)
         fun publish(command: WorkCommand) {
             val result=assertIs<CommandResult.Settled>(app.execute(plannerToken,codec.encodeCommand(command)))

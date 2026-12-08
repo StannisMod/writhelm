@@ -10,7 +10,19 @@ import { LinuxWorkRequestCustody } from "./connected-tools.js"
 import { NativeRuntimeClient, closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
 import { createNativeCredentialRegistry } from "./native-host-identity.js"
 import { registerPrimaryGovernor, registerAutomaticPrimaryGovernor, type AutomaticSessionRuntime } from "./native-primary.js"
-import { startProtectedNativeRuntime, nativeRuntimeReference, nativeRuntimeForSession, NativeSessionToolRouter, loadCandidateDeliveryBootstrap } from "./native-runtime.js"
+import { startProtectedNativeRuntime, nativeRuntimeReference, nativeRuntimeForSession, NativeSessionToolRouter, loadCandidateDeliveryBootstrap, resultSubmissionPreflight,type NativeContextRuntime } from "./native-runtime.js"
+import { NativeInitialAdapter } from "./native-initial.js"
+import {ProtectedNativeBridge} from "./native-bridge.js"
+import {ConnectedNativeAdapter} from "./connected-native.js"
+import { NativeContextPolicy } from "./native-context-policy.js"
+import { NativeOwnerOrder } from "./native-owner-order.js"
+import { NativeLaunchAdmission } from "./native-launch-admission.js"
+import { NativePassiveWorkers } from "./native-passive-worker.js"
+import { LinuxGitWitness } from "./linux-git-witness.js"
+import { registerConnectedWorkTools } from "./connected-tools.js"
+import { ModelReads } from "./model-read.js"
+import { NativeContextSources } from "./native-context-source.js"
+import { contextJSON } from "./native-context-codec.js"
 import { AutomaticEnrollmentClient, provisionExecutionDeployment } from "./primary-bootstrap.js"
 import { exactJSON } from "./strict-json.js"
 import { nativeContextAdmission } from "./native-context-reference.js"
@@ -20,6 +32,192 @@ import { ApprovalDelivery } from "./approval-delivery.js"
 import { NativePlannerActivity } from "./native-planner-progress.js"
 import {selectedContractSchemas} from "./contract-release.js"
 import {ReviewDisplayCustody} from "./review-display-custody.js"
+import {Effect,Scope} from "effect"
+import {Plugin as EffectPlugin} from "@opencode/plugin/effect"
+import {fromPromise} from "@opencode/plugin/promise/adapter"
+import contextServer,{registerAutomaticControllerContext} from "./context-server.js"
+
+/** Both SDK APIs share one host-owned plugin scope and module graph. Only the
+ * SDK's own adapter bridges Promise registrations; generation stays foreground
+ * in the Effect continuation pipeline. Neither part owns a second runtime. */
+export function nativePrimaryPlugin(primary:Plugin.Plugin,
+  continuation:(ctx:EffectPlugin.Context)=>Effect.Effect<void,never,Scope.Scope>,
+  beforePrimary?:(ctx:EffectPlugin.Context)=>Effect.Effect<void,never,Scope.Scope>){
+  const adapted=fromPromise(primary)
+  return EffectPlugin.define({id:primary.id,effect:ctx=>Effect.gen(function*(){
+    if(beforePrimary)yield* beforePrimary(ctx)
+    yield* adapted.effect(ctx)
+    yield* continuation(ctx)
+  })})
+}
+
+const workerContextRuntimes=new Map<string,NativeContextRuntime>()
+const workerContextKey=(root:string,workRoot:string,sessionID:string)=>JSON.stringify([root,workRoot,sessionID])
+/** Per-location infrastructure only. Canonical/current admission remains mandatory. */
+export function automaticWorkerContextReference(root:string,hostId:string,workRoot:string,sessionID:string){
+  const current=workerContextRuntimes.get(workerContextKey(root,workRoot,sessionID))
+  return current?.hostId===hostId?current:undefined
+}
+
+/** Protected installation locator, not an execution grant or a cross-chat planner.
+ * Worker locations restore their own registry/admission instead of depending on
+ * another plugin instance's module cache. No listener, enrollment or prompt. */
+export async function retainAutomaticWorkerRuntime(bootstrap:LinuxNativeCustody,value:Readonly<{
+  storeId:string;projectId:string;controllerId:string;hostId:string;root:string;controllerSessionID:string;
+  sourceRoot:string;nativeOrigin:string;serviceOrigin:string;serviceProof:string;ownerOrderRoot:string
+}>){
+  const raw=contextJSON({formatVersion:1,...value}),key=value.controllerId
+  const before=await bootstrap.read("automatic-worker-runtime",key)
+  if(before===undefined)await bootstrap.retain("automatic-worker-runtime",key,raw)
+  else if(before!==raw)await bootstrap.replace("automatic-worker-runtime",key,createHash("sha256").update(before).digest("hex"),raw)
+}
+
+export function automaticWorkerLocationResolver(ctx:Plugin.Context,native:ReturnType<typeof OpenCode.make>,
+  root:string,bootstrap:LinuxNativeCustody,storeId:string,nativeOrigin:string,serviceOrigin:string){
+  const loaded=new Map<string,AutomaticSessionRuntime>(),pending=new Map<string,Promise<AutomaticSessionRuntime|undefined>>()
+  let closed=false
+  const load=async(sessionID:string):Promise<AutomaticSessionRuntime|undefined>=>{
+    if(closed||!/^ses_[A-Za-z0-9_-]{1,240}$/.test(sessionID))nativeUnavailable()
+    const previous=loaded.get(sessionID)
+    if(previous){await previous.current();return previous}
+    if(loaded.size>=256)nativeUnavailable()
+    const candidates=await bootstrap.scan("automatic-worker-runtime")
+    if(candidates.length>256)nativeUnavailable()
+    let matched=false,result:AutomaticSessionRuntime|undefined
+    try{for(const row of candidates){
+      const c=closedObject(exactJSON(row.raw,nativeUnavailable),["formatVersion","storeId","projectId","controllerId","hostId",
+        "root","controllerSessionID","sourceRoot","nativeOrigin","serviceOrigin","serviceProof","ownerOrderRoot"])
+      if(typeof c.sourceRoot!=="string"||!path.isAbsolute(c.sourceRoot))nativeUnavailable()
+      if(ctx.location.directory===c.sourceRoot||ctx.location.project.canonical!==c.sourceRoot)continue
+      matched=true
+      if(c.formatVersion?.value!=="1"||c.storeId!==storeId||
+        ![c.projectId,c.controllerId,c.hostId].every(v=>typeof v==="string"&&uuidPattern.test(v))||
+        createHash("sha256").update(c.controllerId).digest("hex")!==row.keyDigest||
+        typeof c.root!=="string"||!path.isAbsolute(c.root)||path.relative(root,c.root).split(path.sep).includes("..")||
+        c.ownerOrderRoot!==root||typeof c.sourceRoot!=="string"||!path.isAbsolute(c.sourceRoot)||
+        typeof c.controllerSessionID!=="string"||!/^ses_[A-Za-z0-9_-]{1,240}$/.test(c.controllerSessionID)||
+        typeof c.serviceProof!=="string"||!/^[A-Za-z0-9_-]{43}$/.test(c.serviceProof))nativeUnavailable()
+      // Only the actual parent native project may resolve this locator. A fresh
+      // source-root chat still follows ordinary controller enrollment.
+      const forbidden=[ctx.location.directory,c.sourceRoot]
+      if(await fs.realpath(c.root)!==c.root)nativeUnavailable()
+      const custody=new LinuxNativeCustody(path.join(c.root,"native"),forbidden);await custody.initialize()
+      if(await custody.read("session",sessionID)===undefined)continue
+      if(c.nativeOrigin!==nativeOrigin||c.serviceOrigin!==serviceOrigin)nativeUnavailable()
+      const registry=await createNativeCredentialRegistry(ctx,native,nativeOrigin,custody,
+        new NativeRuntimeClient(serviceOrigin,c.serviceProof,storeId,c.projectId,c.controllerId,c.hostId),serviceOrigin,
+        new LinuxWorkRequestCustody(path.join(c.root,"requests"),forbidden))
+      if(!await registry.restore(c.controllerSessionID)||!await registry.restore(sessionID))nativeUnavailable()
+      const binding=await registry.inspect(sessionID)
+      if(!binding)continue // Passive creation can precede credential binding.
+      if(binding.scope!=="assignment"||binding.workRoot!==ctx.location.directory||binding.hostId!==c.hostId)nativeUnavailable()
+      if(result)nativeUnavailable() // Ambiguous ownership never chooses a timestamp/latest entry.
+      const deployment=new LinuxNativeCustody(path.join(c.root,"bootstrap"),forbidden);await deployment.initialize()
+      const policy=new NativeContextPolicy(native,deployment)
+      const orderStore=new LinuxNativeCustody(path.join(root,"owner-orders"),forbidden);await orderStore.initialize()
+      const launch=new NativeLaunchAdmission(new NativeOwnerOrder(orderStore,{storeId,projectId:c.projectId,
+        controllerId:c.controllerId,sessionID:c.controllerSessionID}),registry,c.controllerSessionID,c.projectId)
+      let stopped=false
+      let restoring=false
+      const bridge=new ProtectedNativeBridge(registry,custody,c.controllerSessionID,c.hostId,async id=>{
+        if(id!==sessionID)nativeUnavailable()
+        const frame=await registry.workerContext(id)
+        await launch.assignment({projectId:c.projectId,id:frame.assignmentId},BigInt(frame.recordGeneration),new AbortController().signal)
+      })
+      const connected=new ConnectedNativeAdapter(ctx,native.session,bridge,c.hostId)
+      const current=async()=>{
+        if(closed||stopped||await bootstrap.read("automatic-worker-runtime",c.controllerId)!==row.raw)nativeUnavailable()
+        const now=await registry.inspect(sessionID),info=await ctx.session.get({sessionID})
+        if(now?.scope!=="assignment"||now.bindingJSON!==binding.bindingJSON||info.id!==sessionID||
+          info.location.directory!==binding.workRoot||info.fork||info.revert||info.parentID)nativeUnavailable()
+        await registry.sourceIdentity(sessionID)
+        // A passive receiver may have been discovered before the source wrote
+        // its initial preparation. Reconcile that original at the live boundary;
+        // never cache "no initial gate yet" as a permanently initialized worker.
+        if(!restoring){
+          restoring=true
+          try{
+            // Reconstruct only a currently ACTIVE original cooperative delivery.
+            // This never prepares/delivers a notice or repeats an initial prompt.
+            const inventory=await bridge.recoveryInventory(sessionID)
+            if(inventory.connected&&!await connected.restoreActive(sessionID,inventory.envelopeKeys))nativeUnavailable()
+            if(!initial.released(sessionID))await initial.restore(sessionID,!connected.owns(sessionID))
+          }finally{restoring=false}
+        }
+      }
+      const checkPolicy=async(id:string,profile:string)=>{
+        if(id!==sessionID)nativeUnavailable()
+        await current();await policy.check(id,binding.workRoot,profile);await current()
+      }
+      const initial=new NativeInitialAdapter(ctx,native,registry,custody,deployment,c.controllerSessionID,
+        id=>connected.owns(id),async event=>{await current();await nativeContextAdmission(c.root,c.hostId,binding.workRoot).request(event)},
+        checkPolicy,(id,binding)=>connected.sameBindingCooperativelyPaused(id,binding),
+        (id,binding)=>connected.continuedPacketMatches(id,binding),
+        assignment=>{const a=assignment as {key:unknown;generation:unknown}
+          return launch.assignment(a.key,a.generation,new AbortController().signal)})
+      let workers:NativePassiveWorkers|undefined,witness:LinuxGitWitness|undefined
+      const passive=await deployment.read("passive-profile","current")
+      if(passive!==undefined){
+        const p=closedObject(exactJSON(passive,nativeUnavailable),["formatVersion","repositoryId","worktreeParent","git","agents"])
+        const git=closedObject(p.git,["path","sha256"]),agents=closedObject(p.agents,["executor-v1","reviewer-v1"])
+        if(p.formatVersion?.value!=="1"||typeof p.repositoryId!=="string"||!uuidPattern.test(p.repositoryId)||
+          typeof p.worktreeParent!=="string"||!path.isAbsolute(p.worktreeParent)||
+          typeof git.path!=="string"||typeof git.sha256!=="string"||
+          Object.values(agents).some(v=>typeof v!=="string"||!v.length))nativeUnavailable()
+        witness=new LinuxGitWitness({path:git.path,sha256:git.sha256})
+        workers=new NativePassiveWorkers(native,registry,custody,c.controllerSessionID,{sourceRoot:c.sourceRoot,
+          worktreeParent:p.worktreeParent,nativeProjectId:ctx.location.project.id,repositoryId:p.repositoryId,
+          controllerId:c.controllerId,hostId:c.hostId,agents:agents as Record<"executor-v1"|"reviewer-v1",string>},witness)
+      }
+      const reads=new ModelReads(new LinuxNativeCustody(path.join(c.root,"read-references"),forbidden));await reads.initialize()
+      let tools:Awaited<ReturnType<typeof registerConnectedWorkTools>>|undefined
+      let contextRuntime:NativeContextRuntime|undefined
+       const contextKey=workerContextKey(c.root,binding.workRoot,sessionID)
+      try{
+        await initial.register();await bridge.manage(sessionID)
+        await connected.register(id=>id===sessionID&&(connected.owns(id)||!initial.managed(id)))
+        await current()
+        tools=await registerConnectedWorkTools(ctx,registry,resultSubmissionPreflight(registry,custody,c.sourceRoot,
+          ()=>workers,()=>witness),reads)
+        result={sessionID,projectId:c.projectId,workRoot:binding.workRoot,role:"assignment",current,
+          admitPrompt:async event=>{await current();await initial.admitPrompt(event as never)},
+          admitContext:async event=>{await current();
+            if(connected.owns(sessionID)){if(initial.managed(sessionID))await initial.configure(event as never);await connected.admitContext(sessionID)}
+            else await initial.admitContext(sessionID,event as never)},
+          admitTool:async(_id,tool)=>{await current();
+            if(connected.owns(sessionID))await connected.admitTool(sessionID,tool);else await initial.admitTool(sessionID,tool)},
+          admitModel:async event=>{await current();
+            if((event as {kind?:string}).kind==="primary"){
+              if(connected.owns(sessionID))await connected.admitTool(sessionID);else await initial.admitModel(event as never)
+            }
+            else await nativeContextAdmission(c.root,c.hostId,binding.workRoot).request(event as never)},
+          admitGenerate:async event=>{await current();await nativeContextAdmission(c.root,c.hostId,binding.workRoot).generate(event as never)},
+          admitCompaction:async event=>{await current();await nativeContextAdmission(c.root,c.hostId,binding.workRoot).compaction(event as never)},
+          close:async()=>{if(stopped)return;stopped=true;
+            if(workerContextRuntimes.get(contextKey)===contextRuntime)workerContextRuntimes.delete(contextKey)
+            await tools?.dispose();await initial.close();await connected.close(true);await bridge.close()}}
+        contextRuntime={hostId:c.hostId,registry,sources:new NativeContextSources(registry,custody),custody,deployment,
+          controllerSessionID:c.controllerSessionID,checkContextPolicy:checkPolicy,
+          admitTool:async(id,tool)=>{if(id!==sessionID)nativeUnavailable();await result!.admitTool(id,tool)}}
+        if(workerContextRuntimes.has(contextKey))nativeUnavailable()
+        workerContextRuntimes.set(contextKey,contextRuntime)
+        await current()
+      }catch(error){if(workerContextRuntimes.get(contextKey)===contextRuntime)workerContextRuntimes.delete(contextKey);
+        await tools?.dispose();await initial.close();await connected.close(true);await bridge.close();throw error}
+    }}catch(error){await result?.close();throw error}
+    if(!result&&matched)throw new Error("Worker location is not yet canonically bound; controller enrollment is forbidden")
+    if(result)loaded.set(sessionID,result)
+    return result
+  }
+  const resolve=async(sessionID:string)=>{
+    const existing=pending.get(sessionID);if(existing)return existing
+    if(pending.size>=256)nativeUnavailable()
+    const operation=load(sessionID).finally(()=>{if(pending.get(sessionID)===operation)pending.delete(sessionID)})
+    pending.set(sessionID,operation);return operation
+  }
+  return {resolve,async close(){if(closed)return;closed=true;await Promise.allSettled([...pending.values()]);
+    for(const item of loaded.values())await item.close();loaded.clear()}}
+}
 
 /** Automatic-mode entrypoint shared with model-free boundary tests. Activation resolves only after
  * the real native runtime, tools and service connect handshake, not after credential issuance. */
@@ -32,9 +230,11 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
   cfg.schemas=await selectedContractSchemas(bootstrap,raw)
   const proof=Buffer.from(cfg.enrollmentProof,"base64url")
   const enrollment=new AutomaticEnrollmentClient(cfg.serviceOrigin,proof,cfg.storeId);proof.fill(0)
-  const endpoint=await Service.discover({file:cfg.nativeRegistrationFile,version:"2.2.5"})
+  if(!["2.2.5","2.4.2"].includes(ctx.app.version))nativeUnavailable()
+  const endpoint=await Service.discover({file:cfg.nativeRegistrationFile,version:ctx.app.version})
   if(!endpoint||endpoint.url!==cfg.nativeOrigin)nativeUnavailable()
   const native=OpenCode.make({baseUrl:endpoint.url,headers:Service.headers(endpoint)})
+  const workerLocations=automaticWorkerLocationResolver(ctx,native,root,bootstrap,cfg.storeId,cfg.nativeOrigin,cfg.serviceOrigin)
   const tools=new NativeSessionToolRouter(ctx)
   const deliveryCustody=new LinuxNativeCustody(path.join(root,"approval-delivery"),[ctx.location.directory])
   await deliveryCustody.initialize()
@@ -90,7 +290,10 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
             contextPolicyJSON:policy.contextPolicyJSON,root:selected.root,projectId:binding.projectId,forbiddenAreas:[binding.workRoot]})
       }
     }
-    await stage("deployment-initialized")
+     await stage("deployment-initialized")
+     await retainAutomaticWorkerRuntime(bootstrap,{storeId:cfg.storeId,projectId:binding.projectId,controllerId:binding.controllerId,
+       hostId:selected.hostId,root:selected.root,controllerSessionID:binding.sessionID,sourceRoot:binding.workRoot,
+       nativeOrigin:cfg.nativeOrigin,serviceOrigin:cfg.serviceOrigin,serviceProof:selected.serviceProof,ownerOrderRoot:root})
     const serviceProof=Buffer.from(selected.serviceProof,"base64url"),transportProof=Buffer.from(selected.transportProof,"base64url")
     let primary:Awaited<ReturnType<typeof registerPrimaryGovernor>>|undefined
     try {
@@ -125,6 +328,8 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
       await stage("primary-activation-failed");await primary?.close();await runtime?.close();serviceProof.fill(0);transportProof.fill(0);throw error
     }
   },async sessionID=>{
+    const local=await workerLocations.resolve(sessionID)
+    if(local)return local
     const found=nativeRuntimeForSession(sessionID)
     if(!found)return undefined
     const ref=found.runtime,binding=await ref.registry.inspect(sessionID)
@@ -181,16 +386,16 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
     // only exact retained chat requests, never arbitrary native history or a last-used directory.
     const recovering=creation.recover().then(sessions=>Promise.allSettled(sessions.map(session=>governor.ensure(session.id))))
     void recovering.catch(()=>{/* actual admission remains guarded by exact native/current checks */})
-    return async()=>{await admission.dispose();await creation.close();await recovering.catch(()=>{});await governor.close();tools.close()}
-  }catch(error){await governor.close();tools.close();throw error}
+    return async()=>{await admission.dispose();await creation.close();await recovering.catch(()=>{});await governor.close();await workerLocations.close();tools.close()}
+  }catch(error){await governor.close();await workerLocations.close();tools.close();throw error}
 }
 
 /** Real server entrypoint. Enabling the package without a trusted protected bootstrap refuses;
  * there is no GUI-only success followed by ordinary unrestricted coding. No ctx.options token,
  * discovery of the user's existing service, owner-profile import or synthetic ready task. */
-export default Plugin.define({id:"writhelm-opencode",async setup(ctx){
+export const promisePrimaryServer=Plugin.define({id:"writhelm-opencode",async setup(ctx){
   const root=process.env.WRITHELM_PRIMARY_ROOT
-  if(process.platform!=="linux"||ctx.app.version!=="2.2.5"||!root||!path.isAbsolute(root)||await fs.realpath(root)!==root)nativeUnavailable()
+  if(process.platform!=="linux"||!["2.2.5","2.4.2"].includes(ctx.app.version)||!root||!path.isAbsolute(root)||await fs.realpath(root)!==root)nativeUnavailable()
   const workRoot=await fs.realpath(ctx.location.directory)
   const bootstrap=new LinuxNativeCustody(path.join(root,"bootstrap"),[workRoot])
   await bootstrap.initialize()
@@ -240,7 +445,7 @@ export default Plugin.define({id:"writhelm-opencode",async setup(ctx){
   }
   const serviceProof=proof(cfg.serviceProof),transportProof=proof(cfg.transportProof)
   if(typeof cfg.nativeRegistrationFile!=="string"||!path.isAbsolute(cfg.nativeRegistrationFile))nativeUnavailable()
-  const endpoint=await Service.discover({file:cfg.nativeRegistrationFile,version:"2.2.5"})
+  const endpoint=await Service.discover({file:cfg.nativeRegistrationFile,version:ctx.app.version})
   if(!endpoint||endpoint.url!==cfg.nativeOrigin)nativeUnavailable()
   const native=OpenCode.make({baseUrl:endpoint.url,headers:Service.headers(endpoint)})
   const custody=new LinuxNativeCustody(path.join(root,"native"),[workRoot])
@@ -262,3 +467,9 @@ export default Plugin.define({id:"writhelm-opencode",async setup(ctx){
   },context)
   return async()=>{await governor.close();await runtime?.close();serviceProof.fill(0);transportProof.fill(0)}
 }})
+
+export default nativePrimaryPlugin(promisePrimaryServer,ctx=>contextServer.effect(ctx),ctx=>{
+  const root=process.env.WRITHELM_PRIMARY_ROOT
+  if(!root)nativeUnavailable()
+  return registerAutomaticControllerContext(ctx,root).pipe(Effect.orDie)
+})

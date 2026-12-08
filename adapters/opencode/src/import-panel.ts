@@ -60,6 +60,50 @@ export function importPanel(session:()=>Session,bridge:IpcClient<typeof ImportPr
           }
         }
         const state=view.state?.state
+        const transfer=state?.ownership?.at(-1)
+        if(view.targetBinding){
+          const binding=document.createElement("pre")
+          binding.textContent="Привязка этого чата для явной передачи: "+JSON.stringify(view.targetBinding)
+          body.append(binding)
+        }
+        if(view.mode.role==="importer"||view.mode.role==="awaiting-consent"){
+          const section=document.createElement("section"),description=document.createElement("p")
+          description.textContent="Явная передача импортёра: заморозить текущего владельца, затем в целевом чате подтвердить native fencing и активацию. Pending intents сохраняются; очистка не возобновляется автоматически."
+          const controller=document.createElement("input"),chat=document.createElement("input"),host=document.createElement("input")
+          controller.placeholder="Целевой controller UUID";controller.setAttribute("aria-label",controller.placeholder)
+          chat.placeholder="Точный целевой session ID";chat.setAttribute("aria-label",chat.placeholder)
+          host.placeholder="Целевой native host UUID";host.setAttribute("aria-label",host.placeholder)
+          const freeze=document.createElement("button");freeze.textContent="Заморозить и передать указанному чату"
+          freeze.onclick=async()=>{
+            freeze.disabled=true
+            try{
+              const result=await bridge.freeze({session:bound,version:view.mode.version,
+                targetControllerId:controller.value,targetSessionId:chat.value,hostId:host.value})
+              if(closed||mine!==epoch)return
+              status.textContent=result.ok?"Владение заморожено. Продолжи явную передачу в целевом чате.":
+                "Заморозка не подтверждена: "+result.code
+              rendered=""
+            }catch{if(!closed&&mine===epoch)status.textContent="Исход заморозки неизвестен. Повтори только ту же передачу; cleanup не разрешён."}
+          }
+          section.append(description,controller,chat,host,freeze);body.append(section)
+        }
+        if(view.mode.role==="held"&&transfer?.fence===null){
+          const description=document.createElement("p")
+          description.textContent="Передача ожидает fencing → activation: "+JSON.stringify(transfer.target)+
+            ". Неизвестный Git writer удерживает передачу; таймаут не снимает блокировку."
+          const activate=document.createElement("button");activate.textContent="В целевом чате: подтвердить fencing и активировать владельца"
+          activate.onclick=async()=>{
+            activate.disabled=true
+            try{
+              const result=await bridge.activate({session:bound,version:view.mode.version})
+              if(closed||mine!==epoch)return
+              status.textContent=result.ok?"Новый владелец активирован. Recovery каждого pending intent — отдельное действие.":
+                "Передача удерживается: "+result.code
+              rendered=""
+            }catch{if(!closed&&mine===epoch)status.textContent="Исход передачи неизвестен. Повтори исходный шаг; не запускай cleanup."}
+          }
+          body.append(description,activate)
+        }
         for(const question of state?.questions??[]){
           const section=document.createElement("section"),text=document.createElement("p")
           text.textContent=question.kind+": "+question.evidence;section.append(text)
@@ -122,12 +166,15 @@ export function importPanel(session:()=>Session,bridge:IpcClient<typeof ImportPr
           body.append(section)
         }
         if(view.mode.role==="importer"&&view.mode.phase==="FINALIZING"){
+          for(const recover of [false,true]){
           const checkpoint=document.createElement("button")
-          checkpoint.textContent="Зафиксировать только очистку в существующем Git / подтвердить отсутствие Git"
+          checkpoint.textContent=recover?"Отдельно восстановить исходный Git checkpoint после сбоя":
+            "Зафиксировать только очистку в существующем Git / подтвердить отсутствие Git"
           checkpoint.onclick=async()=>{
             checkpoint.disabled=true
             try{
-              const result=await bridge.checkpoint({session:bound,version:view.mode.version})
+              const result=await (recover?bridge.recoverCheckpoint({session:bound,version:view.mode.version}):
+                bridge.checkpoint({session:bound,version:view.mode.version}))
               if(closed||mine!==epoch)return
               status.textContent=result.ok?"Checkpoint сохранён. Чужие изменения не включены; оставшийся dirty удерживает завершение.":
                 "Checkpoint не подтверждён: "+result.code
@@ -135,6 +182,7 @@ export function importPanel(session:()=>Session,bridge:IpcClient<typeof ImportPr
             }catch{if(!closed&&mine===epoch)status.textContent="Исход Git writer неизвестен. Автоматического повторного commit нет."}
           }
           body.append(checkpoint)
+          }
         }
       }catch{if(!closed&&mine===epoch){status.textContent="Состояние импорта недоступно; работа не разблокирована.";body.replaceChildren();rendered=""}}
       finally{busy=false}

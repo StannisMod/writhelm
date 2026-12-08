@@ -36,12 +36,18 @@ class WorkIdentityCodecTest {
         assertEquals(27, original.entries.size)
         assertEquals(setOf("assignment-replacements", "conditions", "condition-confirmations", "continuations"),
             inventory.entries.keys - original.entries.keys)
-        assertEquals(inventory.entries.keys, WorkFamily.entries.map { it.tag }.toSet())
+        val dispatch=setOf("dispatch-plans","dispatch-attempts","dispatch-materializations","dispatch-closures")
+        assertEquals(inventory.entries.keys+dispatch, WorkFamily.entries.map { it.tag }.toSet())
         val schemaKinds = mapOf("taskKey" to WorkKeyKind.TASK, "taskRevisionKey" to WorkKeyKind.TASK_REVISION,
             "profileKey" to WorkKeyKind.PROFILE, "revisionKey" to WorkKeyKind.REVISION, "idKey" to WorkKeyKind.ID,
             "resourceKey" to WorkKeyKind.RESOURCE, "assignmentBindingKey" to WorkKeyKind.ASSIGNMENT_BINDING,
             "controllerContinuationKey" to WorkKeyKind.CONTROLLER_CONTINUATION)
         WorkFamily.entries.forEach { family ->
+            if(family.tag in dispatch){
+                assertEquals(WorkKeyKind.ID,family.keyKind)
+                assertFalse(family.mutable,"Model-4 dispatch originals are immutable, not mutable frontier state")
+                return@forEach
+            }
             val entry = (inventory.entries.getValue(family.tag) as JObject).entries
             val keyRef = ((entry.getValue("key") as JObject).entries.getValue("\$ref")).string().substringAfterLast('/')
             assertEquals(schemaKinds.getValue(keyRef), family.keyKind)
@@ -74,7 +80,7 @@ class WorkIdentityCodecTest {
                 assertFailsWith<IllegalArgumentException> { WorkMutableSelector(identity, 0) }
             }
         }
-        assertEquals(31, paths.size)
+        assertEquals(35, paths.size)
     }
 
     @Test fun `independently supplied original record key paths remain exact`() {

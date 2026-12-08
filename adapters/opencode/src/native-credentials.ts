@@ -20,6 +20,7 @@ type SessionRecord = Readonly<{ formatVersion: 1; kind: "native-session-v1"; ses
 export type PublicNativeCredential = Readonly<{ storeId: string; projectId: string; principalId: string; credentialId: string; verifierDigest: string }>
 export type NativeCredentialContext = Pick<Plugin.Context, "app"> & Readonly<{
   session: Pick<Plugin.Context["session"], "get">
+  location?:Readonly<{directory:string}>
 }>
 const parse = (raw: string) => exactJSON(raw, nativeUnavailable)
 const version = (v: any) => isLosslessNumber(v) && v.value === "1"
@@ -39,12 +40,19 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   readonly #serviceOrigin: string
   readonly #requests: LinuxWorkRequestCustody
   readonly #epoch: string
+  readonly #outsideSession:NativeCredentialContext["session"]
   readonly #known = new Map<string, SessionRecord>()
   constructor(ctx: NativeCredentialContext, custody: LinuxNativeCustody, service: NativeRuntimeClient,
-    serviceOrigin: string, requests: LinuxWorkRequestCustody, epoch: string) {
-    if (ctx.app.version !== "2.2.5" || process.platform !== "linux" || !/^[0-9a-f]{64}$/.test(epoch)) nativeUnavailable()
+    serviceOrigin: string, requests: LinuxWorkRequestCustody, epoch: string,
+    outsideSession:NativeCredentialContext["session"]=ctx.session) {
+    if (!["2.2.5","2.4.2"].includes(ctx.app.version) || process.platform !== "linux" || !/^[0-9a-f]{64}$/.test(epoch)) nativeUnavailable()
     this.#ctx = ctx; this.#custody = custody; this.#service = service; this.#serviceOrigin = serviceOrigin
     this.#requests = requests; this.#epoch = epoch
+    this.#outsideSession=outsideSession
+  }
+  private nativeSession(sessionID:string,workRoot:string,assignment:boolean){
+    const client=!assignment||this.#ctx.location?.directory===workRoot?this.#ctx.session:this.#outsideSession
+    return client.get({sessionID})
   }
   async prepare(principalId: string, credentialId = randomUUID()): Promise<PublicNativeCredential> {
     if (![principalId, credentialId].every(id => uuidPattern.test(id))) nativeUnavailable()
@@ -109,7 +117,7 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     if (!session(sessionID) || !path.isAbsolute(workRoot)) nativeUnavailable()
     const credential = await this.credential(credentialId)
     const identity = await this.#service.identity(credential.token)
-    const actual = await this.#ctx.session.get({ sessionID })
+    const actual = await this.nativeSession(sessionID,workRoot,subject!==undefined)
     const physical = await fs.realpath(workRoot)
     await this.#custody.requireOutside(physical)
     await this.#requests.requireOutside(physical)
@@ -134,7 +142,7 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const value = this.metadata(raw, sessionID)
     await this.#custody.requireOutside(value.workRoot)
     await this.#requests.requireOutside(value.workRoot)
-    const actual = await this.#ctx.session.get({ sessionID })
+    const actual = await this.nativeSession(sessionID,value.workRoot,value.scope==="assignment")
     if (actual.id !== sessionID || actual.revert || actual.location.directory !== value.workRoot
       || await fs.realpath(value.workRoot) !== value.workRoot) nativeUnavailable()
     if(value.scope==="assignment"){
@@ -166,6 +174,16 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   }
   managed(sessionID: string): boolean { return this.#known.get(sessionID)?.scope === "assignment" }
   bound(sessionID: string): boolean { return this.#known.has(sessionID) } // classification only, never authority
+  /** Already restored local binding only. Service-capture callbacks must not
+   * call restore/identity/status recursively. This record grants no authority. */
+  boundRecord(sessionID:string):Readonly<SessionRecord>|undefined { return this.#known.get(sessionID) }
+  /** Protected binding observation for native callbacks under service capture.
+   * Unlike restore(), this never queries service identity/status or grants local admission. */
+  async retainedBinding(sessionID:string):Promise<Readonly<SessionRecord>|undefined> {
+    if(!session(sessionID))return undefined
+    const raw=await this.#custody.read("session",sessionID)
+    return raw===undefined?undefined:Object.freeze(this.metadata(raw,sessionID))
+  }
   scopeKind(sessionID: string): "assignment" | "controller" | undefined { return this.#known.get(sessionID)?.scope }
   async restoreAll(): Promise<readonly string[]> {
     const assignments: string[] = []
@@ -227,7 +245,7 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   /** Immutable private startup witness, not authorization or a public disclosure operation. The
    * service independently checks its current controller credential before consuming this witness. */
   async immutableControllerIdentity(sessionID:string) {
-    const record=await this.inspect(sessionID)
+    const record=this.boundRecord(sessionID)
     if(record?.scope!=="controller")nativeUnavailable()
     return {controllerId:this.#service.controllerId,principalId:record.principalId,credentialId:record.credentialId}
   }

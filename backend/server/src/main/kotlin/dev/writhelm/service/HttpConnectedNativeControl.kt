@@ -40,13 +40,14 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
     fun startupIdentity(): Map<String,JsonValue> = call("identity-immutable").fields("hostId","controllerId","principalId","credentialId","sessionID","epoch","workRoots")
     /** Authenticated logical-host observation; legacy type/name retained temporarily for callers.
      * Digest describes the selected protocol, never executable bytes or process attestation. */
-    fun observeHostCapability(epoch: String,version: String): ObservedNativeProcess?=try {
+    fun observeHostCapability(epoch: String,version: String?=null): ObservedNativeProcess?=try {
         val current=startupIdentity()
         workRequire(current.getValue("epoch").string()==epoch,WorkProblem.NATIVE_UNKNOWN)
         val capability=call("host-capabilities").fields("version","protocol")
-        workRequire(capability.getValue("version").string()==version &&
+        val actualVersion=capability.getValue("version").string()
+        workRequire(actualVersion in setOf("2.2.5","2.4.2") && (version==null || actualVersion==version) &&
             capability.getValue("protocol").string()=="native-logical-host-v2",WorkProblem.NATIVE_UNKNOWN)
-        ObservedNativeProcess(version,Digest.of("native-logical-host-v2:$version".toByteArray()),epoch)
+        ObservedNativeProcess(actualVersion,Digest.of("native-logical-host-v2:$actualVersion".toByteArray()),epoch)
     } catch(_: Exception) { null }
     /** Narrow immutable source witness, not a raw artifact disclosure. May be called by runtime
      * capture under the service monitor: receiving peer must not query current service policy. */
@@ -98,6 +99,13 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
     override fun stageBoundaryProof(assignment:java.util.UUID,generation:Long,execution:java.util.UUID,result:WSnapshot):JsonValue?=
         call("stage-boundary-proof","assignmentId" to uuid(assignment),"generation" to str(generation.toString()),
             "executionId" to uuid(execution),"snapshot" to encodeWSnapshot(result))
+    override fun retainStageBoundary(assignment:java.util.UUID,generation:Long,execution:java.util.UUID,
+        stage:java.util.UUID,request:java.util.UUID,fingerprint:Digest,result:WSnapshot):JsonValue?=
+        call("stage-boundary-retain","request" to obj("assignmentId" to uuid(assignment),
+            "generation" to str(generation.toString()),"executionId" to uuid(execution),"stageId" to uuid(stage),
+            "requestKey" to uuid(request),"commandFingerprint" to digest(fingerprint),"snapshot" to encodeWSnapshot(result)))
+    override fun stageBoundaryOriginal(request:java.util.UUID,fingerprint:Digest):JsonValue?=
+        call("stage-boundary-original","requestKey" to uuid(request),"commandFingerprint" to digest(fingerprint))
     override fun cleanupPlanOriginal(key:String):ByteArray? {
         val result=call("import-cleanup-plan-proof","key" to str(key),maximum=3*1024*1024,stringMaximum=2*1024*1024)
         return if(result==JNull)null else result.string().toByteArray(Charsets.UTF_8)
@@ -106,6 +114,14 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
         if(call("import-cleanup-plan-retain","key" to str(key),"rawJSON" to str(bytes.toString(Charsets.UTF_8)))!=JBoolean(true))
             fail(StoreProblem.UNAVAILABLE)
     }
+    fun controllerAdmission(state:H1BoundState,project:java.util.UUID,sessionID:String,profile:WorkKey.Profile,epoch:String):Boolean=try {
+        val work=state.work.getValue(project)
+        val request=StrictJson.encode(obj("sessionID" to str(sessionID),
+            "profileJSON" to str(WorkCodec(modelVersion=work.modelVersion).encodeRecord(work.record(WorkFamily.PROFILES,profile),true).decodeToString()),
+            "epoch" to str(epoch))).decodeToString()
+        val proof=call("controller-admission","requestJSON" to str(request)).fields("requestDigest","epoch")
+        digest(proof.getValue("requestDigest"))==Digest.of(request.toByteArray()) && proof.getValue("epoch").string()==epoch
+    }catch(_:Exception){false}
     fun executionAdmission(state:H1BoundState,project:java.util.UUID,subject:WAssignmentSubject,purpose:String,epoch:String):Boolean=try {
         val work=state.work.getValue(project)
         val a=work.assignment(subject.assignmentId)
@@ -173,6 +189,11 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
         call("pause","key" to str(key),"digest" to value.entries.getValue("digest"),"intent" to uuid(intent.id))
     }
     override fun reconcilePause(target: ConnectedBindingTarget,intent: WorkKey.Id): WorkNativeObservation?=null
+    fun reservationSource(snapshot:WSnapshot):Boolean=try {
+        val raw=StrictJson.encode(encodeWSnapshot(snapshot)).decodeToString()
+        val proof=call("reservation-source-proof","snapshotJSON" to str(raw)).fields("requestDigest")
+        digest(proof.getValue("requestDigest"))==Digest.of(raw.toByteArray())
+    }catch(_:Exception){false}
     override fun cooperativePauseHeld(target:ConnectedBindingTarget,intent:WorkKey.Id):Boolean=try {
         val (key,value)=binding(target)
         (call("cooperative-pause","key" to str(key),"digest" to value.entries.getValue("digest"),"intent" to uuid(intent.id)) as? JBoolean)?.value==true

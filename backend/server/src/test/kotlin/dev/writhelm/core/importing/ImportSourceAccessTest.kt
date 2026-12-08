@@ -73,4 +73,43 @@ class ImportSourceAccessTest {
         Files.writeString(enrolled.resolve("rule.md"), "replacement")
         assertFailsWith<ImportSourceUnavailable> { access.read("rule.md") }
     }
+
+    /** Regression for the measured ZFS/btrfs defect: st_dev is an anonymous per-mount device
+     *  number and changes across reboot/remount of the same filesystem. Object identity must
+     *  depend only on remount-stable facts, or a cold restart falsely holds exact enrollment. */
+    @Test fun `root identity excludes the mount device number`() {
+        val project = root.resolve("project")
+        Files.createDirectory(project)
+        val access = ImportSourceAccess(project)
+        val attributes = Files.readAttributes(project, java.nio.file.attribute.BasicFileAttributes::class.java)
+        val ino = Files.getAttribute(project, "unix:ino") as Long
+        // The exact formula is pinned deliberately: reintroducing the mount-scoped fileKey
+        // digest (which embeds st_dev) would break this equality after a device renumbering.
+        assertEquals(access.objectIdentity(listOf(attributes.creationTime().toInstant().toString(), "ino=$ino")),
+            access.rootIdentity())
+        assertEquals(access.rootIdentity(), ImportSourceAccess(project).rootIdentity())
+    }
+
+    @Test fun `file path identity excludes the mount device number and tracks object facts`() {
+        val project = root.resolve("project")
+        Files.createDirectory(project)
+        Files.writeString(project.resolve("rule.md"), "content")
+        val access = ImportSourceAccess(project)
+        val attributes = Files.readAttributes(project.resolve("rule.md"),
+            java.nio.file.attribute.BasicFileAttributes::class.java)
+        val observed = access.read("rule.md")
+        assertEquals(access.objectIdentity(listOf(attributes.creationTime().toInstant().toString(),
+            "ino=" + (Files.getAttribute(project.resolve("rule.md"), "unix:ino") as Long))), observed.pathIdentity)
+        assertEquals(observed.pathIdentity, ImportSourceAccess(project).read("rule.md").pathIdentity)
+        // A different object at the same path (recreated file) must not inherit the identity,
+        // including on filesystems whose timestamp granularity cannot distinguish the rewrite.
+        Files.delete(project.resolve("rule.md"))
+        Files.writeString(project.resolve("rule.md"), "content")
+        assertNotEquals(observed.pathIdentity, ImportSourceAccess(project).read("rule.md").pathIdentity)
+    }
+
+    @Test fun `unknown fileKey representation holds the adapter instead of guessing identity`() {
+        val access = ImportSourceAccess(root)
+        assertFailsWith<ImportSourceUnavailable> { access.stableInode("opaque-vendor-filekey") }
+    }
 }

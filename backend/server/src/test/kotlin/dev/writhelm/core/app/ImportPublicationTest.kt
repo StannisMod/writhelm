@@ -7,6 +7,7 @@ import dev.writhelm.core.codec.*
 import dev.writhelm.core.importing.*
 import dev.writhelm.core.knowledge.*
 import dev.writhelm.core.store.*
+import dev.writhelm.core.work.*
 import java.nio.file.Path
 import java.util.UUID
 import kotlin.test.*
@@ -48,6 +49,53 @@ class ImportPublicationTest {
     }
     private fun success(result:CommandResult):CommandResult.Settled =
         assertIs<CommandResult.Settled>(result).also { assertIs<LogicalOutcome.Success>(it.receipt.outcome) }
+
+    @Test fun `D30 importer records shared no-task continuation without opening ordinary work and cold audit retains progress`() {
+        val path=directory();val f=JointFixture();val evidence=Evidence()
+        val locator=id(350);val digest=hash("synthetic original source cut")
+        val source=WNativeSourceBasis(f.intended.nativeHostId,"ses_import_fixture",1,digest,digest,locator,emptyList(),emptyList())
+        val content=Utf8Content.fromText("Inspected source; result reported, not verified")
+        val ref=WorkBodyReference(content.digest,content.sizeBytes)
+        val entry=WMemoryEntry(id(351),"reported",ref,emptyList(),emptyList(),"No physical check claimed",emptyList())
+        val data=WControllerContinuations(f.profile,null,source,emptyList(),
+            listOf(WControllerContinuationsEntriesItem(emptyList(),entry)),emptyList(),emptyList(),ref,
+            2,WControllerProgress(listOf(0),listOf(0),listOf("Resolve remaining scope question")))
+        val key=WorkKey.ControllerContinuation(project,f.controller,id(352))
+        val input=WorkCodec().encodeCommand(WorkCommand(id(353),project,CRecordControllerContinuationOperation(
+            CRecordControllerContinuation(key,data,listOf(CRecordControllerContinuationBodiesItem(content.digest,content.text()))))))
+        var captures=0
+        val runtime=H1RuntimeFacts { state,_ ->
+            captures++
+            H1ObservedFacts(state.basis,f.runtimeFacts.copy(sourceCuts=mapOf(locator to
+                WorkRetainedCut(source.nativeHostId,source.nativeSessionId,digest,digest,emptyList()))),
+                setOf(state.work.getValue(project).reference(WorkFamily.PROFILES,f.profile)))
+        }
+        val settings=H1Options(runtime,AppOptions(admission=AdmissionPolicy(formatVersion=2)),importEvidence=evidence)
+        val profileOnly=WorkState.restore(project,listOf(f.base.work.getValue(project).record(WorkFamily.PROFILES,f.profile)),emptyList())
+        val noTaskBase=H1BoundState.checked(storeId,f.base.basis,f.base.core,f.base.authority.records(),mapOf(project to profileOnly))
+        val basis=NativeControllerContext.basis(noTaskBase,project,f.controller,f.profile)
+        assertTrue(basis.frontier.isEmpty());assertTrue(basis.obligations.isEmpty())
+        assertFalse(basis.packet.contains("exactTaskContracts"))
+        H1Application.initialize(path,storeId,H1Genesis(f.base.core,f.base.authority.records(),mapOf(project to profileOnly)),settings).use { app ->
+            success(app.execute(ownerToken,open()))
+            assertSame(CommandResult.Denied,app.execute(plannerToken,input),"Consent is not bypassed by continuation")
+            assertEquals(0,captures)
+            success(app.execute(ownerToken,transition(302,0,ImportPayload.Begin(hash("consent")))))
+            success(app.execute(plannerToken,input))
+            assertTrue(success(app.execute(plannerToken,input)).commandReplayed)
+            assertSame(CommandResult.Denied,app.execute(ownerToken,input),"A project owner is not the bound chat controller")
+            assertSame(CommandResult.Denied,app.execute(plannerToken,f.codec.encodeCommand(f.reserveCommand())))
+            assertEquals(ImportPhase.RECONSTRUCTING,state(app).phase)
+        }
+        H1Application.open(path,storeId,settings).use { app ->
+            assertTrue(success(app.execute(plannerToken,input)).commandReplayed)
+            assertEquals(ImportPhase.RECONSTRUCTING,state(app).phase)
+            success(app.execute(ownerToken,transition(354,state(app).version,
+                ImportPayload.FreezeOwnership(id(355),ImportActor(f.controller,"ses_new_import_owner",1),f.intended.nativeHostId))))
+            assertSame(CommandResult.Denied,app.execute(plannerToken,input),
+                "Frozen original owner cannot use continuation or disclose an old reply")
+        }
+    }
 
     @Test fun `legacy store migrates by one exact receipt and preserves old state through cold audit`() {
         val path=directory();val f=JointFixture();val evidence=Evidence()

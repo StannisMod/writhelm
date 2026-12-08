@@ -128,9 +128,42 @@ internal fun encodeWControllerContinuationsFrontierItemAssignmentsItem(v: WContr
 
 internal fun encodeWControllerContinuationsFrontierItem(v: WControllerContinuationsFrontierItem): JsonValue = obj("task" to StrictJson.decode(identityCodec.encodeKey(v.`task`)),"assignments" to workArray(v.`assignments`, 0, 256, false) { element -> encodeWControllerContinuationsFrontierItemAssignmentsItem(element) },"obligationIds" to workArray(v.`obligationIds`, 0, 256, true) { element -> uuid(element) })
 
-internal fun encodeWControllerContinuationsEntriesItem(v: WControllerContinuationsEntriesItem): JsonValue = obj("tasks" to workArray(v.`tasks`, 1, 256, false) { element -> StrictJson.decode(identityCodec.encodeKey(element)) },"entry" to encodeWMemoryEntry(v.`entry`))
+internal fun encodeWControllerContinuationsEntriesItem(v: WControllerContinuationsEntriesItem): JsonValue =
+    if(v.tasks.isEmpty())obj("entry" to encodeControllerMemoryEntry(v.entry)) else
+    obj("tasks" to workArray(v.tasks,1,256,false) { StrictJson.decode(identityCodec.encodeKey(it)) },"entry" to encodeWMemoryEntry(v.entry))
 
-internal fun encodeWControllerContinuations(v: WControllerContinuations): JsonValue = obj("profile" to StrictJson.decode(identityCodec.encodeKey(v.`profile`)),"previous" to (v.`previous`?.let { encodeWControllerContinuationsPrevious(it) } ?: JNull),"source" to encodeWNativeSourceBasis(v.`source`),"frontier" to workArray(v.`frontier`, 0, 256, false) { element -> encodeWControllerContinuationsFrontierItem(element) },"entries" to workArray(v.`entries`, 0, 256, false) { element -> encodeWControllerContinuationsEntriesItem(element) },"gaps" to workArray(v.`gaps`, 0, 256, false) { element -> str(element) },"pending" to workArray(v.`pending`, 0, 256, false) { element -> encodeWPending(element) },"report" to StrictJson.decode(identityCodec.encodeBodyReference(v.`report`)))
+private fun encodeControllerMemoryEntry(v: WMemoryEntry): JsonValue {
+    shape(v.sources.isEmpty() && v.status in setOf("reported","observed","inferred","hypothesis","proposed"))
+    return obj("id" to uuid(v.id),"status" to str(v.status),
+        "content" to StrictJson.decode(identityCodec.encodeBodyReference(v.content)),
+        "sources" to JArray(emptyList()),
+        "remainingObligationIds" to workArray(v.remainingObligationIds,0,256,true,::uuid),
+        "uncertainty" to str(v.uncertainty),
+        "exactRequiredFragments" to workArray(v.exactRequiredFragments,0,256,false) {
+            StrictJson.decode(identityCodec.encodeBodyReference(it))
+        })
+}
+
+internal fun encodeWControllerContinuations(v: WControllerContinuations): JsonValue {
+    shape(v.continuationVersion in 1L..2L && (v.continuationVersion==2L)==(v.progress!=null))
+    val fields=linkedMapOf<String,JsonValue>(
+        "profile" to StrictJson.decode(identityCodec.encodeKey(v.profile)),
+        "previous" to (v.previous?.let(::encodeWControllerContinuationsPrevious) ?: JNull),
+        "source" to encodeWNativeSourceBasis(v.source),
+        "entries" to workArray(v.entries,0,256,false,::encodeWControllerContinuationsEntriesItem),
+        "gaps" to workArray(v.gaps,0,256,false,::str),
+        "pending" to workArray(v.pending,0,256,false,::encodeWPending),
+        "report" to StrictJson.decode(identityCodec.encodeBodyReference(v.report)))
+    if(v.continuationVersion==1L || v.frontier.isNotEmpty())
+        fields["frontier"]=workArray(v.frontier,0,256,false,::encodeWControllerContinuationsFrontierItem)
+    v.progress?.let { p ->
+        fields["continuationVersion"]=JNumber(2)
+        fields["progress"]=obj("completedWork" to workArray(p.completedWork,0,256,true) { JNumber(it) },
+            "remainingWork" to workArray(p.remainingWork,0,256,true) { JNumber(it) },
+            "chatPending" to workArray(p.chatPending,0,256,false,::str))
+    }
+    return JObject(fields)
+}
 
 internal fun encodeCCreateTaskRevisionNewVerificationPlan(v: CCreateTaskRevisionNewVerificationPlan): JsonValue = obj("key" to StrictJson.decode(identityCodec.encodeKey(v.`key`)),"data" to encodeWVerificationPlans(v.`data`))
 

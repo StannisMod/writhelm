@@ -95,10 +95,21 @@ export class NativeLaunchAdmission implements LaunchAdmission {
     else if(exact.kind==="error"&&exact.code==="STALE_GENERATION"){
       const rows=await this.records("assignments",null,signal);record=rows.find(row=>same(row.key,key))
     }else nativeUnavailable()
-    if(!record||BigInt(record.payload.generation.value)<BigInt(expected.value))nativeUnavailable()
-    const a=record.payload
-    await this.preparation({task:a.task,manifest:a.manifest,profile:a.profile,resources:a.requiredResources,
-      reviewSubjects:a.reviewSubjects},signal)
+     if(!record||BigInt(record.payload.generation.value)<BigInt(expected.value))nativeUnavailable()
+     const a=record.payload
+     const current=await this.order.current(),plan=parse(current.selection.planRefJSON)
+     const frame=await this.registry.dispatchContext(this.sessionID,plan.key.id,signal)
+     const row=frame.entries.find((entry:any)=>same(parse(taskRecord(entry)).key,a.task))
+     if(!row)throw new OwnerOrderHold("OWNER_ORDER_TASK_NOT_SELECTED")
+     const selection=parse(row.closedJSON?parse(row.closedJSON).selectionJSON:row.selectionJSON)
+     // Reservation CAS selectors belong to preparation, not to an already bound
+     // assignment. Its claims have advanced generations since reservation. Keep
+     // exact task/manifest/profile/resource identities and the owner-selected plan;
+     // current claim ownership/authority is still checked by service admission.
+     if(!same(selection.task,a.task)||!same(selection.manifest,a.manifest)||!same(selection.profile,a.profile)||
+       !Array.isArray(selection.resources)||!same(selection.resources.map((r:any)=>r.resource),a.requiredResources)||
+        !same(selection.reviewSubjects,a.reviewSubjects))throw new OwnerOrderHold("OWNER_ORDER_INPUTS_CHANGED")
+     await this.preparation(selection,signal)
   }
   async preparation(selection:unknown,signal:AbortSignal){
     const supplied=parse(contextJSON(selection)),current=await this.order.current(),plan=parse(current.selection.planRefJSON)
@@ -106,7 +117,14 @@ export class NativeLaunchAdmission implements LaunchAdmission {
     const row=frame.entries.find((entry:any)=>same(parse(taskRecord(entry)).key,supplied.task))
     if(!row)throw new OwnerOrderHold("OWNER_ORDER_TASK_NOT_SELECTED")
     const expected=row.closedJSON?parse(row.closedJSON).selectionJSON:row.selectionJSON
-    if(!same(parse(expected),supplied))throw new OwnerOrderHold("OWNER_ORDER_INPUTS_CHANGED")
+    // Owner selection pins resource identities, not reservation CAS counters.
+    // Claims advance after reservation; the original command's CAS/replay is
+    // checked by the service, including when this driver resumes enrollment.
+    const identities=(selection:any)=>{
+      if(!Array.isArray(selection.resources))nativeUnavailable()
+      return {...selection,resources:selection.resources.map((r:any)=>r.resource)}
+    }
+    if(!same(identities(parse(expected)),identities(supplied)))throw new OwnerOrderHold("OWNER_ORDER_INPUTS_CHANGED")
     await this.task(supplied.task,signal)
   }
 }

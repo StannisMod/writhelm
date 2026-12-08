@@ -22,9 +22,9 @@ import {contextJSON} from "./native-context-codec.js"
  * This transport installs no plugin/profile and starts no model or native host. */
 export async function listenNativeTransport(origin: string, proof: Uint8Array, bridge: ProtectedNativeBridge,
   adapter: ConnectedNativeAdapter, sources?: NativeContextSources, workers?: NativePassiveWorkers,initial?:NativeInitialAdapter,
-  _legacySelector?:unknown,retention?:NativeResultRetention,imports?:NativeImportObservations,cleanup?:NativeImportCleanup,importGit?:NativeImportGit,ownership?:NativeImportOwnership): Promise<Readonly<{ close(): Promise<void> }>> {
+  _legacySelector?:unknown,retention?:NativeResultRetention,imports?:NativeImportObservations,cleanup?:NativeImportCleanup,importGit?:NativeImportGit,ownership?:NativeImportOwnership,nativeVersion="2.2.5"): Promise<Readonly<{ close(): Promise<void> }>> {
   exactLoopback(origin, nativeUnavailable)
-  if (process.platform !== "linux" || proof.length !== 32) nativeUnavailable()
+  if (process.platform !== "linux" || proof.length !== 32 || !["2.2.5","2.4.2"].includes(nativeVersion)) nativeUnavailable()
   const secret = Buffer.from(proof), url = new URL(origin)
   let active = 0, closed = false
   const server: Server = createServer({ maxHeaderSize: 16384, requestTimeout: 10000, headersTimeout: 10000 }, async (request, response) => {
@@ -57,7 +57,19 @@ export async function listenNativeTransport(origin: string, proof: Uint8Array, b
       const input = exactJSON(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)), nativeUnavailable)
       if (!isLosslessNumber(input.formatVersion) || input.formatVersion.value !== "1") nativeUnavailable()
       let result: unknown = null
-      if(input.operation==="stage-boundary-proof"){
+      if(input.operation==="stage-boundary-original"){
+        closedObject(input,["formatVersion","operation","requestKey","commandFingerprint"])
+        if(!workers||typeof input.requestKey!=="string"||typeof input.commandFingerprint!=="string")nativeUnavailable()
+        result=await workers.stageBoundaryOriginal(input.requestKey,input.commandFingerprint)
+      }else if(input.operation==="stage-boundary-retain"){
+        closedObject(input,["formatVersion","operation","request"])
+        if(!workers)nativeUnavailable()
+        const request=closedObject(input.request,["assignmentId","generation","executionId","stageId",
+          "requestKey","commandFingerprint","snapshot"])
+        if(![request.assignmentId,request.generation,request.executionId,request.stageId,request.requestKey,
+          request.commandFingerprint].every(v=>typeof v==="string"))nativeUnavailable()
+        result=await workers.retainStageBoundary(request as any,AbortSignal.timeout(10000))
+      }else if(input.operation==="stage-boundary-proof"){
         closedObject(input,["formatVersion","operation","assignmentId","generation","executionId","snapshot"])
         if(!workers||typeof input.assignmentId!=="string"||typeof input.generation!=="string"||
           typeof input.executionId!=="string")nativeUnavailable()
@@ -67,10 +79,10 @@ export async function listenNativeTransport(origin: string, proof: Uint8Array, b
         closedObject(input,["formatVersion","operation","importId","transferId"])
         if(!ownership||typeof input.importId!=="string"||typeof input.transferId!=="string")nativeUnavailable()
         result=await ownership.fence(input.importId,input.transferId)
-      }else if(input.operation==="import-git-checkpoint"){
+      }else if(input.operation==="import-git-checkpoint"||input.operation==="import-git-recover"){
         closedObject(input,["formatVersion","operation","importId"])
         if(!importGit||typeof input.importId!=="string")nativeUnavailable()
-        result=await importGit.checkpoint(input.importId)
+        result=await (input.operation==="import-git-recover"?importGit.recover(input.importId):importGit.checkpoint(input.importId))
       }else if(input.operation==="import-git-proof"){
         closedObject(input,["formatVersion","operation","importId","cleanupPlan"])
         if(!importGit||typeof input.importId!=="string"||typeof input.cleanupPlan!=="string")nativeUnavailable()
@@ -102,7 +114,11 @@ export async function listenNativeTransport(origin: string, proof: Uint8Array, b
         result=await imports.proof(input.locatorId)
       }else if(input.operation==="host-capabilities"){
         closedObject(input,["formatVersion","operation"])
-        result={version:"2.2.5",protocol:"native-logical-host-v2"}
+        result={version:nativeVersion,protocol:"native-logical-host-v2"}
+      } else if(input.operation==="controller-admission"){
+        closedObject(input,["formatVersion","operation","requestJSON"])
+        if(!initial||typeof input.requestJSON!=="string")nativeUnavailable()
+        result=await initial.controllerAdmission(input.requestJSON)
       } else if(input.operation==="execution-admission"){
         closedObject(input,["formatVersion","operation","requestJSON"])
         if(!initial||typeof input.requestJSON!=="string")nativeUnavailable()
@@ -130,6 +146,10 @@ export async function listenNativeTransport(origin: string, proof: Uint8Array, b
         closedObject(input,["formatVersion","operation","assignmentId","executionGeneration","resultJSON"])
         if(!workers||typeof input.assignmentId!=="string"||typeof input.executionGeneration!=="string"||typeof input.resultJSON!=="string")nativeUnavailable()
         result=await workers.resultDiffProof(input.assignmentId,input.executionGeneration,input.resultJSON,AbortSignal.timeout(9000))
+      } else if(input.operation==="reservation-source-proof"){
+        closedObject(input,["formatVersion","operation","snapshotJSON"])
+        if(!workers||typeof input.snapshotJSON!=="string")nativeUnavailable()
+        result=await workers.reservationSource(input.snapshotJSON,AbortSignal.timeout(9000))
       } else if(input.operation==="worker-proof"){
         closedObject(input,["formatVersion","operation","assignmentId","executionGeneration"])
         if(!workers||typeof input.assignmentId!=="string"||typeof input.executionGeneration!=="string")nativeUnavailable()

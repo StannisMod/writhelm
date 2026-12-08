@@ -29,6 +29,10 @@ import { contextJSON } from "../src/native-context-codec.js"
 import { Effect, Schema, Cause } from "effect"
 import { Message } from "@opencode/ai/effect"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { execFileSync } from "node:child_process"
+import { NativePassiveWorkers } from "../src/native-passive-worker.js"
+import { NativeResultRetention } from "../src/native-result-retention.js"
+import { LinuxGitWitness } from "../src/linux-git-witness.js"
 import type { Plugin as EffectPlugin } from "@opencode/plugin/effect"
 import type { SessionCompaction } from "@opencode/plugin/effect/session"
 
@@ -119,7 +123,16 @@ if(config.governingTaskJSON)await deployment.retain("controller-context","curren
   governingTaskJSON:config.governingTaskJSON}))
 const runtime={hostId:config.hostId,pid:process.pid,registry,sources,custody,deployment,controllerSessionID:config.controllerSessionID,
   checkContextPolicy:async()=>{}, // Explicit MOCK profile qualification; not an effective native config probe.
-  admitTool:(id:string)=>adapter.admitTool(id)} as unknown as RuntimeReference
+  admitTool:async(id:string)=>{
+    if(config.syntheticContextAdmission===true){
+      // Explicit already-active context-only fixture. This is NOT native
+      // initial/start admission and never changes permissions or wakes a model.
+      const frame=await registry.workerContext(id)
+      if(frame.nativeReady!==true||frame.safeContextAccess!==true)nativeUnavailable()
+      return
+    }
+    await adapter.admitTool(id)
+  }} as unknown as RuntimeReference
 const dispatchConfig={root:config.root,hostId:config.hostId,workRoot:config.workRoot}
 function scopedHooks(){
   const callbacks=new Map<string,Array<(event:any)=>Effect.Effect<void,unknown>>>()
@@ -128,14 +141,74 @@ function scopedHooks(){
     ()=>Effect.sync(()=>{callbacks.set(name,(callbacks.get(name)??[]).filter(c=>c!==callback))})),
     invoke:(name:string,event:any)=>Effect.gen(function*(){for(const callback of [...(callbacks.get(name)??[])])yield* callback(event)})}
 }
-const transport = await listenNativeTransport(config.transportOrigin, Buffer.from(config.transportProof, "base64url"), bridge, adapter, sources)
-const emit = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\n")
+// Optional explicit component-only preparation double: real Git/worktree and
+// production retention, but no SDK server/model or qualified native launch.
+let stageWorker:NativePassiveWorkers|undefined,stageRetention:NativeResultRetention|undefined
+let stageDirectory:string|undefined
+const stageGit=(root:string,...args:string[])=>execFileSync("/usr/bin/git",["-c","core.hooksPath=/dev/null","-C",root,...args],
+  {encoding:"utf8",env:{PATH:"/usr/bin:/bin",LC_ALL:"C",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_NOSYSTEM:"1"}}).trim()
+if(config.stageFixture){
+  const s=config.stageFixture,inventory:Array<{directory:string;strategy:string}>=[],sessions=new Map<string,any>()
+  const native={project:{list:async()=>[{id:"stage-fixture",canonical:s.sourceRoot,vcs:"git",commands:{}}]},
+    worktree:{list:async()=>inventory,create:async(input:any)=>{
+      const directory=path.join(input.directory,input.name)
+      stageGit(s.sourceRoot,"worktree","add","--detach",directory,input.branch)
+      inventory.push({directory,strategy:"git"});return {directory}
+    }},session:{create:async(input:any)=>{
+      const value={...input,projectID:"stage-fixture",cost:0,tokens:{input:0,output:0,reasoning:0,cache:{read:0,write:0}}}
+      sessions.set(input.id,value);return value
+    },get:async({sessionID}:any)=>{
+      const value=sessions.get(sessionID)
+      if(!value)throw {_tag:"SessionNotFoundError",sessionID,message:"MOCK absent receiver"}
+      return value
+    },context:async()=>[],inbox:{list:async()=>[]},active:async()=>({}),
+      prompt:async()=>{throw Error("LIVE MODEL FORBIDDEN")}}}
+  const witness=new LinuxGitWitness({path:"/usr/bin/git",sha256:createHash("sha256").update(await fs.readFile("/usr/bin/git")).digest("hex")})
+  const preparationRegistry={preparationContext:async()=>s.frame,
+    inspect:async()=>({scope:"controller",hostId:config.hostId,epoch:"a".repeat(64)})}
+  stageWorker=new NativePassiveWorkers(native as never,preparationRegistry as never,custody,config.controllerSessionID,
+    {sourceRoot:s.sourceRoot,worktreeParent:s.worktreeParent,nativeProjectId:"stage-fixture",repositoryId:s.snapshot.repositoryId,
+      controllerId:config.controllerId,hostId:config.hostId,agents:{"executor-v1":"build","reviewer-v1":"plan"}},witness)
+  stageRetention=new NativeResultRetention(s.sourceRoot,custody,witness,
+    async request=>{
+      const frame=await registry.workerContext(config.sessionID)
+      return frame.nativeReady===true&&frame.safeContextAccess===true&&request.assignmentId===config.subject.assignmentId
+    },request=>stageWorker!.resultRetentionWorktree(request.assignmentId,request.generation,request.executionId,
+      contextJSON(request.snapshot),new AbortController().signal))
+}
+const transport = await listenNativeTransport(config.transportOrigin, Buffer.from(config.transportProof, "base64url"), bridge, adapter, sources,
+  stageWorker,undefined,undefined,stageRetention)
+const emit = (value: unknown) => process.stdout.write(contextJSON(value) + "\n")
 emit({ ready: true, externalNative: "MOCK" })
 try {
   for (;;) {
     const next = await input.next(); if (next.done) break
     const command = JSON.parse(next.value)
     if (command.operation === "finish") break
+    if(command.operation==="stage-fixture-result"){
+      if(!stageWorker||!stageRetention)throw Error("explicit stage fixture required")
+      const signal=new AbortController().signal,s=config.stageFixture
+      const prepared=await stageWorker.prepare(config.subject.assignmentId,"0",signal)
+      stageDirectory=prepared.directory
+      await fs.writeFile(path.join(prepared.directory,"stage-result.txt"),"Exact second-stage output\n")
+      stageGit(prepared.directory,"add","stage-result.txt")
+      stageGit(prepared.directory,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit",
+        "--no-gpg-sign","-m","Synthetic second stage")
+      const snapshot={...s.snapshot,commit:{algorithm:"sha1",hex:stageGit(prepared.directory,"rev-parse","HEAD")},
+        tree:{algorithm:"sha1",hex:stageGit(prepared.directory,"rev-parse","HEAD^{tree}")},retainedLocatorId:command.retainedLocatorId}
+      await stageRetention.retain({assignmentId:config.subject.assignmentId,generation:"0",
+        executionId:s.executionId,snapshot},signal)
+      const changes=execFileSync("/usr/bin/git",["-c","core.hooksPath=/dev/null","-C",prepared.directory,
+        "diff","--no-ext-diff","--no-textconv","--no-color","--binary","--full-index",
+        s.snapshot.commit.hex,snapshot.commit.hex,"--"],{encoding:"utf8",
+          env:{PATH:"/usr/bin:/bin",LC_ALL:"C",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_NOSYSTEM:"1"}})
+      emit({snapshot,changes});continue
+    }
+    if(command.operation==="stage-fixture-remove-worktree"){
+      if(!stageDirectory||!config.stageFixture)throw Error("owned stage worktree required")
+      stageGit(config.stageFixture.sourceRoot,"worktree","remove",stageDirectory)
+      stageDirectory=undefined;emit({removed:true});continue
+    }
     if (command.operation === "controller-restore") {
       const restored = await new NativeControllerRestoration(registry,sources,config.profileJSON)
         .recover(config.controllerSessionID,new AbortController().signal)
@@ -224,7 +297,8 @@ try {
         const restoration = new NativeWorkerRestoration(registry, sources)
         const restored = await restoration.recover(config.sessionID, new AbortController().signal)
         await Effect.runPromise(restoration.install(effectContext, config.sessionID))
-        emit({ checkpoint: restored.checkpoint, residualKind: exactJSON(restored.residual, nativeUnavailable).kind,
+        const residual=exactJSON(restored.residual,nativeUnavailable)
+        emit({ checkpoint: restored.checkpoint, residualKind: residual.kind,stageResults:residual.retainedStageResults??[],
           wakes: effects.wakes, lateInputs: effects.pendingInputs?.length ?? 0 })
         continue
       }

@@ -12,6 +12,17 @@ Read README.md and the document relevant to the assigned task. Do not load all d
 - Separate proposed/accepted knowledge and implemented/verified/integrated work.
 - Live model calls, embeddings and paid experiments require explicit authorization.
 - Do not modify user-wide harness configuration or unrelated repositories.
+- Cache heavy campaign artifacts across sessions/worktrees. Use the private local
+  `.private/artifact-cache.py` workflow when available; the shared default is
+  `~/.cache/writhelm/artifacts`, not disposable `/tmp` campaign roots. Reuse verified
+  SHA256 downloads and complete recipe-keyed installations; do not repeatedly
+  download, extract or copy large tools into each test root. Recipe keys must cover
+  inputs, tool versions and configuration. Reuse Docker images/layers keyed by the
+  full build inputs and pinned base digest; no routine `--no-cache`, prune, pull or
+  image tar export. Freeze prepared VM bases and use qcow2 COW overlays instead of
+  full disk copies/reinstallation. Never overwrite active disks or delete existing
+  caches/artifacts without scoped authorization. Cache reuse does not qualify a
+  platform or waive the VM aggregate CPU/RAM limits.
 
 ## Chat-bound planners
 
