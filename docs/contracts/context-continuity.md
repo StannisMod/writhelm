@@ -1,6 +1,6 @@
 # Task-shaped context, extraction and native compaction
 
-Contract K-CONTEXT, revision 4. Status: task-shaped decisions, practical-control and minimal connected-work delivery amendments approved;
+Contract K-CONTEXT, revision 5. Status: task-shaped decisions, practical-control, minimal connected-work delivery and shared no-task continuation amendments approved;
 no automatic
 compaction/extraction implementation or qualification claimed. Replaces proposed draft1. Governing
 [K-HARNESS](agent-workflow.md), [K-TASK](task-contract.md), [K-DISPATCH](dispatch.md),
@@ -129,6 +129,26 @@ in agent conversations. Engine-prepared environments and canonical records, rath
 retelling, establish what is available and confirmed. Notification alone cannot change authority,
 assigned bases or an agreed interface/behavior. Retain pending delivery across loss/restart under CT-06.
 
+## CT-10 — Shared chat-bound continuation, including no-task work
+
+Planner and importer use shared controller continuation semantics bound to the exact chat.
+Absence of a governing task or canonical work records is not itself a compaction refusal.
+When no task exists, omit the task-bound section rather than inventing a task or assignment.
+With tasks, retain the complete frontier and exact mandatory closure under CT-02.
+
+Always retain completed work/results and remaining work, including explicit empty values.
+Findings, decisions/questions/hypotheses, pending operations and unknown effects preserve their
+original status, uncertainty and evidence. Use exact canonical references where available;
+otherwise retain meaningful history retelling with original native message/source-cut provenance.
+Retelling neither fabricates canonical records nor establishes approval, verification or norms.
+Exact mandatory text is never replaced by retelling. Pending state belongs to the chat/controller;
+task applicability is included only when it exists.
+
+Version new wire/storage shapes explicitly; preserve legacy record meaning and exact bytes.
+Persist/read-back confirmation, current authority/profile/source-cut checks, late-message retention,
+bounded refusal and lost-reply reconciliation remain mandatory. A continuation never changes
+importer/planner authority, authorizes ordinary work during import or replays physical effects.
+
 ## Readiness and approval provenance
 
 Pin scope/fragment/memory schemas, current-rights checks, native cut/hook order and recovery/delivery
@@ -144,3 +164,6 @@ known-required-state handoff remain unchanged; no universal semantic completenes
 
 Revision 4 records owner approval with “Согласовано” of minimal sufficient connected-work notifications.
 It does not claim implemented delivery, semantic completeness or operational H1 qualification.
+
+Revision 5 records owner approval with “одобряю” of IMPORT-001 D30. Implementation
+and model-free qualification are authorized; live/paid calls and external checkout/pin changes are not.

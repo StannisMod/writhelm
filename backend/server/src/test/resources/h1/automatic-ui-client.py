@@ -42,6 +42,7 @@ wrapper = root / "client/installation/writhelm"
 assert wrapper.is_file() and os.access(wrapper, os.X_OK)
 work = Path(args.work_directory).resolve() if args.work_directory else Path(tempfile.mkdtemp(prefix="ui-open-folder-", dir=root))
 assert work.is_dir()
+source_git_existed = (work / ".git").exists()
 store_existed = (root / "client/private/instance/store").exists()
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
@@ -138,7 +139,9 @@ try:
             if observed == {"stage": "service-connected", "pid": native_pid}:
                 connected += 1
     assert new_key and len(sessions) >= args.expected_sessions and connected == len(sessions)
-    assert (work / ".git").exists()
+    # IMPORT-001: opening/onboarding a folder is not permission to initialize
+    # source Git. A pre-existing repository must likewise remain present.
+    assert (work / ".git").exists() == source_git_existed
     assert all(histories.get(s["id"], -1) == 0 for s in sessions)
     assert all({"edit", "shell", "subagent", "execute", "external_directory"} <=
                {r["action"] for r in s.get("permissions", []) if r.get("effect") == "deny"} for s in sessions)

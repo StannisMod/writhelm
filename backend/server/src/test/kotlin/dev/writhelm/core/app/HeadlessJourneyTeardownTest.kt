@@ -61,6 +61,15 @@ object HeadlessJourneyTeardownChild {
             assertTrue(Files.size(root.resolve("provider.stdout"))<512)
             assertTrue(Files.readString(root.resolve("provider.stdout")).contains("\"passed\":true"))
             val workspace=Files.createDirectory(root.resolve("source"))
+            val git=Path.of("/usr/bin/git").toRealPath()
+            // This composition fixture needs a retained Git base. Import-aware production enrollment
+            // deliberately does not initialize user Git; create the test-owned empty base explicitly.
+            for(args in listOf(listOf("init","--quiet"),listOf("-c","user.name=Composition fixture",
+                "-c","user.email=fixture@invalid","commit","--allow-empty","--quiet","-m","Test-owned composition base"))) {
+                val child=ProcessBuilder(listOf(git.toString(),"-C",workspace.toString())+args).redirectErrorStream(true).start()
+                val output=child.inputStream.readAllBytes().decodeToString()
+                assertTrue(child.waitFor(10,TimeUnit.SECONDS));assertEquals(0,child.exitValue(),output)
+            }
             val modelRequests=java.util.concurrent.atomic.AtomicInteger()
             val refusal=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),4).apply{
                 createContext("/"){e->e.use {modelRequests.incrementAndGet();it.sendResponseHeaders(503,-1)}}

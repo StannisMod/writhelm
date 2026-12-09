@@ -27,6 +27,7 @@ class ApprovalWorkflow private constructor(
     heads: Map<SubjectKey, KnowledgeReference> = emptyMap(),
     generations: Map<SubjectKey, Long> = emptyMap(),
     blocked: Set<KnowledgeReference> = emptySet(),
+    imported: Map<KnowledgeReference,ApprovalTrace> = emptyMap(),
 ) {
     private val proposals = frozenMap(proposals)
     private val requests = frozenMap(requests)
@@ -38,13 +39,14 @@ class ApprovalWorkflow private constructor(
     private val heads = frozenMap(heads)
     private val generations = frozenMap(generations)
     private val blocked = frozenSet(blocked)
+    private val imported = frozenMap(imported)
 
     internal fun snapshot(maxRecords: Int = Int.MAX_VALUE): WorkflowSnapshot {
         val count = catalog.snapshotRevisions().size.toLong() + policy.snapshotGrantCount() + proposals.size + requests.size +
-            resolutions.size + approvals.size + continuity.size + assessments.size + manifests.size + heads.size + generations.size + blocked.size
+            resolutions.size + approvals.size + continuity.size + assessments.size + manifests.size + heads.size + generations.size + blocked.size + imported.size
         if (count > maxRecords) throw dev.writhelm.core.codec.CodecFault(dev.writhelm.core.codec.CodecProblem.RESOURCE_UNAVAILABLE)
         return WorkflowSnapshot(catalog.snapshotRevisions(), policy.snapshotGrants(), proposals, requests,
-            resolutions, approvals, continuity, assessments, manifests, heads, generations, blocked)
+            resolutions, approvals, continuity, assessments, manifests, heads, generations, blocked, imported)
     }
 
     fun propose(actor: Actor, revision: DocumentRevision): WorkflowResult<Transition<RevisionKey>> {
@@ -62,7 +64,7 @@ class ApprovalWorkflow private constructor(
     ): WorkflowResult<Transition<ApprovalRequest>> {
         if (!policy.allows(actor, project, Capability.PLAN)) return failure(WorkflowProblem.FORBIDDEN)
         if (id in requests) return failure(WorkflowProblem.DUPLICATE_ID)
-        if(!validReviewFollowup(packet,requests,resolutions,approvals.keys))return failure(WorkflowProblem.INVALID_REFERENCE)
+        if(!validReviewFollowup(packet,requests,resolutions,approvals.keys+imported.keys))return failure(WorkflowProblem.INVALID_REFERENCE)
         validateReferences(project, packet.references)?.let { return failure(it) }
         validateContexts(packet.references, packet.contexts)?.let { return failure(it) }
         if (packet.items.any { it.before != heads[it.target.subject()] }) return failure(WorkflowProblem.STALE_SUBJECT)
@@ -155,7 +157,7 @@ class ApprovalWorkflow private constructor(
                 return failure(WorkflowProblem.INCOMPLETE_ASSESSMENT)
             }
             if (link.source == link.target || link.source.subject() != link.target.subject() ||
-                link.target in approvals || link.target in continuity || bytes(link.source) != bytes(link.target)
+                link.target in approvals || link.target in imported || link.target in continuity || bytes(link.source) != bytes(link.target)
             ) return failure(WorkflowProblem.INVALID_CONTINUITY)
             val original = authority(link.source)
             if (original is WorkflowResult.Failure) return original
@@ -270,6 +272,27 @@ class ApprovalWorkflow private constructor(
     internal fun validationDecisionApproved(reference: KnowledgeReference): Boolean =
         validateReferences(reference.revision.document.projectId,listOf(reference))==null && authority(reference) is WorkflowResult.Success
 
+    /** Pure import-finalization seam. APP must validate the exact canonical import/evidence first.
+     * No actor/APPROVE impersonation, no owner request/resolution, no silent replacement of a head. */
+    internal fun inherit(origins: Map<KnowledgeReference,ImportedAuthorityOrigin>): WorkflowResult<ApprovalWorkflow> {
+        if(origins.isEmpty())return WorkflowResult.Success(this)
+        if(origins.keys.map { it.subject() }.distinct().size!=origins.size)
+            return failure(WorkflowProblem.CONFLICTING_SELECTION)
+        for((ref,_) in origins) {
+            validateReferences(ref.revision.document.projectId,listOf(ref))?.let { return failure(it) }
+            if(ref in imported || ref in approvals || ref in continuity || ref.subject() in heads)
+                return failure(WorkflowProblem.CONFLICTING_SELECTION)
+        }
+        val inherited=imported+origins.mapValues { (ref,origin)->ApprovalTrace.inherited(ref,origin) }
+        val candidate=next(imported=inherited,heads=heads+origins.keys.associateBy { it.subject() },
+            generations=generations+origins.keys.associate { it.subject() to 1L })
+        for(ref in origins.keys)when(val available=candidate.authority(ref)) {
+            is WorkflowResult.Failure -> return available
+            else -> Unit
+        }
+        return WorkflowResult.Success(candidate)
+    }
+
     private fun authority(ref: KnowledgeReference, seen: Set<KnowledgeReference> = emptySet()): WorkflowResult<ApprovalTrace> {
         if (ref in blocked) return WorkflowResult.Failure(WorkflowProblem.BLOCKED_INPUT)
         if (ref in seen) return WorkflowResult.Failure(WorkflowProblem.INVALID_CONTINUITY)
@@ -281,14 +304,12 @@ class ApprovalWorkflow private constructor(
             }
         }
         approvals[ref]?.let { return WorkflowResult.Success(it) }
+        imported[ref]?.let { return WorkflowResult.Success(it) }
         val link = continuity[ref] ?: return WorkflowResult.Failure(WorkflowProblem.UNAPPROVED_INPUT)
         return when (val result = authority(link.source, visited)) {
             is WorkflowResult.Failure -> result
             is WorkflowResult.Success -> WorkflowResult.Success(
-                ApprovalTrace(
-                    result.value.origin, result.value.requestId, result.value.approvedBy,
-                    result.value.assessmentIds + link.assessmentId,
-                )
+                result.value.continued(link.assessmentId)
             )
         }
     }
@@ -298,7 +319,7 @@ class ApprovalWorkflow private constructor(
         if (ref in seen) return false
         val visited = seen + ref
         if (ref is ClauseReference && requiredContext(ref)?.let { blockedThroughProvenance(it, visited) } == true) return true
-        if (ref in approvals) return false
+        if (ref in approvals || ref in imported) return false
         return continuity[ref]?.let { blockedThroughProvenance(it.source, visited) } ?: false
     }
 
@@ -347,15 +368,16 @@ class ApprovalWorkflow private constructor(
         heads: Map<SubjectKey, KnowledgeReference> = this.heads,
         generations: Map<SubjectKey, Long> = this.generations,
         blocked: Set<KnowledgeReference> = this.blocked,
+        imported: Map<KnowledgeReference,ApprovalTrace> = this.imported,
     ) = ApprovalWorkflow(catalog, policy, proposals, requests, resolutions, approvals, continuity, assessments, manifests,
-        heads, generations, blocked)
+        heads, generations, blocked, imported)
 
     companion object {
         fun start(policy: AccessPolicy): ApprovalWorkflow = ApprovalWorkflow(RevisionCatalog(), policy)
 
         internal fun restoreValidated(s: WorkflowSnapshot): ApprovalWorkflow = with(s) {
             ApprovalWorkflow(RevisionCatalog(revisions), AccessPolicy(grants), proposals, requests, resolutions, approvals,
-                continuity, assessments, manifests, heads, generations, blocked)
+                continuity, assessments, manifests, heads, generations, blocked, imported)
         }
     }
 }

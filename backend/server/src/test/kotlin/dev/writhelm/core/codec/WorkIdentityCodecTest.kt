@@ -42,7 +42,12 @@ class WorkIdentityCodecTest {
             "profileKey" to WorkKeyKind.PROFILE, "revisionKey" to WorkKeyKind.REVISION, "idKey" to WorkKeyKind.ID,
             "resourceKey" to WorkKeyKind.RESOURCE, "assignmentBindingKey" to WorkKeyKind.ASSIGNMENT_BINDING,
             "controllerContinuationKey" to WorkKeyKind.CONTROLLER_CONTINUATION)
-        WorkFamily.entries.filter { it.tag !in dispatch }.forEach { family ->
+        WorkFamily.entries.forEach { family ->
+            if(family.tag in dispatch){
+                assertEquals(WorkKeyKind.ID,family.keyKind)
+                assertFalse(family.mutable,"Model-4 dispatch originals are immutable, not mutable frontier state")
+                return@forEach
+            }
             val entry = (inventory.entries.getValue(family.tag) as JObject).entries
             val keyRef = ((entry.getValue("key") as JObject).entries.getValue("\$ref")).string().substringAfterLast('/')
             assertEquals(schemaKinds.getValue(keyRef), family.keyKind)

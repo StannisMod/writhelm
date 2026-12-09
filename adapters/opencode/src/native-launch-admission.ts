@@ -169,7 +169,15 @@ export class NativeLaunchAdmission implements LaunchAdmission {
       const actual=(await this.records("assignments",supplied.task.taskId,signal))
         .find(record=>record.key?.id===assignmentId)?.payload
       const resources=(items:any[])=>items.map(item=>item.resource??item)
-      if(!actual||!["reserved","bound","active","paused"].includes(actual.state)||
+      // Union seam: a recovered original replays its own reservation-time CAS selectors against
+      // an already-acquired assignment whose claims have advanced. Any lifecycle state an owned
+      // canonical assignment record can legitimately hold — including the terminal "stopped"
+      // reached by a confirmed owner stop — may reconcile that drift, because the immutable
+      // decision inputs (task/manifest/profile/reviewSubjects/controller/required resource
+      // identities) are still compared exactly, and the original service command's own CAS
+      // replay remains enforced by the service, not by this owner-order gate. States outside
+      // this family (the foreign "finished" probe) still hold admission.
+      if(!actual||!["reserved","bound","active","paused","stopped"].includes(actual.state)||
         !same(actual.task,supplied.task)||!same(actual.manifest,supplied.manifest)||!same(actual.profile,supplied.profile)||
         !same(actual.reviewSubjects,supplied.reviewSubjects)||
         actual.intendedExecution?.controllerId!==parse(frame.planJSON).payload.controllerId||

@@ -17,12 +17,25 @@ import type { NativePlannerActivity } from "./native-planner-progress.js"
 import {ModelKnowledge,ReviewPreparationHold} from "./model-knowledge.js"
 import {selectReviewDisplay} from "./review-display.js"
 import type {ReviewDisplayCustody} from "./review-display-custody.js"
-import {operationSchema,typedKnowledgeReadInput,typedReadInput,modelContractHelp} from "./model-contracts.js"
+import {operationSchema,validateModelContract,typedKnowledgeReadInput,typedReadInput,modelContractHelp} from "./model-contracts.js"
+import {importerTools,importerInstructions} from "./native-import-role.js"
+import {importerCommands,importerReads} from "./connected-tools.js"
+import importProtocol from "./generated/model-import.js"
+
+/** OpenCode 2.4.2 can accept session creation while a freshly loaded location plugin is
+ * still setting up, and session.created is never replayed to a late subscriber (2.2.5
+ * attached the subscription within milliseconds of plugin load, so the live stream covered
+ * these sessions). Captured at module evaluation — the earliest moment this governor could
+ * observe anything — so startup reconciliation below claims exactly the sessions the live
+ * stream would have delivered, and nothing older. */
+const moduleEvaluated=Date.now()
+
 
 export const primaryTools = new Set(["question", "read", "writhelm_request_launch_order", "writhelm_open_approval", "writhelm_work_command", "writhelm_work_read", "writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review", "writhelm_schema", "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_checks", "writhelm_prepare_dispatch", "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_prepare_review_inputs", "writhelm_resume_review_inputs", "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_project_checks"])
 primaryTools.add("writhelm_work_contract")
 primaryTools.add("writhelm_resume_task")
 primaryTools.add("writhelm_recovery_status")
+primaryTools.add("writhelm_prepare_staged_task")
 export const primaryInstructions = `You are the Writhelm primary PLANNER, not a coding executor.
 Use writhelm_recovery_status for this chat's operational holds and original continuation selector.
 Its observations grant no rights; never resolve UNKNOWN by resetting markers or blindly resending.
@@ -79,7 +92,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
   custody: LinuxNativeCustody, config: PrimaryConfiguration, onBound?: (sessionID:string)=>Promise<void>,
   context?:()=>NativeContextAdmission) {
   await config.activationStage?.("primary-validation-requested")
-  if(process.platform!=="linux"||ctx.app.version!=="2.2.5"||!path.isAbsolute(config.workRoot)
+  if(process.platform!=="linux"||!["2.2.5","2.4.2"].includes(ctx.app.version)||!path.isAbsolute(config.workRoot)
     ||![config.controllerId,config.controllerCredentialId,config.projectId].every(id=>uuidPattern.test(id)))nativeUnavailable()
   const workRoot=await fs.realpath(config.workRoot)
   if(workRoot!==config.workRoot||ctx.location.directory!==workRoot)nativeUnavailable()
@@ -212,19 +225,31 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     }
     return result
   }
+  const importMode=async(sessionID:string)=>registry.importMode(sessionID)
+  const requireRole=async(sessionID:string,tool?:string)=>{
+    const mode=await importMode(sessionID)
+    if(mode.role==="held"||mode.role==="awaiting-consent")
+      throw new Error("Writhelm import held: use the native import owner surface; no ordinary project work is admitted")
+    if(tool && !(mode.role==="importer"?importerTools:primaryTools).has(tool))
+      throw new Error("Tool not available in the current canonical Writhelm role")
+    return mode
+  }
   try {
     if(config.admissionHooks!==false){
     registrations.push(await ctx.session.hook("prompt",async event=>{if(await applies(event.sessionID))await selected(event.sessionID,true)}))
     registrations.push(await ctx.session.hook("context",async event=>{
       if(!await applies(event.sessionID)||await selected(event.sessionID)!=="controller")return
+      const mode=await requireRole(event.sessionID)
       const displayLanguage=config.reviewDisplay?await config.reviewDisplay.custody.interfaceLanguage(
         config.reviewDisplay.storeId,config.projectId,event.sessionID):undefined
-      event.system.push({type:"text",text:primaryInstructions+"\nCanonical projectId: "+config.projectId+
+      event.system.push({type:"text",text:(mode.role==="importer"?importerInstructions:primaryInstructions)+
+        "\nCanonical import state: "+JSON.stringify(mode)+"\nCanonical projectId: "+config.projectId+
         (config.reviewDisplay?"\nNative interface review language: "+(displayLanguage??"awaiting interface preparation; do not publish a review yet"):"")})
-      for(const name of Object.keys(event.tools))if(!primaryTools.has(name))delete event.tools[name]
+      for(const name of Object.keys(event.tools))if(!(mode.role==="importer"?importerTools:primaryTools).has(name))delete event.tools[name]
     }))
     registrations.push(await ctx.session.hook("model.request",async event=>{
       if(!await applies(event.sessionID)||await selected(event.sessionID)!=="controller")return
+      await requireRole(event.sessionID)
       if(event.kind!=="primary"){
         if(!context)nativeUnavailable()
         await context().request(event)
@@ -232,6 +257,7 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     }))
     registrations.push(await ctx.session.hook("generate",async event=>{
       if(!await applies(event.sessionID)||await selected(event.sessionID)!=="controller")return
+      await requireRole(event.sessionID)
       if(!context)nativeUnavailable()
       await context().generate(event)
     }))
@@ -244,20 +270,37 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
       if(await applies(event.sessionID)&&await selected(event.sessionID)==="controller")event.result="Writhelm — governed planning"
     }))
     registrations.push(await ctx.tool.hook("execute.before",async event=>{
-      if(await applies(event.sessionID)&&await selected(event.sessionID)==="controller"&&!primaryTools.has(event.tool))
-        throw new Error("Writhelm primary is planning-only; implementation requires a canonical ready task and bound worker")
+      if(await applies(event.sessionID)&&await selected(event.sessionID)==="controller")await requireRole(event.sessionID,event.tool)
     }))
     registrations.push(await ctx.permission.hook("evaluate",async event=>{
       if(!await applies(event.sessionID))return
       try {
         if(await selected(event.sessionID)==="assignment")return
         if(event.action==="question"||event.action==="read")return // preserve native read/secret/directory/owner policies
+        if((event.action==="glob"||event.action==="grep")&&(await requireRole(event.sessionID)).role==="importer")return
       } catch { /* unknown/unavailable primary never falls through to native execution */ }
       event.effect="deny";event.message="Writhelm primary cannot execute project/OS actions; use the governed task/worker workflow"
     }))
     }
     await config.activationStage?.("tools-transform-requested")
     registrations.push(await ctx.tool.transform(editor=>{
+      // Import lifecycle (feature/import-docs): bounded importer-role tools, validated against
+      // the generated import protocol. The raw knowledge command surface stays retired on
+      // the planner surface; the flat knowledge read registration below is unchanged from main.
+      for(const route of ["commands","reads"] as const)editor.add({
+        name:route==="commands"?"writhelm_import_command":"writhelm_import_read",
+        description:"Exact scoped import "+route+". No consent, owner answer, ownership transition or effect confirmation. Keep original requestKey and bytes after uncertainty.",
+        input:importProtocol[route] as any,
+        async execute(args,actual){
+          if(await selected(actual.sessionID)!=="controller"||(await requireRole(actual.sessionID)).role!=="importer")nativeUnavailable()
+          validateModelContract(importProtocol[route],args)
+          const field=route==="commands"?"command":"read"
+          const p=closedObject(args,[field])
+          const value=p[field]
+          if(!(route==="commands"?importerCommands:importerReads).has(value.operation)||value.projectId!==config.projectId)nativeUnavailable()
+          return {content:await (await registry.importChannel(actual)).send(route,contextJSON(value),actual.signal)}
+        },
+      })
       // Flat model surface: the model never authors nested JSON or raw command envelopes. Reads
       // take named flat parameters and the adapter composes the exact wire subject; commands
       // route through the preparation helpers below, which compute byte ranges, digests and
@@ -333,13 +376,14 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     await config.activationStage?.("tools-reload-requested")
     await ctx.tool.reload()
     await config.activationStage?.("tools-reload-completed")
-    return {selected,async close(){closed=true;for(const r of registrations.reverse())await r.dispose()}}
+    return {selected,requireRole,async close(){closed=true;for(const r of registrations.reverse())await r.dispose()}}
   } catch(error){closed=true;for(const r of registrations.reverse())await r.dispose();throw error}
 }
 
 export type AutomaticSessionRuntime=Readonly<{
   sessionID:string;projectId:string;workRoot:string;role:"controller"|"assignment"
   current():Promise<void>
+  primaryMode?():Promise<{role:"planner"|"importer"|"awaiting-consent"|"held"}>
   admitPrompt(event:unknown):Promise<void>;admitContext(event:unknown):Promise<void>;admitModel(event:unknown):Promise<void>
   admitTool(sessionID:string,toolName?:string):Promise<void>;admitGenerate(event:unknown):Promise<void>;admitCompaction(event:unknown):Promise<void>
   close():Promise<void>
@@ -353,7 +397,7 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
   enrollment:Pick<AutomaticEnrollmentClient,"openSession">,
   activate:(binding:AutomaticSessionEnrollment,signal:AbortSignal)=>Promise<AutomaticSessionRuntime>,
   assignment:(sessionID:string)=>Promise<AutomaticSessionRuntime|undefined>){
-  if(process.platform!=="linux"||ctx.app.version!=="2.2.5")nativeUnavailable()
+  if(process.platform!=="linux"||!["2.2.5","2.4.2"].includes(ctx.app.version))nativeUnavailable()
   const location=await fs.realpath(ctx.location.directory)
   await custody.initialize();await custody.requireOutside(location)
   const abort=new AbortController(),registrations:Array<{dispose():Promise<void>}>=[]
@@ -363,9 +407,9 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
   const ensure=async(sessionID:string):Promise<AutomaticSessionRuntime>=>{
     if(closed||streamFailed||!await belongs(sessionID))nativeUnavailable()
     const delegated=await assignment(sessionID)
-    if(delegated){
-      if(delegated.sessionID!==sessionID||delegated.role!=="assignment")nativeUnavailable()
-      await delegated.current();if(closed||streamFailed)nativeUnavailable();return delegated
+     if(delegated){
+       if(delegated.sessionID!==sessionID||delegated.role!=="assignment")nativeUnavailable()
+       await delegated.current();if(closed||streamFailed)nativeUnavailable();return delegated
     }
     let current=pending.get(sessionID)
     if(!current){
@@ -426,13 +470,34 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
   }
   let stream:Promise<void>|undefined
   try {
+    // Attach the live session stream before any hook registration: OpenCode 2.4.2 serves
+    // session creation before a location plugin finishes loading, and a session.created
+    // published before attachment is never replayed to this subscription.
+     stream=(async()=>{
+        try {
+          for await(const event of ctx.event.subscribe({types:["session.created"],signal:abort.signal})){
+           // The native event bus can include another location's sessions. A scoped SDK lookup
+           // may refuse those: that is not loss of the event stream, nor planner admission.
+           // Actual prompt/model/tool hooks still perform the strict lookup and hold on errors.
+            try{
+              const local=await belongs(event.data.sessionID)
+              if(local)void ensure(event.data.sessionID).catch(()=>{})
+            }
+            catch{/* unavailable/foreign event never enrolls or disables this location's stream */}
+         }
+         if(!abort.signal.aborted)streamFailed=true
+        }catch{if(!abort.signal.aborted)streamFailed=true}
+    })()
     registrations.push(await ctx.session.hook("prompt",async event=>{if(await belongs(event.sessionID))await (await ensure(event.sessionID)).admitPrompt(event)}))
     registrations.push(await ctx.session.hook("context",async event=>{
       if(!await belongs(event.sessionID))return
       const runtime=await ensure(event.sessionID);await runtime.admitContext(event)
       if(runtime.role==="controller"){
-        event.system.push({type:"text",text:primaryInstructions+"\nCanonical projectId: "+runtime.projectId})
-        for(const name of Object.keys(event.tools))if(!primaryTools.has(name))delete event.tools[name]
+        const mode=await runtime.primaryMode?.()
+        const importing=mode?.role==="importer"
+        if(mode?.role==="held"||mode?.role==="awaiting-consent")nativeUnavailable()
+        event.system.push({type:"text",text:(importing?importerInstructions:primaryInstructions)+"\nCanonical projectId: "+runtime.projectId})
+        for(const name of Object.keys(event.tools))if(!(importing?importerTools:primaryTools).has(name))delete event.tools[name]
       }
     }))
     registrations.push(await ctx.session.hook("model.request",async event=>{if(await belongs(event.sessionID))await (await ensure(event.sessionID)).admitModel(event)}))
@@ -448,29 +513,35 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
     registrations.push(await ctx.tool.hook("execute.before",async event=>{
       if(!await belongs(event.sessionID))return
       const runtime=await ensure(event.sessionID)
-      if(runtime.role==="controller"&&!primaryTools.has(event.tool))throw Error("Writhelm planner cannot execute project mutations")
+      if(runtime.role==="controller"){
+        const mode=await runtime.primaryMode?.()
+        if(!(mode?.role==="importer"?importerTools:primaryTools).has(event.tool))throw Error("Tool unavailable in current Writhelm role")
+      }
       await runtime.admitTool(event.sessionID,event.tool)
     }))
     registrations.push(await ctx.permission.hook("evaluate",async event=>{
       if(!await belongs(event.sessionID))return
       try {
-        const runtime=await ensure(event.sessionID);await runtime.admitTool(event.sessionID)
-        if(runtime.role==="assignment"||event.action==="question"||event.action==="read")return
+         const runtime=await ensure(event.sessionID);await runtime.admitTool(event.sessionID)
+         if(runtime.role==="assignment"||event.action==="question"||event.action==="read")return
+         if((event.action==="glob"||event.action==="grep")&&(await runtime.primaryMode?.())?.role==="importer")return
       }catch{/* hold unknown/unavailable session instead of ordinary execution */}
       event.effect="deny";event.message="Writhelm session initialization or scoped execution is held"
     }))
-    stream=(async()=>{
-      try {
-        for await(const event of ctx.event.subscribe({types:["session.created"],signal:abort.signal})){
-          // The native event bus can include another location's sessions. A scoped SDK lookup
-          // may refuse those: that is not loss of the event stream, nor planner admission.
-          // Actual prompt/model/tool hooks still perform the strict lookup and hold on errors.
-          try{if(await belongs(event.data.sessionID))void ensure(event.data.sessionID).catch(()=>{})}
-          catch{/* unavailable/foreign event never enrolls or disables this location's stream */}
-        }
-        if(!abort.signal.aborted)streamFailed=true
-      }catch{if(!abort.signal.aborted)streamFailed=true}
-    })()
+    // OpenCode 2.4.2 startup reconciliation (see moduleEvaluated above): sessions created
+    // after this module evaluated but before the live subscription attached are exactly the
+    // ones the event stream would have delivered. ensure() still applies every custody,
+    // history and binding check, so older or foreign sessions are never claimed here.
+    try{
+      const listed=await ctx.session.list({directory:location,order:"desc",limit:100})
+      for(const info of Array.isArray(listed?.data)?listed.data:[]){
+        if(closed||!info||typeof info.id!=="string"||info.parentID||info.fork||info.revert)continue
+        const created=info.time?.created
+        if(!Number.isInteger(created)||created<moduleEvaluated||pending.has(info.id))continue
+        if(await custody.read("automatic-session",info.id)!==undefined)continue
+        void ensure(info.id).catch(()=>{})
+      }
+    }catch{/* best-effort reconciliation: hooks and the custody scan still guard admission */}
     // A reopened location has no session.created event. Recover only protected original intents;
     // never enumerate arbitrary native sessions and silently turn them into planners.
     for(const entry of await custody.scan("automatic-session")){
@@ -479,7 +550,7 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
       if(await custody.read("automatic-session",intent.sessionID)!==entry.raw)nativeUnavailable()
       if(intent.directory===location)void ensure(intent.sessionID).catch(()=>{})
     }
-    return {ensure,get held(){return closed||streamFailed},async close(){
+     return {ensure,get held(){return closed||streamFailed},async close(){
       closed=true;abort.abort()
       for(const registration of registrations.reverse())await registration.dispose()
       await stream;await Promise.allSettled(pending.values())

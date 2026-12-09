@@ -33,6 +33,15 @@ internal fun installedScriptedPreparationJourney(launchAfterOwner:Boolean=false,
     val root=Files.createTempDirectory(Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_TEST_ROOT"))),"scripted-preparation-")
     val lifecycle=JourneyLifecycleTrace(root.resolve("lifecycle.jsonl"))
     val workspace=root.resolve("source");LinuxConnectedCustody(workspace)
+    val git=Path.of("/usr/bin/git").toRealPath()
+    // This composition fixture needs a retained Git base. Import-aware production enrollment
+    // deliberately does not initialize user Git; create the test-owned empty base explicitly.
+    for(args in listOf(listOf("init","--quiet"),listOf("-c","user.name=Composition fixture",
+        "-c","user.email=fixture@invalid","commit","--allow-empty","--quiet","-m","Test-owned composition base"))) {
+        val child=ProcessBuilder(listOf(git.toString(),"-C",workspace.toString())+args).redirectErrorStream(true).start()
+        val output=child.inputStream.readAllBytes().decodeToString()
+        assertTrue(child.waitFor(10,TimeUnit.SECONDS));assertEquals(0,child.exitValue(),output)
+    }
     val providerRoot=root.resolve("provider");LinuxConnectedCustody(providerRoot)
     val script=providerRoot.resolve("provider.mjs")
     val build=Path.of(requireNotNull(System.getenv("WRITHELM_NATIVE_ADAPTER")))

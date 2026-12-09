@@ -151,7 +151,10 @@ export async function provisionAutomaticPrimary(config:Readonly<{root:string;for
   const profile=new LinuxNativeCustody(path.dirname(config.clientPolicyFile),config.forbiddenAreas);await profile.initialize()
   try{
     await fs.writeFile(config.clientPolicyFile,JSON.stringify({plugins:[config.plugin],permissions:primaryPermissionRules,policies:primaryPolicyStatements,
-      compaction:{auto:true,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}})+"\n",{flag:"wx",mode:0o600})
+      // Union of the 2.2.5 (experimental.background_compaction) and 2.4.2
+      // (compaction.background) foreground-compaction declarations: each native
+      // version normalizes away the key it does not know and keeps its own.
+      compaction:{auto:true,background:false,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}})+"\n",{flag:"wx",mode:0o600})
   }catch(error){if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error}
   await requirePrimaryPolicyFile(config.clientPolicyFile)
   const policy=JSON.parse(await fs.readFile(config.clientPolicyFile,"utf8"))
@@ -228,7 +231,7 @@ export async function provisionProjectPreparationPolicy(config:Readonly<{
     if(createHash("sha256").update(raw).digest("hex")!==key)nativeUnavailable()
     const old=closedObject(exactJSON(raw,nativeUnavailable),["plugins","permissions","policies"])
     await requirePrimaryPolicyFile(file)
-    next=contextJSON({...old,compaction:{auto:true,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}})+"\n"
+    next=contextJSON({...old,compaction:{auto:true,background:false,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}})+"\n"
     await custody.retain("preparation-policy",key,contextJSON({formatVersion:1,file,originalDigest:key,next}))
   }
   const current=await fs.readFile(file,"utf8")
@@ -408,7 +411,15 @@ async function executionProvisioningCLI(){
     await provisionExecutionDeployment(config as Parameters<typeof provisionExecutionDeployment>[0])
   process.stdout.write(JSON.stringify(result)+"\n")
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href)
+// This module is also bundled into both GUI realms. The renderer has no process;
+// Desktop's main bundle evaluator supplies no __filename for Vite's import.meta.url
+// rewrite. Neither imported GUI realm is a direct bootstrap CLI invocation.
+let directBootstrapCLI=false
+try{
+  directBootstrapCLI=typeof process!=="undefined"&&typeof document==="undefined"&&!!process.argv[1]&&
+    import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href
+}catch{/* An unavailable bundle module URL cannot authorize CLI side effects. */}
+if(directBootstrapCLI)
   void executionProvisioningCLI().catch(()=>{
     process.stderr.write(process.argv[2]==="provision-review-source-language"?
       "Writhelm exact source-language declaration held; no request, approval, translation or model effect.\n":

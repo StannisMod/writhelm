@@ -1,5 +1,27 @@
 # Publication policy
 
+## P47 — Owner-authorized IMPORT-001 local implementation checkpoint (renumbered from feature-branch P45 at the import merge)
+
+The owner explicitly approved the exact additional source/generated-protocol/native-helper
+and synthetic-test paths enumerated in `docs/tasks/IMPORT-001.md`, checkpoint 13,
+“Proposed publication paths”, and the corresponding explicit `.gitignore` entries.
+Related changes to previously allowed files may be included in this local checkpoint.
+This is not approval of private source corpora, credentials, session/history records,
+installed state, dependencies, toolchains, build outputs or retained local evidence.
+No push, completed IMPORT-001, staged-execution readiness, independent review or
+cross-platform/installed qualification is implied. Stage explicit files and inspect
+the complete staged diff. Keep remaining implementation and acceptance work open.
+
+## P46 — Owner-requested import design task checkpoint (renumbered from feature-branch P44 at the import merge)
+
+The owner explicitly requested a local commit of `docs/tasks/IMPORT-001.md`.
+This scoped decision admits that exact path and its `.gitignore` exception as a
+Writhelm-owned AGPL-3.0-only design preparation record: product decisions, current-code
+references and outstanding design questions. It is not a transcript, imported SOP,
+private evidence or another project's content. The external procedure is referenced
+only by name/relative document path; no personal filesystem paths or source text are included.
+No implementation approval, completed task schema, independent verification or push is implied.
+Stage only this task, `.gitignore` and this policy amendment, and inspect the full staged diff.
 ## P45 — Owner-requested current-state checkpoint and push
 
 The owner's 2026-12-07 instruction ("commit the current state, and push") authorizes a local

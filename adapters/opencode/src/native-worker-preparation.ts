@@ -87,6 +87,14 @@ export class NativeWorkerPreparation {
     if(signal.aborted||typeof preparationId!=="string"||!uuidPattern.test(preparationId))nativeUnavailable()
     const channel=await this.registry.contextChannel(this.controllerSessionID,signal)
     if(channel.scope!=="controller"||channel.projectID!==this.config.projectId)nativeUnavailable()
+    await this.custody.initialize()
+    const original=await this.custody.read("preparation-driver",preparationId)
+    if(original!==undefined){
+      const retained=parse(original),selected=parse(selectionJSON),before=parse(retained.selectionJSON)
+      const identities=(selection:any)=>({...selection,resources:selection.resources.map((r:any)=>r.resource)})
+      if(!same(identities(selected),identities(before)))nativeUnavailable()
+      return this.execute(retained.selectionJSON,this.controllerSessionID,signal,channel,preparationId,undefined,attempt)
+    }
     return this.execute(selectionJSON,this.controllerSessionID,signal,channel,preparationId,undefined,attempt)
   }
   async restorePlannedController(preparationId:string,attempt:PlannedAttempt,signal:AbortSignal){

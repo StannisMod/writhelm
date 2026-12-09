@@ -21,7 +21,7 @@ const task={projectId:project,taskId:id(4),revision:0}
 const plan=contextJSON({formatVersion:1,family:"dispatch-plans",key:{projectId:project,id:id(3)},payload:{entries:[]}})
 const parse=(raw:string)=>exactJSON(raw,()=>{throw Error("invalid fixture")})
 const selection={task,manifest:{family:"input-manifests",key:{projectId:project,id:id(5)},digest:"a".repeat(64)},
-  profile:{projectId:project,id:id(6),revision:0},resources:[{projectId:project,id:id(7)}],reviewSubjects:[]}
+  profile:{projectId:project,id:id(6),revision:0},resources:[{resource:{projectId:project,id:id(7)},expectedGeneration:0}],reviewSubjects:[]}
 const initialSelection={assignment:{family:"assignments",key:{projectId:project,id:id(8)},generation:0},
   binding:{family:"assignment-bindings",key:{projectId:project,assignmentId:id(8),generation:0},digest:"b".repeat(64)}}
 async function fixture(){
@@ -171,7 +171,7 @@ test("ordered admission reads current service launch evidence; original recovery
       if(request.subject.generation.value==="0")return '{"kind":"error","code":"STALE_GENERATION"}'
       assert.equal(request.subject.generation.value,"8","current authorization read, not mutation of retained command")
       return contextJSON({kind:"read",data:{family:"assignments",key:assignmentKey,payload:{task,generation:8,state,
-        manifest:selection.manifest,profile:selection.profile,requiredResources:selection.resources,reviewSubjects:[]}}})
+         manifest:selection.manifest,profile:selection.profile,requiredResources:selection.resources.map(r=>r.resource),reviewSubjects:[]}}})
     }
     return contextJSON({kind:"read",data:{family:"native-intents",key:{projectId:project,id:id(11)},
       payload:{assignment:{assignmentId:id(10),generation:0},operation:"start",outcome:intentOutcome}}})
@@ -189,7 +189,13 @@ test("ordered admission reads current service launch evidence; original recovery
   await gate.preparation(selection,signal)
   // A recovered original may carry generation zero while the current assignment is generation
   // eight. Admission checks its immutable task; the original service command remains untouched.
+  const originalSelection=contextJSON(selection)
+  rows[0]!.selectionJSON=contextJSON({...selection,resources:selection.resources.map(r=>({...r,expectedGeneration:9}))})
   await gate.assignment(assignmentKey,0,signal)
+  assert.equal(contextJSON(selection),originalSelection)
+  rows[0]!.selectionJSON=contextJSON({...selection,resources:[{resource:{projectId:project,id:id(999)},expectedGeneration:9}]})
+  await assert.rejects(gate.assignment(assignmentKey,0,signal),
+    e=>e instanceof OwnerOrderHold&&e.code==="OWNER_ORDER_INPUTS_CHANGED")
 })
 
 test("canonical dependency closure inherits the selected umbrella task without another owner choice",async()=>{

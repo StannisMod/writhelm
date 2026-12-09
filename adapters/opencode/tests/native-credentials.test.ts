@@ -140,6 +140,16 @@ test("real local credential transport with MOCK service policy/native session: p
     await assert.rejects(registry.bind("ses_fixture", id, work, subject))
     nativeSessionId = "ses_fixture"
     await registry.bind("ses_fixture", id, work, subject)
+    let hostReads=0
+    const crossLocation=new NativeCredentialRegistry({...ctx,location:{directory:area}} as any,
+      custody,service,origin,requests,"a".repeat(64),{get:async input=>{
+        hostReads++;return ctx.session.get(input)
+      }})
+    assert.equal(await crossLocation.restore("ses_fixture"),true)
+    assert.equal(hostReads,1,"A receiver outside the plugin location uses authenticated host session reads")
+    const sameLocation=new NativeCredentialRegistry({...ctx,location:{directory:work}} as any,
+      custody,service,origin,requests,"a".repeat(64),{get:async()=>{throw Error("Unexpected cross-location read")}})
+    assert.equal(await sameLocation.restore("ses_fixture"),true)
     const actual = { sessionID: "ses_fixture", messageID: "msg_fixture", id: "call_fixture", signal: new AbortController().signal } as unknown as ToolContext
     const firstChannel=await registry.resolve(actual)
     assert.equal(firstChannel?.scope, "assignment")
@@ -169,6 +179,8 @@ test("real local credential transport with MOCK service policy/native session: p
     assert.equal((await newIncarnation.resolve(actual))?.scope,"assignment") // exact binding/current authority, not process epoch
     await registry.prepare(id, other)
     await registry.bind("ses_controller", other, work)
+    assert.equal(await crossLocation.restore("ses_controller"),true)
+    assert.equal(hostReads,1,"Controller reads stay on their native plugin capability")
     const selectedWorker=await registry.workerHostProfile("ses_controller")
     const coordination=await registry.workerPreparationAuthority(selectedWorker)
     assert.equal(workerConnects,1)
@@ -261,7 +273,9 @@ test("real local credential transport with MOCK service policy/native session: p
     const rawJSON = `{"assignment":{"assignmentId":"${id}","generation":${generation}},"binding":${bindingJSON},"nativeHostId":"${id}","nativeSessionId":"ses_fixture"}`
     const target = { key: "binding", rawJSON, digest: createHash("sha256").update(rawJSON).digest("hex"),
       bindingJSON: subject.bindingJSON, hostID: id, sessionID: "ses_fixture" }
-    await bridge.retainOriginal("binding", subject, target)
+     await bridge.retainOriginal("binding", subject, target)
+     assert.deepEqual(await bridge.recoveryInventory("ses_fixture"),{envelopeKeys:[],connected:true},
+       "A pause original cannot fall back to initial admission when continuation proof is absent")
     assert.equal(bridge.managed("ses_fixture"), true)
     await assert.rejects(bridge.claimPauseDispatch(target.key, target.digest, id))
     pausing = true
@@ -282,8 +296,22 @@ test("real local credential transport with MOCK service policy/native session: p
       text: "Blocker B resolved; continue.", metadata, instructions: [{ key: "writhelm-task", value: "fixture mandatory task" }] }
     envelopeDigest = envelope.digest
     freshEnvelope = true
-    await bridge.retainOriginal("envelope", subject, envelope)
-    freshEnvelope = false
+     await bridge.retainOriginal("envelope", subject, envelope)
+     assert.deepEqual(await restoredBridge.envelopeKeys("ses_fixture"),["envelope"])
+     const oldBinding=subject.bindingJSON.replace(generation,"0")
+     const oldMetadata={...metadata,executionGeneration:"0"},oldNativeJSON=JSON.stringify({
+       nativeHostId:id,nativeSessionId:"ses_fixture",nativeMessageId:"msg_prior_generation",
+       text:envelope.text,metadata:oldMetadata,delivery:"steer",resume:true})
+     const oldRecord=JSON.stringify({formatVersion:1,kind:"envelope",
+       subject:{...subject,executionGeneration:"0",bindingJSON:oldBinding},
+       target:{...envelope,key:"prior-envelope",rawJSON:oldNativeJSON,
+         digest:createHash("sha256").update(oldNativeJSON).digest("hex"),bindingJSON:oldBinding,
+         messageID:"msg_prior_generation",metadata:oldMetadata}})
+     await custody.retain("native-original","prior-envelope",oldRecord)
+     assert.deepEqual(await restoredBridge.envelopeKeys("ses_fixture"),["envelope"])
+     assert.equal(await custody.read("native-original","prior-envelope"),oldRecord)
+     deny=true;await assert.rejects(restoredBridge.envelopeKeys("ses_fixture"));deny=false
+     freshEnvelope = false
     assert.equal(await bridge.current(envelope), "active")
     assert.equal(await bridge.claimDispatch(envelope.key, envelope.digest), true)
     assert.equal(await restoredBridge.claimDispatch(envelope.key, envelope.digest), false)

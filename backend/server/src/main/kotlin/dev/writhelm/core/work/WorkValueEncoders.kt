@@ -24,7 +24,7 @@ internal fun encodeWSource(v: WSource): JsonValue = when(v) { is WSourceVariant0
 
 internal fun encodeWCriterion(v: WCriterion): JsonValue = obj("id" to uuid(v.`id`),"statement" to str(v.`statement`),"clauses" to workArray(v.`clauses`, 0, 256, false) { element -> encodeWSource(element) })
 
-internal fun encodeWTaskRevisions(v: WTaskRevisions): JsonValue = obj("kind" to str(v.`kind`),"state" to str(v.`state`),"objective" to str(v.`objective`),"base" to (v.`base`?.let { encodeWBase(it) } ?: JNull),"scope" to encodeWScope(v.`scope`),"constraints" to workArray(v.`constraints`, 0, 256, false) { element -> str(element) },"dependencies" to workArray(v.`dependencies`, 0, 256, false) { element -> encodeWDependency(element) },"criteria" to workArray(v.`criteria`, 1, 256, false) { element -> encodeWCriterion(element) },"escalation" to workArray(v.`escalation`, 1, 256, false) { element -> str(element) },"expectedOutput" to str(v.`expectedOutput`),"executionProfile" to (v.`executionProfile`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull),"verificationPlan" to (v.`verificationPlan`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull),"approvedDesign" to workArray(v.`approvedDesign`, 0, 256, false) { element -> reference(element) },"unresolved" to workArray(v.`unresolved`, 0, 256, false) { element -> str(element) })
+internal fun encodeWTaskRevisions(v: WTaskRevisions): JsonValue = taskStages(v,obj("kind" to str(v.`kind`),"state" to str(v.`state`),"objective" to str(v.`objective`),"base" to (v.`base`?.let { encodeWBase(it) } ?: JNull),"scope" to encodeWScope(v.`scope`),"constraints" to workArray(v.`constraints`, 0, 256, false) { element -> str(element) },"dependencies" to workArray(v.`dependencies`, 0, 256, false) { element -> encodeWDependency(element) },"criteria" to workArray(v.`criteria`, 1, 256, false) { element -> encodeWCriterion(element) },"escalation" to workArray(v.`escalation`, 1, 256, false) { element -> str(element) },"expectedOutput" to str(v.`expectedOutput`),"executionProfile" to (v.`executionProfile`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull),"verificationPlan" to (v.`verificationPlan`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull),"approvedDesign" to workArray(v.`approvedDesign`, 0, 256, false) { element -> reference(element) },"unresolved" to workArray(v.`unresolved`, 0, 256, false) { element -> str(element) }))
 
 internal fun encodeWTaskHeads(v: WTaskHeads): JsonValue = obj("generation" to JNumber(v.`generation`),"title" to str(v.`title`),"draft" to (v.`draft`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull),"executable" to (v.`executable`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull))
 
@@ -70,7 +70,7 @@ internal fun encodeWRecoveries(v: WRecoveries): JsonValue = obj("assignment" to 
 
 internal fun encodeWPending(v: WPending): JsonValue = obj("id" to uuid(v.`id`),"kind" to str(v.`kind`),"source" to (v.`source`?.let { encodeWSource(it) } ?: JNull),"description" to str(v.`description`),"responsibleTask" to StrictJson.decode(identityCodec.encodeKey(v.`responsibleTask`)))
 
-internal fun encodeWCheckpoints(v: WCheckpoints): JsonValue = obj("task" to StrictJson.decode(identityCodec.encodeKey(v.`task`)),"assignment" to encodeWAssignmentSubject(v.`assignment`),"manifest" to StrictJson.decode(identityCodec.encodeReference(v.`manifest`)),"loadedView" to StrictJson.decode(identityCodec.encodeKey(v.`loadedView`)),"sourceCutId" to uuid(v.`sourceCutId`),"plan" to StrictJson.decode(identityCodec.encodeKey(v.`plan`)),"planGeneration" to JNumber(v.`planGeneration`),"memory" to StrictJson.decode(identityCodec.encodeKey(v.`memory`)),"planSteps" to workArray(v.`planSteps`, 0, 256, false) { element -> encodeWStep(element) },"artifacts" to workArray(v.`artifacts`, 0, 256, false) { element -> encodeWSnapshot(element) },"pending" to workArray(v.`pending`, 0, 256, false) { element -> encodeWPending(element) },"report" to StrictJson.decode(identityCodec.encodeBodyReference(v.`report`)),"handoff" to str(v.`handoff`),"retrospective" to (v.`retrospective`?.let { StrictJson.decode(identityCodec.encodeReference(it)) } ?: JNull),"result" to (v.`result`?.let { StrictJson.decode(identityCodec.encodeReference(it)) } ?: JNull),"notification" to (v.`notification`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull))
+internal fun encodeWCheckpoints(v: WCheckpoints): JsonValue = stageResults(v.stageResults,obj("task" to StrictJson.decode(identityCodec.encodeKey(v.`task`)),"assignment" to encodeWAssignmentSubject(v.`assignment`),"manifest" to StrictJson.decode(identityCodec.encodeReference(v.`manifest`)),"loadedView" to StrictJson.decode(identityCodec.encodeKey(v.`loadedView`)),"sourceCutId" to uuid(v.`sourceCutId`),"plan" to StrictJson.decode(identityCodec.encodeKey(v.`plan`)),"planGeneration" to JNumber(v.`planGeneration`),"memory" to StrictJson.decode(identityCodec.encodeKey(v.`memory`)),"planSteps" to workArray(v.`planSteps`, 0, 256, false) { element -> encodeWStep(element) },"artifacts" to workArray(v.`artifacts`, 0, 256, false) { element -> encodeWSnapshot(element) },"pending" to workArray(v.`pending`, 0, 256, false) { element -> encodeWPending(element) },"report" to StrictJson.decode(identityCodec.encodeBodyReference(v.`report`)),"handoff" to str(v.`handoff`),"retrospective" to (v.`retrospective`?.let { StrictJson.decode(identityCodec.encodeReference(it)) } ?: JNull),"result" to (v.`result`?.let { StrictJson.decode(identityCodec.encodeReference(it)) } ?: JNull),"notification" to (v.`notification`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull)))
 
 internal fun encodeWDeliveries(v: WDeliveries): JsonValue = obj("assignment" to encodeWAssignmentSubject(v.`assignment`),"sourceCutId" to uuid(v.`sourceCutId`),"destinationTask" to StrictJson.decode(identityCodec.encodeKey(v.`destinationTask`)),"content" to StrictJson.decode(identityCodec.encodeBodyReference(v.`content`)),"generation" to JNumber(v.`generation`),"state" to str(v.`state`),"basis" to workArray(v.`basis`, 0, 256, false) { element -> encodeWSource(element) })
 
@@ -131,9 +131,42 @@ internal fun encodeWControllerContinuationsFrontierItemAssignmentsItem(v: WContr
 
 internal fun encodeWControllerContinuationsFrontierItem(v: WControllerContinuationsFrontierItem): JsonValue = obj("task" to StrictJson.decode(identityCodec.encodeKey(v.`task`)),"assignments" to workArray(v.`assignments`, 0, 256, false) { element -> encodeWControllerContinuationsFrontierItemAssignmentsItem(element) },"obligationIds" to workArray(v.`obligationIds`, 0, 256, true) { element -> uuid(element) })
 
-internal fun encodeWControllerContinuationsEntriesItem(v: WControllerContinuationsEntriesItem): JsonValue = obj("tasks" to workArray(v.`tasks`, 1, 256, false) { element -> StrictJson.decode(identityCodec.encodeKey(element)) },"entry" to encodeWMemoryEntry(v.`entry`))
+internal fun encodeWControllerContinuationsEntriesItem(v: WControllerContinuationsEntriesItem): JsonValue =
+    if(v.tasks.isEmpty())obj("entry" to encodeControllerMemoryEntry(v.entry)) else
+    obj("tasks" to workArray(v.tasks,1,256,false) { StrictJson.decode(identityCodec.encodeKey(it)) },"entry" to encodeWMemoryEntry(v.entry))
 
-internal fun encodeWControllerContinuations(v: WControllerContinuations): JsonValue = obj("profile" to StrictJson.decode(identityCodec.encodeKey(v.`profile`)),"previous" to (v.`previous`?.let { encodeWControllerContinuationsPrevious(it) } ?: JNull),"source" to encodeWNativeSourceBasis(v.`source`),"frontier" to workArray(v.`frontier`, 0, 256, false) { element -> encodeWControllerContinuationsFrontierItem(element) },"entries" to workArray(v.`entries`, 0, 256, false) { element -> encodeWControllerContinuationsEntriesItem(element) },"gaps" to workArray(v.`gaps`, 0, 256, false) { element -> str(element) },"pending" to workArray(v.`pending`, 0, 256, false) { element -> encodeWPending(element) },"report" to StrictJson.decode(identityCodec.encodeBodyReference(v.`report`)))
+private fun encodeControllerMemoryEntry(v: WMemoryEntry): JsonValue {
+    shape(v.sources.isEmpty() && v.status in setOf("reported","observed","inferred","hypothesis","proposed"))
+    return obj("id" to uuid(v.id),"status" to str(v.status),
+        "content" to StrictJson.decode(identityCodec.encodeBodyReference(v.content)),
+        "sources" to JArray(emptyList()),
+        "remainingObligationIds" to workArray(v.remainingObligationIds,0,256,true,::uuid),
+        "uncertainty" to str(v.uncertainty),
+        "exactRequiredFragments" to workArray(v.exactRequiredFragments,0,256,false) {
+            StrictJson.decode(identityCodec.encodeBodyReference(it))
+        })
+}
+
+internal fun encodeWControllerContinuations(v: WControllerContinuations): JsonValue {
+    shape(v.continuationVersion in 1L..2L && (v.continuationVersion==2L)==(v.progress!=null))
+    val fields=linkedMapOf<String,JsonValue>(
+        "profile" to StrictJson.decode(identityCodec.encodeKey(v.profile)),
+        "previous" to (v.previous?.let(::encodeWControllerContinuationsPrevious) ?: JNull),
+        "source" to encodeWNativeSourceBasis(v.source),
+        "entries" to workArray(v.entries,0,256,false,::encodeWControllerContinuationsEntriesItem),
+        "gaps" to workArray(v.gaps,0,256,false,::str),
+        "pending" to workArray(v.pending,0,256,false,::encodeWPending),
+        "report" to StrictJson.decode(identityCodec.encodeBodyReference(v.report)))
+    if(v.continuationVersion==1L || v.frontier.isNotEmpty())
+        fields["frontier"]=workArray(v.frontier,0,256,false,::encodeWControllerContinuationsFrontierItem)
+    v.progress?.let { p ->
+        fields["continuationVersion"]=JNumber(2)
+        fields["progress"]=obj("completedWork" to workArray(p.completedWork,0,256,true) { JNumber(it) },
+            "remainingWork" to workArray(p.remainingWork,0,256,true) { JNumber(it) },
+            "chatPending" to workArray(p.chatPending,0,256,false,::str))
+    }
+    return JObject(fields)
+}
 
 internal fun encodeCCreateTaskRevisionNewVerificationPlan(v: CCreateTaskRevisionNewVerificationPlan): JsonValue = obj("key" to StrictJson.decode(identityCodec.encodeKey(v.`key`)),"data" to encodeWVerificationPlans(v.`data`))
 
@@ -207,7 +240,9 @@ internal fun encodeCRecordMemoryBodiesItem(v: CRecordMemoryBodiesItem): JsonValu
 
 internal fun encodeCRecordMemory(v: CRecordMemory): JsonValue = obj("key" to StrictJson.decode(identityCodec.encodeKey(v.`key`)),"data" to encodeCRecordMemoryData(v.`data`),"bodies" to workArray(v.`bodies`, 0, 64, false) { element -> encodeCRecordMemoryBodiesItem(element) })
 
-internal fun encodeCRecordCheckpointData(v: CRecordCheckpointData): JsonValue = obj("task" to StrictJson.decode(identityCodec.encodeKey(v.`task`)),"assignment" to encodeWAssignmentSubject(v.`assignment`),"manifest" to StrictJson.decode(identityCodec.encodeReference(v.`manifest`)),"loadedView" to StrictJson.decode(identityCodec.encodeKey(v.`loadedView`)),"sourceCutId" to uuid(v.`sourceCutId`),"plan" to StrictJson.decode(identityCodec.encodeKey(v.`plan`)),"planGeneration" to JNumber(v.`planGeneration`),"memory" to StrictJson.decode(identityCodec.encodeKey(v.`memory`)),"planSteps" to workArray(v.`planSteps`, 0, 256, false) { element -> encodeWStep(element) },"artifacts" to workArray(v.`artifacts`, 0, 256, false) { element -> encodeWSnapshot(element) },"pending" to workArray(v.`pending`, 0, 256, false) { element -> encodeWPending(element) },"report" to StrictJson.decode(identityCodec.encodeBodyReference(v.`report`)),"handoff" to str(v.`handoff`),"retrospective" to (v.`retrospective`?.let { StrictJson.decode(identityCodec.encodeReference(it)) } ?: JNull),"result" to (v.`result`?.let { StrictJson.decode(identityCodec.encodeReference(it)) } ?: JNull),"notification" to (v.`notification`?.let { StrictJson.decode(identityCodec.encodeKey(it)) } ?: JNull))
+internal fun encodeCRecordCheckpointData(v: CRecordCheckpointData): JsonValue = encodeWCheckpoints(WCheckpoints(
+    v.task,v.assignment,v.manifest,v.loadedView,v.sourceCutId,v.plan,v.planGeneration,v.memory,v.planSteps,
+    v.artifacts,v.pending,v.report,v.handoff,v.retrospective,v.result,v.notification,v.stageResults))
 
 internal fun encodeCRecordCheckpointBodiesItem(v: CRecordCheckpointBodiesItem): JsonValue = obj("digest" to digest(v.`digest`),"body" to str(v.`body`))
 

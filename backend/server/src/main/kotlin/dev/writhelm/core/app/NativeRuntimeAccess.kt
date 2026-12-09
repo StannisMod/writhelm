@@ -54,6 +54,29 @@ internal class NativeRuntimeAccess(private val controller: UUID,private val host
         if(!state.authority.allows(c,project,Capability.READ))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
         return identity(state,key,project)
     }
+    /** The first stage is readable before any model-authored plan/loaded-view. */
+    fun stageContext(state:H1BoundState,key:dev.writhelm.core.auth.PresentedCredential,project:UUID):JsonValue {
+        val c=actor(state,key,project)
+        val scope=c.scope as? CredentialScope.Assignment ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        if(!state.authority.allows(c,project,Capability.READ))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+        val d=state.authority.delegations.getValue(scope.delegationId).binding
+        val subject=WAssignmentSubject(d.assignmentId,d.executionGeneration)
+        val work=state.work.getValue(project);val a=work.assignment(subject.assignmentId)
+        workRequire(a.executionGeneration==subject.generation && a.state !in setOf("completed","replaced") &&
+            work.binding(subject).execution.nativeHostId==host,WorkProblem.INVALID_BINDING)
+        state.requireCurrentContinuation(project,subject)
+        val task=work.task(a.task)
+        val checkpoint=a.checkpoint?.let{(work.resolve(it).payload as WCheckpointsPayload).value}
+        workRequire(checkpoint==null || checkpoint.assignment==subject && checkpoint.task==a.task,WorkProblem.INCOMPLETE_HANDOFF)
+        val completed=checkpoint?.stageResults.orEmpty();validateStageResults(task,completed)
+        val frame=obj("task" to StrictJson.decode(identityCodec.encodeKey(a.task)),
+            "checkpoint" to (a.checkpoint?.let {str(identityCodec.encodeReference(it).decodeToString())} ?: JNull),
+            "completedStageIds" to JArray(completed.map {uuid(it.stageId)}),
+            "currentStage" to (task.stages.getOrNull(completed.size)?.let(::encodeWTaskStage) ?: JNull),
+            "cleanCommits" to JArray(completed.lastOrNull()?.commits.orEmpty().map(::encodeWSnapshot)))
+        return obj("formatVersion" to num(1),"stageJSON" to
+            if(task.stages.isEmpty())JNull else str(StrictJson.encode(frame,1024*1024).decodeToString()))
+    }
     /** Private current admission bit, not a WorkGrant/status disclosure or new business authority.
      * Exact operations still require their own service transitions and native admission checks. */
     fun controllerPlanningAdmission(state:H1BoundState,key:dev.writhelm.core.auth.PresentedCredential,project:UUID):JsonValue {

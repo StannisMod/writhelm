@@ -13,6 +13,7 @@ import type { OpenCodeClient } from "@opencode/client"
 import { NativeCredentialRegistry } from "../src/native-credentials.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { NativeInitialAdapter, receiverCreatePermissions } from "../src/native-initial.js"
+import { primaryPermissionRules } from "../src/primary-policy.js"
 import { NativeWorkerPreparation, NativeDispatchFrontier } from "../src/native-worker-preparation.js"
 import { NativeInitialStart } from "../src/native-initial-start.js"
 import { contextJSON } from "../src/native-context-codec.js"
@@ -21,16 +22,17 @@ import { createServer } from "node:net"
 import { provisionExecutionDeployment } from "../src/primary-bootstrap.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
-async function fixture(template="executor-v1",serviceRechecksAccess=false,armBeforeDispatch=false,assignedReceiver=false,nativePermissionClient?:OpenCodeClient,legacyDenyAll=false){
+async function fixture(template="executor-v1",serviceRechecksAccess=false,armBeforeDispatch=false,assignedReceiver=false,nativePermissionClient?:OpenCodeClient,legacyDenyAll=false,staged=false,generation=0,nativeVersion="2.2.5"){
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
   const root=await fs.mkdtemp(path.join(base,"initial-")),work=path.join(root,"work");await fs.mkdir(work)
   const hooks=new Map<string,(e:any)=>Promise<void>>(),instructions:Array<{key:string;value:string}>=[],messages:any[]=[]
-  const binding={family:"assignment-bindings",key:{projectId:id(1),assignmentId:id(2),generation:0},digest:"a".repeat(64)}
-  const envelope={formatVersion:1,kind:"initial-start",projectId:id(1),assignmentId:id(2),executionGeneration:"0",binding,
+  const binding={family:"assignment-bindings",key:{projectId:id(1),assignmentId:id(2),generation},digest:"a".repeat(64)}
+  const envelope={formatVersion:1,kind:"initial-start",projectId:id(1),assignmentId:id(2),executionGeneration:String(generation),binding,
     intentId:id(3),correlationId:id(4),nativeHostId:id(5),nativeSessionId:nativePermissionClient?"ses_initial_"+randomUUID().replaceAll("-",""):"ses_initial_worker",messageId:"msg_initial_original",text:"Begin exact bounded task",
-    metadata:{nativeIntentId:id(3),assignmentId:id(2),executionGeneration:"0"},delivery:"queue",resume:true}
+    metadata:{nativeIntentId:id(3),assignmentId:id(2),executionGeneration:String(generation)},delivery:"queue",resume:true}
   const raw=contextJSON(envelope),packet=contextJSON([{key:"writhelm-task",value:"EXACT pinned contract, no summary substitution"},
-    {key:"writhelm-record-binding",value:contextJSON({family:"assignment-bindings",key:binding.key,payload:{intendedExecution:{template}}})}].sort((a,b)=>a.key.localeCompare(b.key)))
+    {key:"writhelm-record-binding",value:contextJSON({family:"assignment-bindings",key:binding.key,payload:{intendedExecution:{template}}})},
+    ...(staged?[{key:"writhelm-task-stage-fixture",value:"Exact planner-defined stage contract"}]:[])].sort((a,b)=>a.key.localeCompare(b.key)))
   const profile={formatVersion:1,family:"profiles",key:{projectId:id(1),profileId:id(6),revision:0},payload:{
     nativeProfileId:"explicit-test-native",qualificationEvidence:[],model:{providerId:"MOCK",modelId:"no-call",variant:null},
     platform:"linux",qualification:"unqualified",contextTokens:8192,outputReserveTokens:512,toolReserveTokens:512,compactionReserveTokens:512,
@@ -43,12 +45,14 @@ async function fixture(template="executor-v1",serviceRechecksAccess=false,armBef
   let active=false,dispatch=!assignedReceiver,pending=true,wakes=0,lost=false,suppressBoundary=false,epoch="b".repeat(64),
     permissions:any[]=legacyDenyAll?[{action:"*",resource:"*",effect:"deny"}]:structuredClone(createdPermissions),boundary:Promise<void>|undefined
   let permissionUpdates=0,policyReady=true,blockedFrame:Promise<void>|undefined,frameEntered:()=>void=()=>{}
+  let losePermissionReply=false,failPermissionBefore=false,beforePermissionUpdate:(()=>Promise<void>)|undefined,nativeCost=0
+  let stageJSON=contextJSON({currentStage:{id:id(70),result:"First bounded stage"},completedStageIds:[],cleanCommits:[]})
   let bindingChanged=false,receiverRevoked=false
   if(nativePermissionClient)await nativePermissionClient.session.create({id:envelope.nativeSessionId,
     location:{directory:work},model:{providerID:"MOCK",id:"no-call"},permissions,title:"no-model permission boundary fixture"})
   const event=()=>({sessionID:envelope.nativeSessionId,model:{providerID:"MOCK",id:"no-call"},system:[],options:{inherited:"must disappear"},tools:{read:{},shell:{}}})
   const hook=(domain:string)=>(name:string,callback:(e:any)=>Promise<void>)=>{hooks.set(domain+":"+name,callback);return Promise.resolve({dispose:async()=>{hooks.delete(domain+":"+name)}})}
-  const ctx={app:{version:"2.2.5"},session:{hook:hook("session"),instructions:{entry:{
+  const ctx={app:{version:nativeVersion},session:{hook:hook("session"),instructions:{entry:{
     list:async()=>nativePermissionClient?nativePermissionClient.session.instructions.entry.list({sessionID:envelope.nativeSessionId}):instructions,
     put:async({key,value}:any)=>{
       if(nativePermissionClient)await nativePermissionClient.session.instructions.entry.put({sessionID:envelope.nativeSessionId,key,value})
@@ -56,8 +60,11 @@ async function fixture(template="executor-v1",serviceRechecksAccess=false,armBef
     }}},
     update:async(i:any)=>{
       permissionUpdates++
+      await beforePermissionUpdate?.()
+      if(failPermissionBefore)throw Error("MOCK permission outcome unknown before visible update")
       if(nativePermissionClient)await nativePermissionClient.session.update({sessionID:envelope.nativeSessionId,permissions:i.permissions})
       permissions=i.permissions
+      if(losePermissionReply)throw Error("MOCK lost original permission-update acknowledgement")
     },prompt:async(i:any)=>{
       await hooks.get("session:prompt")!({sessionID:i.sessionID,messageID:i.id,prompt:{text:i.text},metadata:i.metadata,delivery:i.delivery})
       wakes++;messages.push({id:i.id,type:"user",text:i.text,metadata:i.metadata,time:{created:1}})
@@ -69,26 +76,26 @@ async function fixture(template="executor-v1",serviceRechecksAccess=false,armBef
   let nativeReadEdge:{remaining:number;run:()=>void}|undefined
   const native={session:{get:async()=>{
     const observed=nativePermissionClient?await nativePermissionClient.session.get({sessionID:envelope.nativeSessionId}):
-      {id:envelope.nativeSessionId,location:{directory:work},model:{providerID:"MOCK",id:"no-call",...(nativeVariant===undefined?{}:{variant:nativeVariant})},permissions,cost:0}
+      {id:envelope.nativeSessionId,location:{directory:work},model:{providerID:"MOCK",id:"no-call",...(nativeVariant===undefined?{}:{variant:nativeVariant})},permissions,cost:nativeCost}
     if(nativeReadEdge&&--nativeReadEdge.remaining===0){const edge=nativeReadEdge;nativeReadEdge=undefined;await edge.run()}
     return observed
   },
     context:async()=>messages,inbox:{list:async()=>[]}}} as unknown as OpenCodeClient
-  const retainedScope=()=>({scope:"assignment",assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding),workRoot:work,epoch})
+  const retainedScope=()=>({scope:"assignment",assignmentId:id(2),executionGeneration:String(generation),bindingJSON:contextJSON(binding),workRoot:work,epoch})
   let admissionAdapter!:NativeInitialAdapter
-  const registry={inspect:async()=>{if(receiverRevoked)throw Error("MOCK receiver credential revoked");return retainedScope()},scopeForPrivateProof:retainedScope,
+  const registry={inspect:async()=>{if(receiverRevoked)throw Error("MOCK receiver credential revoked");return retainedScope()},scopeForPrivateProof:retainedScope,boundRecord:retainedScope,retainedBinding:async()=>retainedScope,stageContext:async()=>({formatVersion:1,stageJSON}),
      initialContext:async(reader:string)=>{
         if(bindingChanged)throw Error("MOCK current canonical binding changed")
        if(assignedReceiver)assert.equal(reader,envelope.nativeSessionId,"The receiver reads with its actual assignment scope, not a local controller")
        if(blockedFrame){frameEntered();await blockedFrame}
        if(serviceRechecksAccess&&active)await admissionAdapter.admission(contextJSON({subject:{assignmentId:id(2),
-         executionGeneration:"0",bindingJSON:contextJSON(binding)},sessionID:envelope.nativeSessionId,
+         executionGeneration:String(generation),bindingJSON:contextJSON(binding)},sessionID:envelope.nativeSessionId,
          profileJSON:contextJSON(profile),purpose:"access",epoch:"b".repeat(64)}))
       return {envelopeJSON:raw,envelopeDigest:createHash("sha256").update(raw).digest("hex"),packetJSON:packet,profileJSON:contextJSON(profile),
         assignmentJSON:contextJSON({payload:{intendedExecution:{template},state:active?"active":"bound",
           currentIntent:pending?{projectId:id(1),id:id(3)}:null,binding}}),
         intentJSON:contextJSON({key:{projectId:id(1),id:id(3)},payload:{operation:"start",
-          outcome:active?"confirmed":pending?"pending":"unknown",assignment:{assignmentId:id(2),generation:0}}}),active,dispatch}
+          outcome:active?"confirmed":pending?"pending":"unknown",assignment:{assignmentId:id(2),generation}}}),active,dispatch}
     }} as unknown as NativeCredentialRegistry
   const custody=new LinuxNativeCustody(path.join(root,"private"),[work]);await custody.initialize()
   let retainEdge:{kind:string;run:()=>void}|undefined
@@ -111,13 +118,16 @@ async function fixture(template="executor-v1",serviceRechecksAccess=false,armBef
     async(sessionID,bindingJSON)=>sessionID===envelope.nativeSessionId&&bindingJSON===contextJSON(binding)&&
       cooperative&&(!expireCooperative||++cooperativeReads===1),undefined,undefined,armBeforeDispatch,assignedReceiver)
   const adapter=create();admissionAdapter=adapter;await adapter.register()
-  return {adapter,hooks,envelope,root,event,admission:(purpose:string)=>contextJSON({subject:{assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding)},
+  return {adapter,hooks,envelope,root,event,admission:(purpose:string)=>contextJSON({subject:{assignmentId:id(2),executionGeneration:String(generation),bindingJSON:contextJSON(binding)},
       sessionID:envelope.nativeSessionId,profileJSON:contextJSON(profile),purpose,epoch:"b".repeat(64)}),
-    subject:{assignmentId:id(2),executionGeneration:"0",bindingJSON:contextJSON(binding)},
+    subject:{assignmentId:id(2),executionGeneration:String(generation),bindingJSON:contextJSON(binding)},
+    advanceStage:()=>{stageJSON=contextJSON({currentStage:{id:id(71),result:"Next bounded stage"},completedStageIds:[id(70)],cleanCommits:[]})},
     restart:create,useAdmission:(current:NativeInitialAdapter)=>{admissionAdapter=current},
     changeEpoch:()=>{epoch="c".repeat(64)},revokePolicy:()=>{policyReady=false},nativeVariant:(value:string)=>{nativeVariant=value},
     restrict:()=>{permissions=[...permissions,{action:"read",resource:"private.txt",effect:"deny"}]},denyAll:()=>{permissions=[{action:"*",resource:"*",effect:"deny"}]},
-    permissionUpdates:()=>permissionUpdates,
+    permissionUpdates:()=>permissionUpdates,nativeCost:(value:number)=>{nativeCost=value},
+    losePermissionReply:()=>{losePermissionReply=true},failPermissionBefore:()=>{failPermissionBefore=true},
+    beforePermissionUpdate:(callback:()=>Promise<void>)=>{beforePermissionUpdate=callback},
     afterNativeRead:(remaining:number,run:()=>void)=>{nativeReadEdge={remaining,run}},
     afterRetain:(kind:string,run:()=>void)=>{retainEdge={kind,run}},
     changeBinding:()=>{bindingChanged=true},originalBinding:()=>{bindingChanged=false},
@@ -1068,4 +1078,241 @@ test("controller start reuses the retained transition after a lost response",asy
   await assert.rejects(driver.runController(selection.replace('"generation":0','"generation":1'),driverId,signal))
   await assert.rejects(restored.restoreController("33333333-3333-4333-8333-333333333333",signal))
   assert.equal(commands.length,4)
+})
+
+// Merged v3 launch sequence: prepareLaunch witnesses readiness (no wake), the original prompt is
+// delivered while the gate is held, the boundary is observed, and release verifies the create-time
+// permission set without any post-start write.
+async function launchFixture(f:Awaited<ReturnType<typeof fixture>>){
+  await f.adapter.prepareLaunch(f.subject,id(3))
+  assert.equal(f.wakes(),0,"Preparation must not start a native request")
+  await f.adapter.deliver(f.subject,id(3))
+  await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+  f.active()
+  await f.adapter.release(f.envelope.nativeSessionId)
+  await f.boundary()
+  assert.equal(f.permissionUpdates(),0,"v3: permissions are applied at create; the adapter never writes them post-start")
+}
+
+// ---- feature/import-docs capability tests, adapted to the merged v3 launch protocol ----
+test("controller admission checks current chat/profile without imposing historical native lifecycle or metadata holds",async()=>{
+  const f=await fixture(),work=path.join(f.root,"work")
+  const profileJSON=JSON.parse(f.admission("access")).profileJSON,epoch="b".repeat(64)
+  let scope="controller",bound=true,policy=true,variant="default",mutations=0,gets=0,changed=false,explicit=true,defaultModel="no-call",metadataChurn=false
+  const agents:any[]=[{id:"build",mode:"primary"}]
+  const messages:any[]=[]
+  const info=()=>({id:"ses_controller",location:{directory:work},...(explicit?{model:{providerID:"MOCK",id:"no-call",variant}}:{}),
+    permissions:primaryPermissionRules,cost:metadataChurn?gets/1000:0.002,
+    time:{updated:gets},...(changed?{revert:{}}:{})})
+  let historyReads=0
+  const native={session:{get:async()=>{gets++;return info()},context:async()=>{historyReads++;return messages}},
+    agent:{list:async()=>({data:agents}),get:async()=>({data:agents[0]})},
+    model:{default:async()=>({data:{providerID:"MOCK",id:defaultModel}})},
+    config:{get:async()=>[{type:"document",info:{compaction:{auto:policy,keep:{tokens:2048},buffer:1024},
+      experimental:{background_compaction:false}}}]}} as unknown as OpenCodeClient
+  const registry={bound:()=>bound,scopeKind:()=>scope,boundRecord:()=>({scope,sessionID:"ses_controller",workRoot:work,epoch}),
+    inspect:async()=>{throw Error("Admission must not restore registry under service capture")},
+    sourceIdentity:async()=>{throw Error("Admission under service capture must not call back into service")}} as unknown as NativeCredentialRegistry
+  const deny=async()=>{mutations++;throw Error("Controller admission may not mutate native state")}
+  const ctx={app:{version:"2.2.5"},session:{prompt:deny,update:deny,interrupt:deny,
+    instructions:{entry:{put:deny}}}} as unknown as Plugin.Context
+  const custody=new LinuxNativeCustody(path.join(f.root,"private"),[work])
+  const deployment=new LinuxNativeCustody(path.join(f.root,"bootstrap"),[work]);await deployment.initialize()
+  const adapter=new NativeInitialAdapter(ctx,native,registry,custody,deployment,"ses_controller")
+  const raw=contextJSON({sessionID:"ses_controller",profileJSON,epoch})
+  try{
+    assert.deepEqual(await adapter.controllerAdmission(raw),{requestDigest:createHash("sha256").update(raw).digest("hex"),epoch})
+    messages.push({type:"assistant",content:[{type:"tool",state:{status:"running"}}]})
+    assert.ok(await adapter.controllerAdmission(raw),"Historical tool status is not service authority; source cuts retain pending inputs")
+    messages[0].content[0].state.status="completed";assert.ok(await adapter.controllerAdmission(raw))
+    messages.push({type:"shell"});assert.ok(await adapter.controllerAdmission(raw),"Past native shell history is not a permanent service hold");messages.pop()
+    metadataChurn=true;assert.ok(await adapter.controllerAdmission(raw),"Cost and UI metadata changes do not revoke authority");metadataChurn=false
+    policy=false;await assert.rejects(adapter.controllerAdmission(raw));policy=true
+    variant="foreign";await assert.rejects(adapter.controllerAdmission(raw));variant="default"
+    explicit=false;assert.ok(await adapter.controllerAdmission(raw),"Native inherited default is observed, not invented")
+    defaultModel="foreign";await assert.rejects(adapter.controllerAdmission(raw));defaultModel="no-call"
+    agents.push({id:"other-primary",mode:"primary",model:{providerID:"MOCK",id:"foreign"}})
+    assert.ok(await adapter.controllerAdmission(raw),"An unused primary agent does not change the session model")
+    agents.pop();explicit=true
+    changed=true;await assert.rejects(adapter.controllerAdmission(raw));changed=false
+    scope="assignment";await assert.rejects(adapter.controllerAdmission(raw));scope="controller"
+    bound=false;await assert.rejects(adapter.controllerAdmission(raw));bound=true
+    await assert.rejects(adapter.controllerAdmission(raw.replace("ses_controller","ses_other")))
+    await assert.rejects(adapter.controllerAdmission(raw.replace(epoch,"c".repeat(64))))
+    assert.ok(gets>0);assert.equal(mutations,0);assert.equal(historyReads,0,"Admission must not inspect harness tool-history lifecycle")
+  }finally{await adapter.close();await f.adapter.close()}
+  await assert.rejects(adapter.controllerAdmission(raw))
+})
+
+test("next-generation initial witness restores exact binding and cooperative resume never repeats its prompt",async()=>{
+  const f=await fixture("executor-v1",false,false,false,undefined,false,false,1)
+  try{
+    await assert.rejects(f.adapter.prepare({...f.subject,executionGeneration:"0"},id(3)))
+    await launchFixture(f)
+    assert.equal(f.wakes(),1)
+    await assert.rejects(f.adapter.admission(f.admission("resume")))
+    f.cooperative()
+    assert.ok(await f.adapter.admission(f.admission("resume")))
+    await f.adapter.close()
+    const cold=f.restart();await cold.register()
+    try{
+      const result=await cold.restore(f.envelope.nativeSessionId,true)
+      assert.equal(result[0]?.phase,"active-admission-restored")
+      await cold.deliver(f.subject,id(3))
+      assert.equal(f.wakes(),1)
+      await assert.rejects(cold.admission(f.admission("access").replace('"executionGeneration":"1"','"executionGeneration":"0"')))
+    }finally{await cold.close()}
+  }finally{await f.adapter.close()}
+})
+
+test("active native monetary metadata stays opaque and is not forced into canonical Int64 encoding",async()=>{
+  const f=await fixture()
+  try{
+    await launchFixture(f);f.nativeCost(0.002)
+    assert.ok(await f.adapter.admission(f.admission("access")))
+    assert.ok(await f.adapter.admission(f.admission("retention")))
+    assert.equal(f.wakes(),1)
+  }finally{await f.adapter.close()}
+})
+
+test("initial driver preserves an Int64 replacement generation instead of rewriting it to zero",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"initial-driver-generation-")),work=path.join(area,"work");await fs.mkdir(work)
+  const projectId=id(1),key={projectId,id:id(2)},profile={projectId,profileId:id(6),revision:0}
+  const bindingRaw=`{"family":"assignment-bindings","key":{"projectId":"${projectId}","assignmentId":"${key.id}","generation":9223372036854775807},"digest":"${"a".repeat(64)}"}`
+  const selection=`{"assignment":{"family":"assignments","key":${JSON.stringify(key)},"generation":9},"binding":${bindingRaw}}`
+  const generations:string[]=[],commands:string[]=[]
+  const channel={scope:"controller",projectID:projectId,send:async(route:string,raw:string)=>{
+    if(route==="commands"){commands.push(raw);return '{"kind":"settled","outcome":{"kind":"success"}}'}
+    return `{"kind":"read","data":{"family":"assignments","key":${JSON.stringify(key)},"payload":{"binding":${bindingRaw},"state":"bound","currentIntent":null,"profile":${JSON.stringify(profile)}}}}`
+  }}
+  const registry={sourceIdentity:async()=>({scope:"controller"}),contextChannel:async()=>channel,
+    initialContext:async(_sid:string,subject:{executionGeneration:string})=>{
+      generations.push(subject.executionGeneration)
+      return {active:true,envelopeJSON:'{"nativeSessionId":"ses_replacement_max"}'}
+    }}
+  const native={prepare:async(subject:{executionGeneration:string})=>{generations.push(subject.executionGeneration)},
+    release:async()=>{},deliver:async(subject:{executionGeneration:string})=>{generations.push(subject.executionGeneration)}}
+  const custody=new LinuxNativeCustody(path.join(area,"private"),[work]);await custody.initialize()
+  const driver=new NativeInitialStart(registry as never,native as never,custody,{read:async()=>"MOCK explicit deployment"} as never,
+    "ses_controller",projectId)
+  const result=await driver.runController(selection,id(5001),new AbortController().signal)
+  assert.equal(result.phase,"active-admission-restored")
+  assert.deepEqual(generations,["9223372036854775807","9223372036854775807"],
+    "v3 active-replacement restore witnesses and prepares without re-dispatching the original prompt")
+  assert.equal(commands.length,1)
+  for(const value of ["9223372036854775808","-1","1.5",'{"value":"1"}']){
+    await assert.rejects(driver.runController(selection.replace("9223372036854775807",value),id(5002),new AbortController().signal))
+  }
+  assert.equal(commands.length,1)
+})
+
+test("staged context switches from canonical state and stale cached tools hold until fresh context",async()=>{
+  const f=await fixture("executor-v1",false,false,false,undefined,false,true)
+  try{
+    await launchFixture(f)
+    await f.adapter.admitTool(f.envelope.nativeSessionId,"read")
+    f.advanceStage()
+    await assert.rejects(()=>f.adapter.admitTool(f.envelope.nativeSessionId,"read"))
+    const event=f.event()
+    await f.adapter.configure(event as any)
+    assert.match(JSON.stringify(event.system),/Next bounded stage/)
+    await f.adapter.admitTool(f.envelope.nativeSessionId,"read")
+    assert.equal(f.wakes(),1)
+  }finally{await f.adapter.close()}
+})
+
+test("staged ACTIVE restart restores the canonical next stage without another model wake",async()=>{
+  const f=await fixture("executor-v1",false,false,false,undefined,false,true),restarted=f.restart()
+  try{
+    await launchFixture(f)
+    f.advanceStage();await f.adapter.close()
+    await restarted.register()
+    const recovered=await restarted.restore()
+    assert.deepEqual(recovered,[{sessionID:f.envelope.nativeSessionId,intentId:id(3),phase:"active-admission-restored"}])
+    // Restoring ACTIVE is not confirmation that the model saw the new stage.
+    await assert.rejects(()=>restarted.admitTool(f.envelope.nativeSessionId,"read"))
+    const event=f.event();await restarted.configure(event as any)
+    assert.match(JSON.stringify(event.system),/Next bounded stage/)
+    await restarted.admitTool(f.envelope.nativeSessionId,"read")
+    assert.equal(f.wakes(),1)
+  }finally{await f.adapter.close();await restarted.close()}
+})
+
+for(const nativeVersion of ["2.2.5","2.4.2"])
+test(`private phase-admission transport ${nativeVersion} binds exact request and refuses missing peer proof without a wake`,async()=>{
+  const f=await fixture("executor-v1",false,false,false,undefined,false,false,0,nativeVersion)
+  const socket=createServer()
+  await new Promise<void>(resolve=>socket.listen(0,"127.0.0.1",resolve))
+  const port=(socket.address() as {port:number}).port
+  await new Promise<void>(resolve=>socket.close(()=>resolve()))
+  const origin=`http://127.0.0.1:${port}`,proof=Buffer.alloc(32,31)
+  const transport=await listenNativeTransport(origin,proof,{} as never,{} as never,undefined,undefined,f.adapter,
+    undefined,undefined,undefined,undefined,undefined,undefined,nativeVersion)
+  try{
+    const requestJSON=f.admission("start")
+    const call=(credential:string)=>fetch(origin+"/native/v1",{method:"POST",headers:{"Content-Type":"application/json","X-Writhelm-Native-Proof":credential},
+      body:JSON.stringify({formatVersion:1,operation:"execution-admission",requestJSON})})
+    const response=await call(proof.toString("base64url"));assert.equal(response.status,200)
+    const body=await response.json() as any
+    assert.equal(body.result.requestDigest,createHash("sha256").update(requestJSON).digest("hex"))
+    const capability=await fetch(origin+"/native/v1",{method:"POST",
+      headers:{"Content-Type":"application/json","X-Writhelm-Native-Proof":proof.toString("base64url")},
+      body:JSON.stringify({formatVersion:1,operation:"host-capabilities"})})
+    assert.equal((await capability.json() as any).result.version,nativeVersion)
+    assert.notEqual((await call(Buffer.alloc(32,32).toString("base64url"))).status,200)
+    assert.equal(f.wakes(),0);assert.equal(f.permissionUpdates(),0)
+  }finally{await transport.close();await f.adapter.close()}
+})
+
+test("unrecognized native versions cannot register initial admission",async()=>{
+  await assert.rejects(fixture("executor-v1",false,false,false,undefined,false,false,0,"2.4.3"))
+})
+
+test("2.4.2 retains prepare-before-launch and exact cold admission without a repeated prompt",async()=>{
+  const f=await fixture("executor-v1",false,false,false,undefined,false,false,0,"2.4.2"),restarted=f.restart()
+  try{
+    await launchFixture(f);await f.adapter.close();await restarted.register()
+    assert.equal((await restarted.restore())[0]?.phase,"active-admission-restored")
+    await restarted.admitTool(f.envelope.nativeSessionId,"read")
+    assert.equal(f.wakes(),1)
+    f.revoke();await assert.rejects(restarted.admitTool(f.envelope.nativeSessionId,"read"))
+  }finally{await f.adapter.close();await restarted.close()}
+})
+
+test("active worker accepts follow-up input without replaying launch, but still checks current authority",async()=>{
+  const f=await fixture()
+  const followup={sessionID:f.envelope.nativeSessionId,messageID:"msg_followup",
+    prompt:{text:"Clarification: keep the public API unchanged."},metadata:{},delivery:"queue"}
+  try{
+    await f.adapter.prepare(f.subject,id(3))
+    await assert.rejects(f.adapter.admitPrompt(followup as never))
+    await f.adapter.prepareLaunch(f.subject,id(3))
+    await assert.rejects(f.adapter.admitPrompt(followup as never),"A follow-up cannot replace the initial dispatch")
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active()
+    await f.adapter.release(f.envelope.nativeSessionId);await f.boundary()
+    await f.adapter.admitPrompt(followup as never)
+    assert.equal(f.wakes(),1,"Admitting input must not send the initial prompt again")
+    await assert.rejects(f.adapter.admitPrompt({...followup,messageID:f.envelope.messageId} as never),
+      "The original launch message ID must still bind its exact envelope")
+    f.revoke();await assert.rejects(f.adapter.admitPrompt(followup as never))
+  }finally{await f.adapter.close()}
+})
+
+test("initial adapter replacement disposes its old hooks without deleting the new lifetime",async()=>{
+  const f=await fixture(),replacement=f.restart()
+  try{
+    assert.equal(f.hooks.size,4)
+    await assert.rejects(f.adapter.register(),"One lifetime cannot register duplicate admission hooks")
+    await f.adapter.close()
+    assert.equal(f.hooks.size,0)
+    await replacement.register()
+    assert.equal(f.hooks.size,4)
+    await f.adapter.close()
+    assert.equal(f.hooks.size,4,"Repeated old close must not dispose replacement hooks")
+    await replacement.close()
+    assert.equal(f.hooks.size,0)
+  }finally{await f.adapter.close();await replacement.close()}
 })

@@ -139,9 +139,15 @@ export class LinuxGitWitness {
   /** Checks one locator-specific ref and exact commit/tree. Observation alone is neither an
    * authorized retention operation nor a durability, assignment-binding or fencing guarantee. */
   async verifyRetainedRef(source:string,snapshot:GitSnapshot,signal:AbortSignal):Promise<void>{
+    return this.verifyRetainedNamespace(source,snapshot,"results",signal)
+  }
+  async verifyRetainedSource(source:string,snapshot:GitSnapshot,signal:AbortSignal):Promise<void>{
+    return this.verifyRetainedNamespace(source,snapshot,"inputs",signal)
+  }
+  private async verifyRetainedNamespace(source:string,snapshot:GitSnapshot,namespace:"inputs"|"results",signal:AbortSignal):Promise<void>{
     if(!uuidPattern.test(snapshot.retainedLocatorId))nativeUnavailable()
     await this.qualifySource(source,snapshot,signal)
-    const ref=`refs/writhelm/results/${snapshot.retainedLocatorId}`
+    const ref=`refs/writhelm/${namespace}/${snapshot.retainedLocatorId}`
     const actual=(await this.run(source,["show-ref","--verify","--hash",ref],signal)).toString("utf8").trim()
     if(actual!==snapshot.commit.hex)nativeUnavailable()
     await this.qualifySource(source,snapshot,signal)

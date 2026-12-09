@@ -8,7 +8,8 @@ import java.util.UUID
 
 internal fun interface NativeInitialProofControl { fun initialProof(intent:UUID):JsonValue? }
 
-/** Confirms original initial-prompt admission at the held native context boundary. An SDK reply,
+/** Version 2 confirms passive launch preparation BEFORE any native prompt/request.
+ * Version 1 remains readable for historical held-context audit only. An SDK reply,
  * inbox presence, model output or idle is insufficient; no completion/fencing fact is produced. */
 internal class NativeInitialFacts(private val delegate:H1RuntimeFacts,private val native:NativeInitialProofControl,
     private val epoch:String,private val reviewTickets:CandidateReviewTicketIssuer?=null):H1RuntimeFacts {
@@ -28,15 +29,22 @@ internal class NativeInitialFacts(private val delegate:H1RuntimeFacts,private va
         val raw=native.initialProof(operation.intentId) ?: return null
         val version=(raw as? JObject)?.entries?.get("formatVersion")?.long()
         val p=raw.fields("formatVersion","envelopeJSON","envelopeDigest","packetDigest","epoch","heldJSON",
-            *(if(version==2L)arrayOf("protocolJSON","armingJSON","armingConfirmedJSON")else emptyArray()))
+            *(if(version==2L)arrayOf("protocolJSON","armingJSON","armingConfirmedJSON","preparedJSON")else emptyArray()))
         workRequire(version in setOf(1L,2L) &&
-            p.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) && p.getValue("heldJSON")!==JNull,WorkProblem.INVALID_BINDING)
+            p.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) &&
+            (if(version==1L)p.getValue("heldJSON")!==JNull
+             else p.getValue("protocolJSON")!==JNull||p.getValue("preparedJSON")!==JNull),WorkProblem.INVALID_BINDING)
         val envelope=NativeInitialContext.envelope(state,project,subject,a.binding,operation.intentId)
         val bytes=StrictJson.encode(envelope)
         workRequire(p.getValue("envelopeJSON").string()==bytes.decodeToString() && digest(p.getValue("envelopeDigest"))==Digest.of(bytes),WorkProblem.DIGEST_MISMATCH)
         val instructions=JArray(NativeAssignmentPacket.render(state,project,subject,reviewTickets).map { obj("key" to str(it.first),"value" to str(it.second)) })
         workRequire(digest(p.getValue("packetDigest"))==Digest.of(StrictJson.encode(instructions,2*1024*1024)),WorkProblem.DIGEST_MISMATCH)
-        if(version==2L){
+        // Merge seam (import-docs x P45 composed inputs): v2 admission accepts EITHER the
+        // arm-before-dispatch protocol witness (protocolJSON, main's arming lineage) OR the
+        // launch-preparation witness (preparedJSON, feature's prepareLaunch lineage). The arming
+        // validation below applies only when that protocol is actually reported; the prepared-only
+        // form is validated by its own packetDigest/epoch/profileDigest checks.
+        if(version==2L&&p.getValue("protocolJSON")!==JNull){
             val protocol=StrictJson.decode(p.getValue("protocolJSON").string().toByteArray())
                 .fields("formatVersion","digest","packetDigest","epoch")
             workRequire(protocol.getValue("formatVersion").long()==2L&&
@@ -61,7 +69,16 @@ internal class NativeInitialFacts(private val delegate:H1RuntimeFacts,private va
                 target.getValue("packetDigest")==p.getValue("packetDigest")&&target.getValue("sessionID").string()==binding.execution.nativeSessionId&&
                 target.getValue("permissionsJSON").string()==StrictJson.encode(JArray(permissions)).decodeToString(),WorkProblem.INVALID_BINDING)
         }
-        val held=StrictJson.decode(p.getValue("heldJSON").string().toByteArray()).fields("digest","messageId","sessionID")
+        val held=if(version==2L&&p.getValue("preparedJSON")!==JNull)
+            StrictJson.decode(p.getValue("preparedJSON").string().toByteArray())
+                .fields("digest","messageId","sessionID","packetDigest","profileDigest","epoch")
+        else StrictJson.decode(p.getValue("heldJSON").string().toByteArray()).fields("digest","messageId","sessionID")
+        if(version==2L&&p.getValue("preparedJSON")!==JNull){
+            val profile=work.record(WorkFamily.PROFILES,a.profile)
+            workRequire(held.getValue("packetDigest")==p.getValue("packetDigest") &&
+                held.getValue("epoch")==p.getValue("epoch") &&
+                digest(held.getValue("profileDigest"))==Digest.of(WorkCodec().encodeRecord(profile,true)),WorkProblem.DIGEST_MISMATCH)
+        }
         val e=(envelope as JObject).entries
         workRequire(held.getValue("digest")==p.getValue("envelopeDigest") && held.getValue("messageId")==e.getValue("messageId") &&
             held.getValue("sessionID")==e.getValue("nativeSessionId"),WorkProblem.INVALID_BINDING)

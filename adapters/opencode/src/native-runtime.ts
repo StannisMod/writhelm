@@ -56,13 +56,26 @@ import {prepareProjectChecks,projectCheckRecipes} from "./project-check-preparat
 export function resultSubmissionPreflight(registry:NativeCredentialRegistry,custody:LinuxNativeCustody,sourceRoot:string,
   getWorker:()=>NativePassiveWorkers|undefined,getWitness:()=>LinuxGitWitness|undefined) {
   return async(raw:string,fresh:boolean,actual:ToolContext)=>{
-    const outcome=await registry.originalResultReceipt(actual.sessionID,raw,actual.signal)
-    if(outcome==="match")return
-    const worker=getWorker(),witness=getWitness()
-    if(outcome!=="missing"||!worker||!witness)nativeUnavailable()
     const command=exactJSON(raw,nativeUnavailable),data=command.payload?.data
+    const stage=command.operation==="record_checkpoint"
+    if(stage){
+      const frame=await registry.workerContext(actual.sessionID,actual.signal)
+      const checkpoint=frame.checkpointJSON?exactJSON(frame.checkpointJSON,nativeUnavailable):null
+      const prior=checkpoint?.payload.stageResults??[],next=data?.stageResults??[]
+      if(contextJSON(prior)===contextJSON(next))return // Context checkpoint, not a new boundary.
+      if(next.length!==prior.length+1||contextJSON(next.slice(0,prior.length))!==contextJSON(prior)||
+        contextJSON(next.at(-1)?.commits)!==contextJSON(data.artifacts))nativeUnavailable()
+    }else{
+      const outcome=await registry.originalResultReceipt(actual.sessionID,raw,actual.signal)
+      if(outcome==="match")return
+      // Non-fresh with a missing receipt falls through to the read-only proof reconciliation
+      // below (main's pre-ingress refusal handling); it must not be rejected here.
+      if(outcome!=="missing")nativeUnavailable()
+    }
+    const worker=getWorker(),witness=getWitness()
+    if(!worker||!witness)nativeUnavailable()
     const binding=await registry.inspect(actual.sessionID)
-    if(command.operation!=="submit_result"||binding?.scope!=="assignment"||
+    if(!["submit_result","record_checkpoint"].includes(command.operation)||binding?.scope!=="assignment"||
       data?.assignment?.assignmentId!==binding.assignmentId||data.assignment.generation?.value!==binding.executionGeneration||
       !Array.isArray(data.artifacts)||data.artifacts.length!==1)nativeUnavailable()
     const snapshot=data.artifacts[0] as RetentionRequest["snapshot"]
@@ -94,6 +107,8 @@ export type RuntimeReference=Readonly<{hostId:string;registry:NativeCredentialRe
   admitContext(sessionID:string,event?:SessionContext):Promise<void>;admitTool(sessionID:string,toolName?:string):Promise<void>;admitModel(event:SessionModelRequest):Promise<void>;
   admitPrompt(event:SessionPrompt):Promise<void>;
   attachTools?:(target:Plugin.Context)=>Promise<{dispose():Promise<void>}>}>
+export type NativeContextRuntime=Pick<RuntimeReference,"hostId"|"registry"|"sources"|"custody"|"deployment"|
+  "controllerSessionID"|"checkContextPolicy"|"admitTool">
 // The native loader can instantiate this module separately for a controller location and its
 // worker worktree. Share ONLY the operational host registry, not planner memory/frontiers/messages.
 // Every entry remains exact-root/host/session scoped and every consumer reenters current service
@@ -275,7 +290,7 @@ export class NativeSessionToolRouter {
  * this function does not enroll, grant, adopt a changed incarnation, install a working profile or
  * wake any session. Missing packet/source/physical qualification continues to hold execution. */
 export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: OpenCodeClient, config: NativeRuntimeConfiguration) {
-  if (process.platform !== "linux" || ctx.app.version !== "2.2.5" || config.serviceProof.length !== 32
+  if (process.platform !== "linux" || !["2.2.5","2.4.2"].includes(ctx.app.version) || config.serviceProof.length !== 32
     || config.transportProof.length !== 32 || !path.isAbsolute(config.root)
     || config.assignmentSessionIDs.length > 256 || new Set(config.assignmentSessionIDs).size !== config.assignmentSessionIDs.length
     || config.assignmentSessionIDs.includes(config.controllerSessionID)||runtimeReferences.has(config.root)) nativeUnavailable()
@@ -571,8 +586,21 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         }})
       })
   }
+    const {NativeImportObservations}=await import("./native-import-observations.js")
+    const {loadNativeImportCleanup,loadImportCustody}=await import("./native-import-cleanup.js")
+    const {NativeImportGit}=await import("./native-import-git.js")
+    const {NativeImportOwnership}=await import("./native-import-ownership.js")
+    const importCustody=await loadImportCustody(deployment,custody,controller.workRoot)
+    const importOriginals=new NativeImportObservations(importCustody,{projectId:config.projectId,
+      controllerId:config.controllerId,sessionID:config.controllerSessionID})
+    const importGit=new NativeImportGit(controller.workRoot,config.projectId,importCustody,path.join(path.dirname(importCustody.root),"import-git"),
+      importId=>registry.importGitPlan(config.controllerSessionID,importId,AbortSignal.timeout(7000)))
+    const importCleanup=await loadNativeImportCleanup(deployment,importCustody,controller.workRoot,
+      intentId=>registry.importCleanupPlan(config.controllerSessionID,intentId,AbortSignal.timeout(7000)),importGit)
+    const importOwnership=importCleanup?new NativeImportOwnership(importCleanup,importGit,
+      (importId,transferId)=>registry.importOwnershipPlan(config.controllerSessionID,importId,transferId,AbortSignal.timeout(7000))):undefined
     transport = await listenNativeTransport(config.transportOrigin, config.transportProof, bridge, adapter, sources,workers,initial,
-      undefined,retentionProof,async(requestJSON,signal)=>{
+      undefined,retentionProof,importOriginals,importCleanup,importGit,importOwnership,ctx.app.version,async(requestJSON,signal)=>{
         if(!projectPreparation)nativeUnavailable()
         const request=closedObject(exactJSON(requestJSON,nativeUnavailable),["formatVersion","storeId","projectId",
           "controllerId","hostId","sessionID","epoch","basis","commandDigest","taskJSON","snapshotJSON"])
@@ -643,9 +671,9 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           const {work,preparation}=await preparationCaller(actual)
           return {content:contextJSON(await preparation.prepare((input as any).intentId,work,actual.signal))}
         },options:{codemode:false}})
-      editor.add({name:"writhelm_prepare_task",
-        description:"Prepare one exact executable task with contract-coverage-v1: criterion-specific approved packet/clause selectors, finite cases with contract-derived expected results, check IDs, method/boundary/stage, justified context-only clauses, test-adequacy review scope and planner acceptance rationale. Full mandatory input closure is retained separately. No blanket coverage or invented execution evidence. Correct existing tasks with a successor revision/new intent; resume retained originals with writhelm_resume_task.",
-        input:projectTaskSchema(),execute:async(input,actual)=>{
+      for(const staged of [false,true])editor.add({name:staged?"writhelm_prepare_staged_task":"writhelm_prepare_task",
+        description:"Prepare one exact executable task with contract-coverage-v1: criterion-specific approved packet/clause selectors, finite cases with contract-derived expected results, check IDs, method/boundary/stage, justified context-only clauses, test-adequacy review scope and planner acceptance rationale. Full mandatory input closure is retained separately. No blanket coverage or invented execution evidence. Correct existing tasks with a successor revision/new intent; resume retained originals with writhelm_resume_task. The staged variant retains an unfinished draft task: finalize it with the existing taskId and a successor revision. Retry identical intentId.",
+        input:projectTaskSchema(staged),execute:async(input,actual)=>{
           const {work,preparation}=await preparationCaller(actual)
           const knowledge=await registry.planningKnowledgeChannel(actual)
           const result=await preparation.task(input,work,knowledge,actual.signal)
@@ -802,19 +830,19 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           }
         },options:{codemode:false}})
       editor.add({name:"writhelm_prepare_worker",
-      description:"Reserve an exact ready task, create a passive native receiver, enroll its bounded credential and bind. No model wake/start. Input JSON: task key, manifest reference, profile key, resources, reviewSubjects. Retry original preparationId after uncertain reply; never create a new identity to bypass a refusal.",
-      input:{type:"object",additionalProperties:false,required:["json"],properties:{json:{type:"string",maxLength:16384},preparationId:{type:"string",maxLength:36}}},
+       description:"Reserve an exact ready task, create a passive native receiver, enroll its bounded credential and bind. No model wake/start. Input JSON: task key, manifest reference, profile key, resources, reviewSubjects. Retry original preparationId after uncertain reply; never create a new identity to bypass a refusal.",
+       input:{type:"object",additionalProperties:false,required:["json"],properties:{json:{type:"string",maxLength:16384},preparationId:{type:"string",maxLength:36}}},
       execute:async(input,actual)=>{
-        if(!input||typeof input!=="object"||Object.keys(input).some(k=>!["json","preparationId"].includes(k)))nativeUnavailable()
-        const i=input as {json:unknown;preparationId?:unknown}
-        if(typeof i.json!=="string"||Buffer.byteLength(i.json)>16384||i.preparationId!==undefined&&typeof i.preparationId!=="string")nativeUnavailable()
+         if(!input||typeof input!=="object"||Object.keys(input).some(k=>!["json","preparationId"].includes(k)))nativeUnavailable()
+         const i=input as {json:unknown;preparationId?:unknown}
+         if(typeof i.json!=="string"||Buffer.byteLength(i.json)>16384||i.preparationId!==undefined&&typeof i.preparationId!=="string")nativeUnavailable()
         const caller=await registry.resolve(actual)
         if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID)nativeUnavailable()
         await registry.sourceIdentity(actual.sessionID,actual.signal)
-        if(!preparations)return {content:contextJSON({phase:"preparation-held",reason:"No passive deployment profile is configured; service/native qualification is not inferred"})}
+         if(!preparations)return {content:contextJSON({phase:"preparation-held",reason:"No passive deployment profile is configured; service/native qualification is not inferred"})}
         return {content:contextJSON(await preparations.run(i.json,actual,i.preparationId as string|undefined))}
       },options:{codemode:false}})
-      editor.add({name:"writhelm_start_worker",description:"Request the distinct initial normal prompt for an exact bound assignment, confirm its held native boundary and release only after canonical ACTIVE. Does not assert completion/fencing. JSON: assignment selector and exact binding reference. Retry original startId after uncertainty, never new native IDs.",
+      editor.add({name:"writhelm_start_worker",description:"Prepare an exact bound assignment without waking it, confirm canonical ACTIVE and final permissions, then send its single initial normal prompt. Does not assert completion/fencing. JSON: assignment selector and exact binding reference. Retry original startId after uncertainty, never new native IDs.",
         input:{type:"object",additionalProperties:false,required:["json"],properties:{json:{type:"string",maxLength:16384},startId:{type:"string",maxLength:36}}},
         execute:async(input,actual)=>{
           if(!input||typeof input!=="object"||Object.keys(input).some(k=>!["json","startId"].includes(k)))nativeUnavailable()

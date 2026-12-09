@@ -88,6 +88,7 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
         catch(_: CodecFault) { throw ServiceFault("INVALID_INPUT",400) }
         catch(_: IllegalArgumentException) { throw ServiceFault("INVALID_INPUT",400) }
         catch(_: WorkFault) { throw ServiceFault("WORK_UNAVAILABLE_OR_FORBIDDEN",403) }
+        catch(_: dev.writhelm.core.importing.ImportFault) { throw ServiceFault("WORK_UNAVAILABLE_OR_FORBIDDEN",403) }
     /** Dedicated large read route. Other native operations retain their original 16 KiB limit. */
     fun readResultReceipt(token:String,bytes:ByteArray):ServiceReply=try {
         if(closed)throw ServiceFault("UNAVAILABLE",503)
@@ -112,9 +113,12 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
         val operation=decoded.entries["operation"]?.string() ?: throw ServiceFault("INVALID_INPUT",400)
         if(candidate && operation !in setOf("candidate-assembly-permit","candidate-test-plan","candidate-test-permit","candidate-delivery","candidate-review-ticket","candidate-review-report","candidate-review-status","candidate-review-preparation","candidate-review-inputs"))throw ServiceFault("INVALID_INPUT",400)
         val fields=when(operation) {
-            "identity","source-identity","worker-context","assignment-context","connect","controller-planning-admission","worker-host-profile","connect-worker-preparation","connect-worker-execution" -> decoded.fields("formatVersion","operation","projectId")
-            "controller-context" -> decoded.fields("formatVersion","operation","projectId","profileJSON")
-            "planner-task-progress" -> decoded.fields("formatVersion","operation","projectId","taskReferenceJSON")
+            "identity","source-identity","worker-context","assignment-context","connect","controller-planning-admission","worker-host-profile","connect-worker-preparation","connect-worker-execution","stage-context","import-enrollment" -> decoded.fields("formatVersion","operation","projectId")            "controller-context" -> decoded.fields("formatVersion","operation","projectId","profileJSON")
+             "planner-task-progress" -> decoded.fields("formatVersion","operation","projectId","taskReferenceJSON")
+             "import-cleanup-plan" -> decoded.fields("formatVersion","operation","projectId","intentId")
+             "import-git-plan" -> decoded.fields("formatVersion","operation","projectId","importId")
+             "import-ownership-plan" -> decoded.fields("formatVersion","operation","projectId","importId","transferId")
+             "import-mode" -> decoded.fields("formatVersion","operation","projectId")
             "dispatch-context" -> decoded.fields("formatVersion","operation","projectId","planId")
             "candidate-assembly-permit" -> decoded.fields("formatVersion","operation","projectId","requestJSON")
             "candidate-test-plan" -> decoded.fields("formatVersion","operation","projectId","planRefJSON")
@@ -181,7 +185,12 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             // TASK_DISPATCH is independent of TASK_PLAN. A matching current READ controller may
             // still clarify/design/create drafts when dispatch startup is withheld. Never turn
             // that refusal into a ready runtime or into loss of its separate planning channel.
-            val connected=try { connect();true }catch(_: AppAccessFault) { false }
+            // A held transfer target still needs its native transport for fencing.
+            // Do not start the ordinary work engine (or poison native initialization with its
+            // IMPORT_IN_PROGRESS refusal) for a held chat. Current importer/planner
+            // connection behavior is unchanged; command admission remains independent.
+            val importRole=(app.nativeImportMode(token,project,controller) as JObject).entries.getValue("role").string()
+            val connected=if(importRole=="held")false else try { connect();true }catch(_: AppAccessFault) { false }
             obj("formatVersion" to num(1),"kind" to str(if(connected)"runtime-connected" else "runtime-held"))
         } else if(operation=="assignment-context") {
             app.nativeAssignmentContext(token,project,controller,host)
@@ -192,8 +201,9 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             val binding=WorkIdentityCodec().decodeReference(fields.getValue("bindingJSON").string().toByteArray(Charsets.UTF_8))
             app.nativeInitialContext(token,project,controller,host,WAssignmentSubject(uuid(fields.getValue("assignmentId")),generation),binding,uuid(fields.getValue("intentId")))
         } else if(operation=="retention-permit") {
-            val generation=fields.getValue("executionGeneration").string().toLongOrNull() ?: throw ServiceFault("INVALID_INPUT",400)
-            if(generation!=0L)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
+            val decimal=fields.getValue("executionGeneration").string()
+            if(!decimal.matches(Regex("0|[1-9][0-9]{0,18}")))throw ServiceFault("INVALID_INPUT",400)
+            val generation=decimal.toLongOrNull() ?: throw ServiceFault("INVALID_INPUT",400)
             val snapshot=decodeWSnapshot(StrictJson.decode(fields.getValue("snapshotJSON").string().toByteArray(Charsets.UTF_8)))
             app.nativeRetentionPermit(token,project,controller,host,WAssignmentSubject(uuid(fields.getValue("assignmentId")),generation),uuid(fields.getValue("executionId")),snapshot)
         } else if(operation=="preparation-context") {
@@ -226,8 +236,15 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
         } else if(operation=="planner-task-progress"){
             val ref=WorkIdentityCodec().decodeReference(fields.getValue("taskReferenceJSON").string().toByteArray(Charsets.UTF_8))
             app.nativePlannerTaskProgress(token,project,controller,host,ref)
-        } else if(operation=="controller-planning-admission")app.nativeControllerPlanningAdmission(token,project,controller,host)
+        } else if(operation=="import-mode")app.nativeImportMode(token,project,controller)
+        else if(operation=="import-ownership-plan")app.nativeImportOwnershipPlan(token,project,controller,host,
+            uuid(fields.getValue("importId")),uuid(fields.getValue("transferId")))
+        else if(operation=="import-git-plan")app.nativeImportGitPlan(token,project,controller,host,uuid(fields.getValue("importId")))
+        else if(operation=="import-enrollment")app.nativeImportEnrollment(token,project,controller,host)
+        else if(operation=="import-cleanup-plan")app.nativeImportCleanupPlan(token,project,controller,host,uuid(fields.getValue("intentId")))
+        else if(operation=="controller-planning-admission")app.nativeControllerPlanningAdmission(token,project,controller,host)
         else if(operation=="worker-context")app.nativeWorkerContext(token,project,controller,host)
+        else if(operation=="stage-context")app.nativeStageContext(token,project,controller,host)
         else if(operation in setOf("identity","source-identity"))app.nativeRuntimeRead(token,project,controller,host,null,null,null,sourceIdentity=operation=="source-identity")
         else {
             val decimal=fields.getValue("executionGeneration").string()
@@ -240,7 +257,7 @@ internal class NativeRuntimeEndpoint(private val app: H1Application,private val 
             if(operation=="hint") { require(continuation==null);app.nativeObserved(token,project,controller,host,subject,binding) }
             else app.nativeRuntimeRead(token,project,controller,host,subject,binding,continuation,operation=="packet")
         }
-        return ServiceReply(200,data).also { it.bytes(if(candidate || operation in setOf("packet","worker-context","assignment-context","controller-context","dispatch-context","dispatch-materialization","preparation-context","initial-context"))4*1024*1024 else 16384) }
+        return ServiceReply(200,data).also { it.bytes(if(candidate || operation in setOf("packet","worker-context","assignment-context","controller-context","dispatch-context","dispatch-materialization","preparation-context","initial-context","stage-context","import-ownership-plan","import-git-plan","import-cleanup-plan"))4*1024*1024 else 16384) }
     }
     override fun close() { closed=true;proof.fill(0) }
 }

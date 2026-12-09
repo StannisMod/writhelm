@@ -27,7 +27,9 @@ internal data class AdmissionPolicy(val bodyBytes: Int=1024*1024,val coreRecordB
         if(c.presentedBytes>maximum || c.bytes().size>maximum)fail(StoreProblem.ADMISSION)
         if(c.fingerprintVersion==1)CommandCodec(JsonLimits(bytes=coreCommandBytes),bodyBytes).decode(c.bytes())
         if(c.fingerprintVersion==3) {
-            if(c.operation in H1Catalog.authOperations)StrictJson.decode(c.bytes(),authLimits(maximum))
+            if(c.operation in ImportPublicationCatalog.operations)StrictJson.decode(c.bytes(),
+                JsonLimits(bytes=maximum,stringBytes=1536*1024,collection=16384,tokens=500000))
+            else if(c.operation in H1Catalog.authOperations)StrictJson.decode(c.bytes(),authLimits(maximum))
             else StrictJson.decodeWorkCommand(c.bytes(),workLimits(maximum),workBodyBytes)
         }
     }
@@ -41,6 +43,7 @@ internal data class AdmissionPolicy(val bodyBytes: Int=1024*1024,val coreRecordB
             path.startsWith("work/bodies/") && formatVersion==2 -> workBodyBytes
             path.startsWith("work/records/") && formatVersion==2 -> workRecordBytes
             path.startsWith("commands/receipts/") -> receiptBytes
+            path.startsWith("imports/records/") && formatVersion==2 -> 8*1024*1024
             else -> 16384
         }
         if(bytes.size>maximum)fail(StoreProblem.ADMISSION)

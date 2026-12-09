@@ -42,7 +42,7 @@ internal object NativeControllerContext {
         val plans=work.records.values.filter { (it.payload as? WPlansPayload)?.value?.assignment==null && it.payload is WPlansPayload }
             .filter { (it.payload as WPlansPayload).value.task !in assignedElsewhere }
         plans.forEach { tasks.add((it.payload as WPlansPayload).value.task) }
-        workRequire(tasks.isNotEmpty() && tasks.size<=256,WorkProblem.INCOMPLETE_HANDOFF)
+        workRequire(tasks.size<=256,WorkProblem.INCOMPLETE_HANDOFF)
         val knowledge=state.core.snapshot(8192);val catalog=RevisionCatalog(knowledge.revisions)
         val sources=linkedSetOf<KnowledgeReference>()
         val taskRecords=tasks.sortedBy { identityCodec.recordPath(WorkRecordIdentity(WorkFamily.TASK_REVISIONS,it)) }.map { key ->
@@ -73,7 +73,9 @@ internal object NativeControllerContext {
             WControllerContinuationsFrontierItem(key,active,ids)
         }
         fun encoded(row: WorkRecord)=StrictJson.decode(WorkCodec().encodeRecord(row,true),JsonLimits(bytes=4*1024*1024,stringBytes=262144,depth=128,collection=4096,tokens=500000))
-        val packetValue=obj("profile" to encoded(profile),"exactTaskContracts" to JArray(taskRecords.map(::encoded)),
+        val packetValue=if(taskRecords.isEmpty())obj("profile" to encoded(profile),
+            "scope" to str("own-controller-chat-without-task; not a delegated executor or approval authority"))
+        else obj("profile" to encoded(profile),"exactTaskContracts" to JArray(taskRecords.map(::encoded)),
             "exactPinnedSources" to JArray(sourceBodies),"scope" to str("own-controller-cross-task; not a delegated executor or approval authority"))
         val value=StrictJson.encode(packetValue,256*1024).decodeToString()
         val packet=StrictJson.encode(JArray(listOf(obj("key" to str("writhelm-controller-$controller"),"value" to str(value)))),2*1024*1024).decodeToString()
@@ -97,7 +99,7 @@ internal object NativeControllerContext {
         }
         workRequire(reusable.size<=4096,WorkProblem.INCOMPLETE_HANDOFF)
         return obj("formatVersion" to num(1),"basis" to state.basis.json(),"controllerId" to uuid(controller),
-            "nativeReady" to JBoolean(state.authority.workAllows(c,project,WorkPermission.TASK_PLAN) && safety.safeAccess(state,controller)),"profileJSON" to str(identityCodec.encodeKey(profileKey).decodeToString()),
+            "nativeReady" to JBoolean(state.authority.workAllows(c,project,WorkPermission.TASK_PLAN) && safety.safeAccess(state,controller,profileKey)),"profileJSON" to str(identityCodec.encodeKey(profileKey).decodeToString()),
             "profileRecordJSON" to record(b.profile),"frontierJSON" to str(StrictJson.encode(JArray(b.frontier.map(::encodeWControllerContinuationsFrontierItem)),2*1024*1024).decodeToString()),
             "plansJSON" to JArray(b.plans.map(::record)),"previousJSON" to (b.previous?.let(::record) ?: JNull),
             "previousReferenceJSON" to (b.previous?.let { str(identityCodec.encodeReference(work.reference(WorkFamily.CONTROLLER_CONTINUATIONS,it.identity.key)).decodeToString()) } ?: JNull),

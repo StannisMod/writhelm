@@ -6,11 +6,13 @@ import path from "node:path"
 import {randomUUID,createHash} from "node:crypto"
 import {execFile} from "node:child_process"
 import {promisify} from "node:util"
-import {ProjectPreparation,observePreparationProfile,projectTaskSchema,preparationIdentity,type PreparationScope} from "../src/project-preparation.js"
+import {ProjectPreparation,observePreparationProfile,projectTaskSchema,preparationIdentity,requireInheritedDecision,type PreparationScope} from "../src/project-preparation.js"
+import {exactJSON} from "../src/strict-json.js"
 import {prepareProjectChecks} from "../src/project-check-preparation.js"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {LinuxGitWitness} from "../src/linux-git-witness.js"
 import {validateModelContract} from "../src/model-contracts.js"
+import {verificationProfile} from "../src/contract-verification.js"
 import {provisionAutomaticPrimary,provisionProjectPreparationPolicy} from "../src/primary-bootstrap.js"
 import {primaryPermissionRules,primaryPolicyStatements} from "../src/primary-policy.js"
 import {boundedDispatchPlanChannel} from "../src/connected-tools.js"
@@ -58,6 +60,10 @@ test("task authoring rejects missing exact approvals and rounded revision counte
   validateModelContract(schema,terms)
   assert.throws(()=>validateModelContract(schema,{...terms,approvalRequestIds:[]}))
   assert.throws(()=>validateModelContract(schema,{...terms,revision:9007199254740992}))
+  const reference={kind:"clause",revision:{document:{projectId:scope.projectId,documentId:randomUUID()},revisionId:randomUUID()},
+    revisionDigest:"a".repeat(64),clauseId:"RULE",contentDigest:"b".repeat(64)}
+  validateModelContract(schema,{...terms,approvalRequestIds:[],inheritedDecisionReferences:[reference]})
+  assert.throws(()=>validateModelContract(schema,{...terms,approvalRequestIds:[],inheritedDecisionReferences:[]}))
   assert.ok(JSON.stringify(schema).length<10000,"Ordinary preparation must not load the whole work protocol")
 })
 test("fresh legacy-shaped authoring and missing historical recovery refuse without dispatch",async()=>{
@@ -67,6 +73,44 @@ test("fresh legacy-shaped authoring and missing historical recovery refuse witho
     /TASK_VERIFICATION_PROFILE_REQUIRED/)
   await assert.rejects(()=>prep.resumeTask("missing-original",channel,channel,new AbortController().signal),
     /TASK_PREPARATION_NOT_RETAINED/)
+})
+
+test("inherited decisions retain exact provenance without invented owner approvals",()=>{
+  const reference={kind:"clause",revision:{document:{projectId:scope.projectId,documentId:randomUUID()},revisionId:randomUUID()},
+    revisionDigest:"a".repeat(64),clauseId:"RULE",contentDigest:"b".repeat(64)}
+  const trace={kind:"imported",origin:reference,importId:randomUUID(),sourceId:randomUUID(),sourceDigest:"c".repeat(64),
+    start:0,end:15,scopeDecisionId:randomUUID(),assessmentIds:[]}
+  const read=(t:any=trace,observation="IMPORTED")=>exactJSON(JSON.stringify({kind:"read",
+    data:{reference,trace:t,observation}}),()=>{throw Error("invalid fixture")})
+  assert.equal(requireInheritedDecision(read(),reference),reference)
+  assert.throws(()=>requireInheritedDecision(read({...trace,approvedBy:randomUUID()}),reference))
+  assert.throws(()=>requireInheritedDecision(read({...trace,end:0}),reference))
+  assert.throws(()=>requireInheritedDecision(read(trace,"BLOCKED_INPUT"),reference),/IMPORTED_DECISION_UNAVAILABLE/)
+  assert.throws(()=>requireInheritedDecision(read(),{...reference,clauseId:"OTHER"}),/IMPORTED_DECISION_UNAVAILABLE/)
+})
+test("staged task input reaches channel admission without rejecting its stages field",async()=>{
+  const stage={id:randomUUID(),result:"Exact result",classification:["implementation"],
+    instructions:["Preserve inputs"],inputs:[],selfCheckCriteria:["Result matches contract"]}
+  const request=randomUUID(),select=(clauseId:string)=>({approvalRequestId:request,clauseId})
+  const planned=(id:string)=>({id,scenario:"Finite in-range and boundary inputs",
+    expected:"Return exactly the contract-defined value, not a production snapshot",
+    testId:"test:"+id,method:"automated",boundary:"pure",stage:"acceptance",laterStageReason:null})
+  const terms={intentId:"task",projectIntentId:"project",taskId:null,revision:"0",title:"Synthetic task",
+    approvalRequestIds:[request],objective:"Exact approved meaning",
+    scope:{read:"Inputs",write:"Own area",decision:"Implementation",exclusions:[]},
+    constraints:[],criteria:[{id:"criterion-a",statement:"Exact result",clauses:[select("A")],cases:[planned("case-a")]}],
+    escalation:["Missing input"],expectedOutput:"Result and evidence",
+    dependencies:[],assessmentRationale:"Declared applicable closure",stages:[stage]}
+  // Merged hardening: a fresh task input carries a contract-coverage-v1 verification profile;
+  // a legacy-shaped one is held unless it is an exact retained original resumed by intent.
+  // The feature's stages field stays admissible alongside the hardened verification fields.
+  const input={...terms,verificationProfile,contextualClauses:[],reviewScope:"Whole result and staged closure",
+    acceptanceRationale:"Accept only the exact staged result"}
+  validateModelContract(projectTaskSchema(true),input)
+  const prep=new ProjectPreparation(scope,{initialize:async()=>{},read:async()=>undefined} as any,{} as any,native())
+  const channel:any={scope:"assignment",projectID:scope.projectId},signal=new AbortController().signal
+  await assert.rejects(()=>prep.task(terms,channel,channel,signal),/TASK_VERIFICATION_PROFILE_REQUIRED/)
+  await assert.rejects(()=>prep.task(input,channel,channel,signal),/native runtime unavailable or forbidden/)
 })
 test("preparation graph channel cannot reserve, start, approve or cross projects",async()=>{
   let calls=0
@@ -156,6 +200,42 @@ test("private prepared-source observation is read-only, exact-chat scoped and ne
   await assert.rejects(()=>prep.preparedSourceProof(JSON.stringify(snapshot),signal))
   assert.equal(await git("for-each-ref","--format=%(refname)","refs/writhelm/inputs/"),"",
     "Read-only proof must never recreate a missing retained input")
+})
+
+test("project preparation retries a rate-limited original command without changing its retained identity",async()=>{
+  const {s,custody,witness}=await fixture(),calls:string[]=[],activity:string[]=[]
+  const selectedNative=native()
+  selectedNative.session.get=async()=>({id:s.sessionID,location:{directory:s.workRoot},model:selected})
+  const prep=new ProjectPreparation(s,custody,witness,selectedNative,{
+    before:async raw=>{activity.push(raw)},
+    after:async(raw,reply)=>{assert.equal(raw,activity[0]);assert.equal(JSON.parse(reply).kind,"settled")}
+  })
+  const work:any={scope:"controller",projectID:s.projectId,send:async(route:string,raw:string)=>{
+    if(route==="reads")return '{"kind":"read"}'
+    calls.push(raw)
+    return calls.length===1?'{"kind":"error","code":"RATE_LIMIT"}':'{"kind":"settled","outcome":{"kind":"success"}}'
+  }}
+  const result=await prep.prepare("rate-limited-original",work,new AbortController().signal)
+  assert.equal(result.kind,"project-prepared");assert.equal(result.launchAuthorized,false)
+  assert.equal(calls.length,2);assert.equal(calls[0],calls[1]);assert.deepEqual(activity,[calls[0]])
+  const original=JSON.parse(calls[0]!)
+  assert.equal(await custody.read("preparation-command",original.requestKey),calls[0])
+})
+test("exhausted project preparation retries retain the original command and never authorize launch",async()=>{
+  const {s,custody,witness}=await fixture(),calls:string[]=[]
+  const selectedNative=native()
+  selectedNative.session.get=async()=>({id:s.sessionID,location:{directory:s.workRoot},model:selected})
+  const prep=new ProjectPreparation(s,custody,witness,selectedNative)
+  const work:any={scope:"controller",projectID:s.projectId,send:async(route:string,raw:string)=>{
+    assert.equal(route,"commands");calls.push(raw)
+    return '{"kind":"error","code":"RATE_LIMIT"}'
+  }}
+  await assert.rejects(()=>prep.prepare("held-original",work,new AbortController().signal),/RATE_LIMIT/)
+  assert.equal(calls.length,3);assert.equal(new Set(calls).size,1)
+  const original=JSON.parse(calls[0]!)
+  assert.equal(await custody.read("preparation-command",original.requestKey),calls[0])
+  await assert.rejects(()=>prep.prepare("held-original",work,new AbortController().signal),/RATE_LIMIT/)
+  assert.equal(calls.length,6);assert.equal(new Set(calls).size,1,"A later retry must still use the original key and bytes")
 })
 test("check recipes select fixed commands without requiring tests or replacing installer policy",async()=>{
   const {s,custody}=await fixture()

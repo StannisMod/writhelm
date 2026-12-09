@@ -55,7 +55,10 @@ if (config.stage === "prepare") {
   await command("propose_revision", { revisionKey: revision, body, structure: { clauses: [{ id: "X", span: { start: 0, endExclusive: Buffer.byteLength(body) } }], context: [] } })
   const revisions = await http(profile.origin, profile.agent.token, "reads", JSON.stringify({ formatVersion: 1, projectId: project, operation: "list_revisions", subject: { documentId, cursor: null, pageSize: 32 } }))
   const ref = { kind: "clause", revision, revisionDigest: revisions.value.data.items[0].revisionDigest, clauseId: "X", contentDigest: createHash("sha256").update(body).digest("hex") }
-  await command("request_approval", { requestId, packet: { items: [{ id: itemId, before: null, target: ref }], question: "Approve exact native X?", scope: "Only X, not neighbouring edits", rationale: "Synthetic native binding", consequences: ["Material retention exception stays visible"], alternatives: ["Keep pending or reject"], uncertainties: ["Semantic closure is not proven"], contexts: [], dependencies: [], informationGaps: [] } })
+  // Exact-language review display (384b859e): a packet needs item-bound presentations and the
+  // panel needs a language provider, mirroring the production writhelm_request_review output and
+  // the host's locale default. Without them open() is a preparation fault and never renders buttons.
+  await command("request_approval", { requestId, packet: { items: [{ id: itemId, before: null, target: ref }], question: "Approve exact native X?", scope: "Only X, not neighbouring edits", rationale: "Synthetic native binding", consequences: ["Material retention exception stays visible"], alternatives: ["Keep pending or reject"], uncertainties: ["Semantic closure is not proven"], contexts: [], dependencies: [], informationGaps: [], presentations: [{ language: "ru", sourceLanguage: "en", items: [{ itemId, title: "Точный пункт X", text: "Точный пункт X: сохранить исходные байты без нормализации." }] }] } })
   const requested = await http(profile.origin, profile.agent.token, "reads", JSON.stringify({ formatVersion: 1, projectId: project, operation: "read_request", subject: { id: requestId } }))
   const binding = { project, requestId, requestDigest: requested.value.data.record.payload.requestDigest, packetDigest: requested.value.data.record.payload.packetDigest }
   let loseAnswer = true, loseRotation = true
@@ -82,8 +85,8 @@ if (config.stage === "prepare") {
     workBody: i => controller.dispatch("workBody",i,caller),
   }
   let dispose!: () => void, panel!: HTMLElement
-  createRoot(d => { dispose = d; panel = nativePanel(() => session, bridge, () => binding); document.body.append(panel) })
-  const waitFor = async (condition: () => boolean) => { const start = performance.now(); while (!condition()) { assert.ok(performance.now() - start < 15000, "Bounded native component condition timed out"); await new Promise(r => setTimeout(r, 20)) } }
+  createRoot(d => { dispose = d; panel = nativePanel(() => session, bridge, () => binding, undefined, undefined, () => "ru"); document.body.append(panel) })
+  const waitFor = async (condition: () => boolean) => { const start = performance.now(); while (!condition()) { assert.ok(performance.now() - start < 15000, "Bounded native component condition timed out; panel="+String(panel.outerHTML).slice(0,1500)); await new Promise(r => setTimeout(r, 20)) } }
   await waitFor(() => [...panel.querySelectorAll("button")].some(b=>b.textContent==="Утвердить"))
   assert.ok(panel.textContent!.includes(body)); assert.ok(panel.textContent!.includes("Material retention exception stays visible"))
   assert.equal(panel.querySelectorAll('input[type="radio"]:checked').length, 0)

@@ -184,9 +184,16 @@ internal class ControllerPhaseAdmission(private val project:UUID,
     }
     /** Admission to read-only input observation. Actual retained objects and exact diff bytes
      * are independently recaptured by the native input proof; this grants no retention effect. */
-    fun reservationInputs(state:H1BoundState,command:WorkCommand):Boolean=environment.reservation(state,command)
+    fun reservationInputs(state:H1BoundState,command:WorkCommand):Boolean {
+        val request=(command.operation as? CRequestNativeTransitionOperation)?.value
+        if(request!=null&&request.transition in setOf("start","resume"))return try{
+            val a=state.work.getValue(project).assignment(request.assignmentId)
+            environment.assignmentAccess(state,WAssignmentSubject(request.assignmentId,a.executionGeneration))!=null
+        }catch(_:Exception){false}
+        return environment.reservation(state,command)
+    }
     override fun qualified(state:H1BoundState,project:UUID,subject:WAssignmentSubject,execution:UUID,result:WSnapshot):Boolean {return try {
-        if(project!=this.project || subject.generation!=0L || result.commit==null || result.dirtyContentDigest!=null)return false
+        if(project!=this.project || result.commit==null || result.dirtyContentDigest!=null)return false
         val a=state.work[project]?.assignment(subject.assignmentId) ?: return false
         val base=state.work.getValue(project).task(a.task).base?.code?.singleOrNull() ?: return false
         if(base.repositoryId!=result.repositoryId || base.commit==null || base.dirtyContentDigest!=null ||
@@ -194,10 +201,13 @@ internal class ControllerPhaseAdmission(private val project:UUID,
         environment.assignment(state,subject,execution)!=null
     }catch(_:Exception){false}}
     override fun qualified(state:H1BoundState,command:WorkCommand):Boolean {
-        val data=(command.operation as? CSubmitResultOperation)?.value?.data ?: return false
-        val assignment=state.work[command.projectId]?.assignment(data.assignment.assignmentId) ?: return false
+        val data=(command.operation as? CSubmitResultOperation)?.value?.data
+        val checkpoint=(command.operation as? CRecordCheckpointOperation)?.value?.data
+        val subject=data?.assignment ?: checkpoint?.assignment ?: return false
+        if(data==null && checkpoint?.stageResults.isNullOrEmpty())return false
+        val assignment=state.work[command.projectId]?.assignment(subject.assignmentId) ?: return false
         val execution=assignment.execution ?: return false
-        val result=data.artifacts.singleOrNull() ?: return false
-        return qualified(state,command.projectId,data.assignment,execution.executionId,result)
+        val result=(data?.artifacts ?: checkpoint!!.artifacts).singleOrNull() ?: return false
+        return qualified(state,command.projectId,subject,execution.executionId,result)
     }
 }

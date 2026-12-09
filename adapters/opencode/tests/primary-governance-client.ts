@@ -13,13 +13,17 @@ import { ProtectedNativeBridge } from "../src/native-bridge.js"
 import { ConnectedNativeAdapter } from "../src/connected-native.js"
 import { listenNativeTransport } from "../src/native-transport.js"
 import { preparePrimaryBootstrap } from "../src/primary-bootstrap.js"
+import { primaryPermissionRules } from "../src/primary-policy.js"
 import { NativePlannerActivity, NativePlannerProgress } from "../src/native-planner-progress.js"
 import { NativeOwnerOrder } from "../src/native-owner-order.js"
 import { NativeRoleContinuation } from "../src/native-role-continuation.js"
 
 let raw="";for await(const chunk of process.stdin){raw+=chunk;assert.ok(Buffer.byteLength(raw)<65536)}
 const cfg=JSON.parse(raw),hooks=new Map<string,(e:any)=>Promise<void>>(),tools=new Map<string,any>()
-let permissions:unknown[]=[]
+// Session permission invariant: this synthetic session models a W3-created governed session,
+// so its pre-start permission set already carries the governed deny rules; the P2-v3
+// enrollment gate in native-primary refuses sessions without them.
+let permissions:unknown[]=primaryPermissionRules.map(rule=>({...rule}))
 const hook=(domain:string)=>(name:string,callback:(e:any)=>Promise<void>)=>{
   hooks.set(domain+":"+name,callback);return Promise.resolve({dispose:async()=>{hooks.delete(domain+":"+name)}})
 }
@@ -62,8 +66,11 @@ try{
   await hooks.get("tool:execute.before")!({...actual,tool:"writhelm_work_command"})
   const draft=exactJSON((await tool.execute({json:cfg.draftJSON},actual)).content,()=>{throw Error("bad service reply")})
   assert.equal(draft.kind,"settled");assert.equal(draft.outcome.kind,"success")
+  // P45 fresh-input contract: the work-command tool boundary itself refuses a fresh executable
+  // task revision (TASK_PREPARATION_REQUIRED points at writhelm_prepare_task/contract-coverage-v1);
+  // the service-level BLOCKED_INPUT refusal it supplements is no longer reached for this shape.
   const executable=exactJSON((await tool.execute({json:cfg.prematureJSON},{...actual,id:"call_premature"})).content,()=>{throw Error("bad service reply")})
-  assert.equal(executable.kind,"settled");assert.equal(executable.outcome.kind,"rejected");assert.equal(executable.outcome.code,"BLOCKED_INPUT")
+  assert.equal(executable.kind,"error");assert.equal(executable.code,"TASK_PREPARATION_REQUIRED")
   const order=new NativeOwnerOrder(plannerStore,activity.scope),progress=new NativePlannerProgress(activity,registry,order)
   const observed=await progress.observe(actual.signal)
   assert.ok(observed);assert.equal(observed.outcomeComplete,false);assert.equal(observed.nativeReady,true)

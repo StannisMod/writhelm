@@ -1386,6 +1386,30 @@ class H1JointBindingTest {
             assertEquals(f.worker,app.inspectAccess(worker).principalId)
         }
     }
+    @Test fun ownMutableTrackerCannotBecomeAnImmutableEvidenceReferenceOrCrashEvidenceAdmission() {
+        val f=JointFixture()
+        f.publishedActiveApp().use { app ->
+            val subject=WAssignmentSubject(f.assignment,0)
+            val plan=WorkKey.Revision(project,id(49800),0)
+            val update=WorkCommand(id(49801),project,CUpdatePlanOperation(CUpdatePlan(plan,f.task,null,emptyList(),
+                "Retained mutable tracker; not an immutable evidence input",null,emptyList(),subject)))
+            assertIs<LogicalOutcome.Success>(assertIs<CommandResult.Settled>(app.execute(token(f.workerKey),f.codec.encodeCommand(update))).receipt.outcome)
+            val report=Utf8Content.fromText("No external check executed. This tests command admission only.")
+            val body=WorkBodyReference(report.digest,report.sizeBytes)
+            fun evidence(source:WSource,n:Int):CommandResult {
+                val value=WEvidence(listOf(source),emptyList(),"explicit-not-run-fixture","mock",body,id(49802),
+                    "not-run",emptyList(),emptyList(),listOf("Not verification or acceptance evidence"),body)
+                return app.execute(token(f.workerKey),f.codec.encodeCommand(WorkCommand(id(n),project,
+                    CRecordEvidenceOperation(CRecordEvidence(WorkKey.Id(project,id(n+1)),decodeCRecordEvidenceData(encodeWEvidence(value)),
+                        listOf(CRecordEvidenceBodiesItem(report.digest,report.text())))))))
+            }
+            val allowed=assertIs<CommandResult.Settled>(evidence(f.source,49803))
+            assertIs<LogicalOutcome.Success>(allowed.receipt.outcome)
+            val foreign=WSourceVariant1Value(WSourceVariant1("artifact",f.snapshot.copy(retainedLocatorId=id(49807))))
+            assertIs<LogicalOutcome.Rejected>(assertIs<CommandResult.Settled>(evidence(foreign,49805)).receipt.outcome)
+            assertEquals(1,app.coordinationCapture(plannerToken,project).work.records.values.count {it.payload is WEvidencePayload})
+        }
+    }
     @Test fun realAtomicRecoveryRevokesScopeWithoutFreeingIsolatedClaimsOrEnablingHeldReplacement() {
         val f=JointFixture()
         f.publishedActiveApp().use { app ->
@@ -1903,7 +1927,12 @@ class H1JointBindingTest {
         assertEquals(body,f.base.work.getValue(project).bodies[body.digest])
         val revoke=Auth3Command(id(124),project,Auth3Payload.RevokeDelegation(f.delegation,0))
         f.install(f.key(ownerKey) { f.bridge.auth3(f.base,revoke,it) })
+        val afterRevocation=f.base
         assertEquals(StoreProblem.DENIED,assertFailsWith<StoreFault> { f.key(f.workerKey) { f.bridge.work(f.base,command,it,f.observations) } }.problem)
+        assertEquals(StoreProblem.DENIED,assertFailsWith<StoreFault> {
+            f.key(f.workerKey) { f.bridge.work(f.base,command.copy(requestKey=id(125)),it,f.observations) }
+        }.problem,"A revoked writer cannot bypass current authority with a fresh operation key")
+        assertSame(afterRevocation,f.base,"Neither an old request nor a fresh request may publish after revocation")
         assertEquals("held",(f.base.work.getValue(project).record(WorkFamily.CLAIMS,f.resource).payload as WClaimsPayload).value.state)
     }
     @Test fun actualReservationProjectionAndSevenEffectRegistration() {

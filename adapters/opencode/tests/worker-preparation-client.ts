@@ -34,8 +34,808 @@ import { NativeResultRetention, NativeCandidateAssembly, NativeCandidateTests, r
 import { resultSubmissionPreflight, loadCandidateDeliveryBootstrap, startCandidateDeliveryLoop } from "../src/native-runtime.js"
 import { provisionExecutionDeployment } from "../src/primary-bootstrap.js"
 
+/** Actual installed host + canonical HTTP service. Only model output and the
+ * fixture's environment qualification are synthetic; no canonical frame is. */
+async function installedCanonicalStages(c:any){
+  const {Service}=await import("@opencode/client/service")
+  const {OpenCode}=await import("@opencode/client")
+  const {promisify}=await import("node:util")
+  const {execFile}=await import("node:child_process")
+  const {createServer}=await import("node:net")
+  const {primaryPolicyStatements,primaryPermissionRules}=await import("../src/primary-policy.js")
+  const root=path.join(c.root,"installed"),plugin=path.join(root,"plugin")
+  await fs.mkdir(plugin,{recursive:true,mode:0o700})
+  await fs.symlink(path.resolve(new URL("../../node_modules",import.meta.url).pathname),path.join(root,"node_modules"))
+  const module=(name:string)=>JSON.stringify(new URL("../src/"+name+".js",import.meta.url).href)
+  const imports=[
+    ["NativeCredentialRegistry","native-credentials"],["NativeRuntimeClient","native-runtime-client"],
+    ["LinuxNativeCustody","native-runtime-custody"],["LinuxWorkRequestCustody","connected-tools"],
+    ["NativePassiveWorkers","native-passive-worker"],["LinuxGitWitness","linux-git-witness"],
+    ["NativeWorkerPreparation","native-worker-preparation"],["NativeInitialAdapter","native-initial"],
+    ["NativeInitialStart","native-initial-start"],["ProtectedNativeBridge","native-bridge"],
+    ["ConnectedNativeAdapter","connected-native"],["listenNativeTransport","native-transport"],
+    ["NativeContextSources","native-context-source"],["NativeWorkerCheckpoints","native-worker-checkpoint"],
+    ["NativeResultRetention","native-result-retention"],["provisionExecutionDeployment","primary-bootstrap"],
+    ["contextJSON","native-context-codec"],["sendContext","native-context-protocol"],
+    ["automaticWorkerLocationResolver,retainAutomaticWorkerRuntime","primary-server"],
+    ["createNativeCredentialRegistry","native-host-identity"],["registerAutomaticPrimaryGovernor","native-primary"],
+    ["NativeOwnerOrder","native-owner-order"],["automaticWorkerContextReference","primary-server"],
+    ["NativeWorkerRestoration","native-worker-restoration"],["nativePrimaryPlugin","primary-server"],
+    ["registerAutomaticWorkerContext","context-server"]
+  ].map(([symbol,file])=>"import {"+symbol+"} from "+module(file!)+";").join("\n")
+  await fs.writeFile(path.join(plugin,"package.json"),JSON.stringify({name:"writhelm-installed-canonical-stages",type:"module",exports:{".":"./probe.js"}}),{mode:0o600})
+  await fs.writeFile(path.join(plugin,"probe.js"),`
+${imports}
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {createHash,randomUUID} from 'node:crypto';
+import {createServer} from 'node:http';
+import {Effect,Schema} from 'effect';
+import {SessionMessage} from '@opencode/schema/session-message';
+import {OpenCode} from '@opencode/client';
+import {Model,Provider} from '@opencode/plugin';
+const cfg=${JSON.stringify(c)},root=${JSON.stringify(root)},controllerRoot=cfg.root+'/controller-'+cfg.controllerId;
+if(cfg.successorStages)for(const [type,method]of [[NativePassiveWorkers,'resultDiffProof'],[NativePassiveWorkers,'resultRetentionWorktree'],[NativeResultRetention,'retain']]){
+ const original=type.prototype[method];
+ type.prototype[method]=async function(...args){try{
+  const value=await original.apply(this,args);
+  if(value===null||value===false)await fs.appendFile(root+'/successor-retention-diagnostics.jsonl',
+   JSON.stringify({method,outcome:value})+'\\n',{mode:0o600});
+  return value;
+ }catch(error){await fs.appendFile(root+'/successor-retention-diagnostics.jsonl',
+  JSON.stringify({method,error:String(error.stack??error).slice(0,8192)})+'\\n',{mode:0o600});throw error}};
+}
+async function installProvider(ctx,baseURL){
+ const providerID=Provider.ID.make('stage-fixture');
+ await ctx.provider.transform(editor=>editor.add({info:{...Provider.Info.empty(providerID),activation:'enabled',
+  package:'@opencode/ai/providers/openai-compatible',settings:{baseURL}},
+  models:[{...Model.Info.default(providerID,Model.ID.make('no-call')),limit:{context:8192,output:512}}]}));
+}
+async function productionWorker(ctx){
+ const local=JSON.parse(await fs.readFile(root+'/worker-runtime.json','utf8')),go=JSON.parse(await fs.readFile(root+'/go.json','utf8'));
+ const native=OpenCode.make({baseUrl:go.origin,headers:go.headers}),forbidden=[cfg.sourceRoot,cfg.worktreeParent];
+ const bootstrap=new LinuxNativeCustody(cfg.root+'/bootstrap',forbidden);await bootstrap.initialize();
+ const custody=new LinuxNativeCustody(controllerRoot+'/native',forbidden);await custody.initialize();
+ const registry=await createNativeCredentialRegistry(ctx,native,go.origin,custody,
+  new NativeRuntimeClient(cfg.origin,cfg.proof,cfg.storeId,cfg.projectId,cfg.controllerId,cfg.hostId),cfg.origin,
+  new LinuxWorkRequestCustody(controllerRoot+'/requests',forbidden));
+ const tools=new Map();
+ const scoped=new Proxy(ctx,{get(target,key){
+  if(key==='session')return new Proxy(target.session,{get(session,key){
+   if(key!=='hook')return Reflect.get(session,key);
+    return (name,callback)=>session.hook(name,async event=>{try{return await callback(event)}catch(error){
+    if(cfg.successorHandoff&&event.sessionID==='ses_installed_canonical_successor'&&name==='context'&&
+       String(error.stack??error).includes('stageContext')){
+      try{await fs.access(root+'/successor-handoff-in-progress');
+       await fs.appendFile(root+'/expected-successor-context-holds','1',{mode:0o600});throw error;
+     }catch(held){if(held.code!=='ENOENT')throw held}
+     }
+     if(cfg.successorCooperative&&event.sessionID==='ses_installed_canonical_successor'&&name==='context'&&
+       String(error.stack??error).includes('native runtime unavailable or forbidden')){
+      try{await fs.access(root+'/cooperative-in-progress');
+       await fs.appendFile(root+'/expected-cooperative-context-holds','1',{mode:0o600});throw error;
+      }catch(held){if(held.code!=='ENOENT')throw held}
+     }
+    if(['prompt','context','model.request','compaction'].includes(name))
+     await fs.writeFile(root+'/failure.json',JSON.stringify({hook:name,error:String(error.stack??error).slice(0,8192)}),{mode:0o600});
+    throw error;
+   }});
+  }});
+  if(key!=='tool')return Reflect.get(target,key);
+  return new Proxy(target.tool,{get(tool,key){
+   if(key!=='transform')return Reflect.get(tool,key);
+   return callback=>tool.transform(editor=>callback(new Proxy(editor,{get(target,key){
+    if(key==='add')return definition=>{tools.set(definition.name,definition);return target.add(definition)};
+    const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+   }})));
+  }});
+ }});
+ const make=()=>automaticWorkerLocationResolver(scoped,native,cfg.root,bootstrap,cfg.storeId,go.origin,cfg.origin);
+ let hostCold;
+ try{hostCold=JSON.parse(await fs.readFile(root+'/host-cold-reopen.json','utf8'))}
+ catch(error){if(error.code!=='ENOENT')throw error}
+ let resolver=make(),lastContext,workerID=hostCold?.sessionID,coldDone=false,coldBusy=false;
+ // These are genuine automatic-governor hooks. Any attempt to treat this worker
+ // as a controller is a hard failure, not an enrollment fixture response.
+ const governor=await registerAutomaticPrimaryGovernor(scoped,bootstrap,
+  {openSession:async()=>{await fs.appendFile(root+'/controller-enrollment-attempts','1',{mode:0o600});throw Error('Worker attempted controller enrollment')}},
+  async()=>{await fs.appendFile(root+'/controller-enrollment-attempts','1',{mode:0o600});throw Error('Worker attempted controller activation')},id=>resolver.resolve(id));
+ await installProvider(ctx,local.baseURL);
+ await ctx.session.hook('title',async e=>{e.result='Production routed staged worker'});
+ await ctx.session.hook('prompt',async event=>{workerID=event.sessionID;await fs.appendFile(root+'/prompt-count','1',{mode:0o600})});
+ await ctx.session.hook('context',async e=>{lastContext=e});
+ await ctx.session.hook('model.request',async e=>{
+  if(hostCold){await fs.appendFile(root+'/host-cold-model-attempts','1',{mode:0o600});throw Error('Cold recovery must not dispatch a model')}
+  if(e.kind!=='primary')return;
+  if(!await registry.restore(e.sessionID))throw Error('Current worker credential missing');
+  const stage=JSON.parse((await registry.stageContext(e.sessionID)).stageJSON);
+  if(stage.completedStageIds.length===0)return;
+  if(cfg.successorStages&&e.sessionID==='ses_installed_canonical_successor'){
+   if(stage.completedStageIds.length===1){await fs.access(root+'/successor-stage-two-permitted');return}
+   if(stage.completedStageIds.length===2){
+    try{await fs.writeFile(root+'/worker-successor-stage-result.json',JSON.stringify({stage}),{mode:0o600,flag:'wx'})}
+    catch(error){if(error.code!=='EEXIST')throw error}
+    throw Error('Deterministic cut after successor remaining stage');
+   }
+  }
+  if(stage.completedStageIds.length!==1||!JSON.stringify(lastContext.system).includes('Second canonical installed boundary'))
+   throw Error('Production next request lost canonical stage');
+  try{await fs.writeFile(root+'/worker-result.json',JSON.stringify({stage}),{mode:0o600,flag:'wx'})}
+  catch(error){if(error.code!=='EEXIST')throw error}
+  throw Error('Deterministic cut before second provider dispatch');
+ });
+ await ctx.tool.transform(editor=>editor.add({name:'writhelm_canonical_stage_checkpoint',
+  description:'Mechanical canonical stage fixture, executed through the production worker command surface',
+  input:{type:'object',properties:{},additionalProperties:false},options:{codemode:false,permission:'read'},
+  execute:async(_input,actual)=>{try{
+   await fs.appendFile(root+'/stage-count','1',{mode:0o600});
+   if(!await registry.restore(actual.sessionID))throw Error('Current worker credential missing');
+   const binding=await registry.inspect(actual.sessionID);
+   if(binding?.scope!=='assignment')throw Error('Unbound native worker');
+   const signal=actual.signal,channel=await registry.contextChannel(actual.sessionID,signal);
+   const reservation=JSON.parse(cfg.reserveJSON).payload,assignment={assignmentId:binding.assignmentId,generation:BigInt(binding.executionGeneration)};
+   const publish=async(operation,payload)=>{
+    const reply=await sendContext(channel,'commands',contextJSON({formatVersion:3,projectId:cfg.projectId,requestKey:randomUUID(),operation,payload}),signal);
+    if(reply.outcome?.kind!=='success')throw Error(operation+': '+contextJSON(reply));
+   };
+   const key=()=>({projectId:cfg.projectId,id:randomUUID(),revision:0});
+   if(binding.executionGeneration==='0'){
+   await publish('update_plan',{key:key(),task:reservation.task,expectedGeneration:null,steps:[],reason:'Canonical stage fixture',
+    previousCheckpoint:null,bodies:[],assignment});
+   await publish('record_loaded_view',{key:key(),data:{task:reservation.task,manifest:reservation.manifest,assignment,previous:null,
+    additions:[],discoveredGaps:[]},bodies:[]});
+   }
+   const frame=await registry.workerContext(actual.sessionID,signal),observations=await ctx.session.context({sessionID:actual.sessionID});
+   const sources=new NativeContextSources(registry,custody),effectCtx={session:{
+    context:i=>Effect.tryPromise(async()=>(await ctx.session.context(i)).map(m=>Schema.decodeUnknownSync(SessionMessage.Info)(m))),
+    instructions:{entry:{list:i=>Effect.tryPromise(()=>ctx.session.instructions.entry.list(i))}}}};
+   const source=await Effect.runPromise(sources.capture(effectCtx,{sessionID:actual.sessionID,model:{providerID:'stage-fixture',id:'no-call'},
+    messages:observations.map(m=>({id:m.id}))},frame.profileJSON,'Mechanical fixture observation, not semantic extraction qualification','canonical stage',frame.packet));
+   const publisher=new NativeWorkerCheckpoints(registry,sources,custody);
+   const inherited=source.artifact.nativeMessages.find(m=>m.messageId==='msg_explicit_successor_handoff_fixture');
+   const retainedHandoff=binding.executionGeneration==='1'&&inherited?[{status:'observed',
+    text:JSON.parse(inherited.rawJSON).text,sourceMessageIds:[inherited.messageId],obligationIds:frame.obligationIds,
+    uncertainty:'Exact controller-selected historical input, not new verification or a norm',exactFragments:[]}]:[];
+   const attempt=await publisher.prepare(actual.sessionID,{source:source.artifact,sourceDigest:source.digest,proof:source.proof,gaps:[],pending:[],
+    entries:[...retainedHandoff,{status:'observed',text:'Source bytes remain unchanged in this native stage fixture',sourceMessageIds:source.artifact.nativeMessages.map(m=>m.messageId),
+     obligationIds:frame.obligationIds,uncertainty:'Producer observation, not independent acceptance',exactFragments:[]}]});
+   await publisher.publish(actual.sessionID,attempt,signal);
+   const current=await registry.workerContext(actual.sessionID,signal),previous=JSON.parse(current.checkpointJSON);
+   const task=JSON.parse(current.packet).flatMap(e=>{try{return [JSON.parse(e.value)]}catch{return []}}).find(r=>r.family==='task-revisions');
+   const snapshot={...task.payload.base.code[0],retainedLocatorId:randomUUID()};
+   const stage=JSON.parse((await registry.stageContext(actual.sessionID,signal)).stageJSON).currentStage;
+   const reportText=binding.executionGeneration==='0'?null:'Both canonical installed stages completed. Result publication, review and acceptance remain outstanding; producer self-check only.';
+   const report=reportText===null?previous.payload.report:{digest:createHash('sha256').update(reportText).digest('hex'),byteLength:Buffer.byteLength(reportText)};
+   const command=contextJSON({formatVersion:3,projectId:cfg.projectId,requestKey:randomUUID(),operation:'record_checkpoint',
+    payload:{key:{projectId:cfg.projectId,id:randomUUID()},expectedAssignmentGeneration:BigInt(current.recordGeneration),
+     bodies:reportText===null?[]:[{digest:report.digest,body:reportText}],
+     data:{...previous.payload,report,artifacts:[snapshot],stageResults:[...(previous.payload.stageResults??[]),{stageId:stage.id,result:'Unchanged clean Git stage boundary',
+      selfCheck:[{criterion:0,outcome:'passed',report:'Production preflight observes and retains clean Git boundary',evidence:[]}],
+      remainingProblems:[],commits:[snapshot]}]}}});
+   const tool=tools.get('writhelm_work_command');if(!tool)throw Error('Production worker command is missing');
+   const reply=JSON.parse((await tool.execute({json:command},actual)).content);
+   if(reply.outcome?.kind!=='success')throw Error('Production checkpoint: '+contextJSON(reply));
+   if(cfg.successorStages&&binding.executionGeneration==='1'){
+    const final=await registry.workerContext(actual.sessionID,signal);
+    const finalCheckpoint=JSON.parse(final.checkpointReferenceJSON),retroKey={projectId:cfg.projectId,id:randomUUID()};
+    const retro=await sendContext(channel,'commands',contextJSON({formatVersion:3,projectId:cfg.projectId,
+     requestKey:randomUUID(),operation:'record_retrospective',payload:{key:retroKey,data:{task:reservation.task,assignment,
+      result:null,outcome:'findings',observations:[{observed:{kind:'work',reference:finalCheckpoint},expectation:null,newExpectation:null,
+       consequence:'Exact completed stage boundary retained for result consumers',causeHypothesis:'No causal defect is asserted by this mechanical fixture',
+       uncertainty:'Producer observation, not independent acceptance',measure:'retain-case',proposal:null,status:'open',
+       normativeDecision:null,effectEvidence:[]}]},bodies:[]}}),signal);
+    if(retro.outcome?.kind!=='success')throw Error('Successor retrospective: '+contextJSON(retro));
+    const witness=new LinuxGitWitness({path:'/usr/bin/git',sha256:createHash('sha256').update(await fs.readFile('/usr/bin/git')).digest('hex')});
+    const info=await native.session.get({sessionID:actual.sessionID});
+    const diff=await witness.observeDiff(info.location.directory,cfg.sourceRoot,task.payload.base.code[0],snapshot,signal);
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(diff.bytes);
+    const submit=contextJSON({formatVersion:3,projectId:cfg.projectId,requestKey:randomUUID(),operation:'submit_result',
+     payload:{key:{projectId:cfg.projectId,id:randomUUID()},data:{task:reservation.task,assignment,manifest:reservation.manifest,
+      artifacts:[snapshot],changes:{digest:diff.sha256,byteLength:diff.byteLength},claimedCriteria:[],evidence:[],
+      retrospective:{family:'retrospectives',key:retro.outcome.result.key,digest:retro.outcome.result.digest},pending:[]},
+      bodies:[{digest:diff.sha256,body:text}]}});
+    const result=JSON.parse((await tool.execute({json:submit},actual)).content);
+    if(result.outcome?.kind!=='success')throw Error('Successor result: '+contextJSON(result));
+    const repeated=JSON.parse((await tool.execute({json:submit},actual)).content);
+    if(repeated.outcome?.kind!=='success'||repeated.commandReplayed!==true||
+     contextJSON(repeated.outcome.result)!==contextJSON(result.outcome.result))throw Error('Successor result retry lost its original receipt');
+    await fs.writeFile(root+'/successor-result.json',JSON.stringify({family:'results',key:result.outcome.result.key,
+     digest:result.outcome.result.digest}),{mode:0o600,flag:'wx'});
+   }
+   const runtime=await resolver.resolve(actual.sessionID);
+   let held=false;try{await runtime.admitTool(actual.sessionID,'read')}catch{held=true}
+   if(!held)throw Error('Production worker kept stale stage admission');
+   await resolver.close();resolver=make();
+   const restored=await resolver.resolve(actual.sessionID);await restored.current();
+   return {content:'Canonical stage retained via production preflight; continue from the second stage.'};
+  }catch(e){await fs.writeFile(root+'/failure.json',JSON.stringify({error:String(e.stack??e)}),{mode:0o600});throw e}}
+ }));
+  const coldTimer=(cfg.workerCompaction||hostCold&&cfg.successorHandoff)?setInterval(async()=>{
+  if(coldBusy||coldDone||!workerID)return;coldBusy=true;
+  try{
+   const messages=await ctx.session.context({sessionID:workerID});
+   const compact=cfg.successorHandoff&&hostCold?
+    {metadata:{writhelm:{checkpoint:hostCold.checkpoint}}}:
+    messages.find(m=>m.type==='compaction'&&m.metadata?.writhelm?.checkpoint);
+   if(!compact)return;
+   await native.session.wait({sessionID:workerID});
+   await resolver.close();resolver=make();
+    const current=await resolver.resolve(workerID);await current.current();
+    if(cfg.successorCooperative)await current.admitTool(workerID,'read');
+    const reference=automaticWorkerContextReference(controllerRoot,cfg.hostId,ctx.location.directory,workerID);
+   if(!reference)throw Error('Restored worker context runtime missing');
+   const restored=await new NativeWorkerRestoration(reference.registry,reference.sources).recover(workerID,AbortSignal.timeout(30000));
+    if(!restored.safeContextAccess||contextJSON(restored.checkpoint)!==contextJSON(compact.metadata.writhelm.checkpoint)||
+      (cfg.successorHandoff?!restored.residual.includes('explicit-controller-selected-fixture-handoff'):
+       !restored.residual.includes('First canonical stage completed')||!restored.residual.includes('Second canonical stage remains')))
+    throw Error('Cold compaction recovery lost its exact residual/checkpoint');
+   await fs.writeFile(root+(hostCold?'/worker-compaction-host-cold.json':'/worker-compaction-cold.json'),JSON.stringify({checkpoint:restored.checkpoint,
+    safeContextAccess:restored.safeContextAccess,completedAndRemainingPreserved:true}),{mode:0o600,flag:'wx'});
+   coldDone=true;
+  }catch(error){coldDone=true;await fs.writeFile(root+'/failure.json',JSON.stringify({error:String(error.stack??error)}),{mode:0o600})}
+  finally{coldBusy=false}
+ },100):undefined;
+ coldTimer?.unref();
+ if(cfg.workerCompaction)await ctx.session.hook('compaction',async event=>{
+  await fs.writeFile(root+'/compaction-model.json',JSON.stringify({model:event.model,
+   messages:event.messages.map(m=>({id:m.id,role:m.role}))}),{mode:0o600});
+ });
+ return async()=>{if(coldTimer)clearInterval(coldTimer);await governor.close();await resolver.close()};
+}
+const primary={id:'writhelm-installed-canonical-stages',async setup(ctx){
+ if(ctx.location.directory!==cfg.sourceRoot&&cfg.productionRouting)return productionWorker(ctx);
+ if(cfg.workerCompaction||cfg.successorHandoff){
+  try{await fs.access(root+'/host-cold-reopen.json');return}
+  catch(error){if(error.code!=='ENOENT')throw error}
+ }
+ if(ctx.location.directory!==cfg.sourceRoot){
+  const local=JSON.parse(await fs.readFile(root+'/worker-runtime.json','utf8'));
+  const go=JSON.parse(await fs.readFile(root+'/go.json','utf8'));
+  const native=OpenCode.make({baseUrl:go.origin,headers:go.headers});
+  const custody=new LinuxNativeCustody(cfg.root+'/controller-'+cfg.controllerId+'/native',[cfg.sourceRoot,cfg.worktreeParent]);
+  await custody.initialize();
+  const registry=await createNativeCredentialRegistry(ctx,native,go.origin,custody,
+   new NativeRuntimeClient(cfg.origin,cfg.proof,cfg.storeId,cfg.projectId,cfg.controllerId,cfg.hostId),cfg.origin,
+   new LinuxWorkRequestCustody(controllerRoot+'/requests',[cfg.sourceRoot,cfg.worktreeParent]));
+  await registry.restoreAll();
+  const deployment=new LinuxNativeCustody(controllerRoot+'/bootstrap',[cfg.sourceRoot,cfg.worktreeParent]);await deployment.initialize();
+  let initial=new NativeInitialAdapter(ctx,native,registry,custody,deployment,'ses_worker_preparation_controller'),lastContext;
+  await initial.register();
+  const call=async(route,body,signal)=>{
+   const response=await fetch(local.baseURL.replace(/\\/v1$/,'')+route,{method:'POST',
+    headers:{'Content-Type':'application/json','X-Fixture-Proof':cfg.transportProof},body:JSON.stringify(body),signal});
+   const text=await response.text();if(!response.ok)throw Error(text);return JSON.parse(text);
+  };
+  await installProvider(ctx,local.baseURL);
+  await ctx.tool.transform(editor=>editor.add({name:'writhelm_canonical_stage_checkpoint',
+   description:'Publish exact canonical stage checkpoint; not independent acceptance',
+   input:{type:'object',properties:{},additionalProperties:false},options:{codemode:false,permission:'read'},
+   execute:async(_input,actual)=>{try{
+    const result=await call('/stage',{sessionID:actual.sessionID,messageID:actual.messageID,id:actual.id},actual.signal);
+    let stale=false;try{await initial.admitTool(actual.sessionID,'read')}catch{stale=true}
+    if(!stale)throw Error('Worker cached stage admission survived checkpoint');
+    await initial.close();initial=new NativeInitialAdapter(ctx,native,registry,custody,deployment,'ses_worker_preparation_controller');
+    await initial.register();
+    if((await initial.restore())[0]?.phase!=='active-admission-restored')throw Error('Cold worker adapter did not restore');
+    return result;
+   }catch(e){await fs.writeFile(root+'/failure.json',JSON.stringify({error:String(e.stack??e)}),{mode:0o600});throw e}}
+  }));
+  await ctx.session.hook('title',async e=>{e.result='Canonical staged worker'});
+  await ctx.session.hook('prompt',async e=>{
+   if(!initial.managed(e.sessionID)){await registry.restoreAll();await initial.restore()}
+   await initial.admitPrompt(e);
+   await fs.appendFile(root+'/prompt-count','1',{mode:0o600});
+  });
+  await ctx.session.hook('context',async e=>{lastContext=e});
+  await ctx.session.hook('model.request',async e=>{
+   await initial.admitModel(e);
+   const stage=JSON.parse((await registry.stageContext(e.sessionID)).stageJSON);
+   if(stage.completedStageIds.length===0)return;
+   if(stage.completedStageIds.length!==1||!JSON.stringify(lastContext.system).includes('Second canonical installed boundary'))
+    throw Error('Next worker request lost exact canonical stage');
+   await call('/next',{sessionID:e.sessionID,stage},AbortSignal.timeout(10000));
+   throw Error('Deterministic cut before second provider dispatch');
+  });
+  return async()=>{await initial.close()};
+ }
+ let busy=false,done=false,initial,transport,providerRequests=0,prompts=0,stageCalls=0,prepared;
+ let registry,workers,custody,retention,lastContext,resolveCut,stageHandler,fixtureRelayCalls=0;
+ const cut=new Promise(resolve=>{resolveCut=resolve});
+ const trap=createServer(async(request,response)=>{
+  if(request.url==='/stage'||request.url==='/next'){
+   fixtureRelayCalls++;
+   if(cfg.productionRouting){response.writeHead(403);response.end('No fixture relay in production routing journey');return}
+   try{
+    if(request.headers['x-fixture-proof']!==cfg.transportProof)throw Error('Wrong fixture peer');
+    let raw='';for await(const b of request){raw+=b;if(raw.length>65536)throw Error('Oversized fixture frame')}
+    const value=JSON.parse(raw);if(value.sessionID!==prepared.nativeSessionId)throw Error('Wrong native receiver');
+    if(request.url==='/next'){
+     const stage=JSON.parse((await registry.stageContext(value.sessionID)).stageJSON);
+     if(contextJSON(stage)!==contextJSON(value.stage))throw Error('Stale canonical next stage');
+     resolveCut(stage);response.writeHead(200);response.end('{}');return;
+    }
+    prompts=(await fs.readFile(root+'/prompt-count','utf8')).length;
+    const result=await stageHandler({}, {...value,signal:AbortSignal.timeout(45000)});
+    response.writeHead(200);response.end(JSON.stringify(result));return;
+   }catch(e){response.writeHead(503);response.end(String(e.stack??e));return}
+  }
+  providerRequests++;
+  try{
+   let raw='';for await(const b of request)raw+=b;
+   const input=JSON.parse(raw),tool=input.tools?.find(t=>t.function?.name==='writhelm_canonical_stage_checkpoint');
+   if(cfg.workerCompaction&&providerRequests===2){
+    const last=input.messages.filter(m=>m.role==='user').at(-1);
+    const text=typeof last?.content==='string'?last.content:last?.content?.filter(p=>p.type==='text').map(p=>p.text).join('');
+    const source=JSON.parse(text),basis=JSON.parse(source.basis);
+    const result=JSON.stringify({formatVersion:1,entries:[{status:'observed',
+     text:'First canonical stage completed. Second canonical stage remains. No additional physical effect has been dispatched.',
+     sourceMessageIds:source.nativeMessages.map(m=>m.messageId),obligationIds:basis.remainingObligationIds,
+     uncertainty:'Mechanical local response fixture, not independent acceptance',exactFragments:[]}],gaps:[],pending:[]});
+    response.writeHead(200,{'Content-Type':'text/event-stream'});
+    for(const [delta,finish] of [[{role:'assistant',content:result},null],[{},'stop']])
+     response.write('data: '+JSON.stringify({id:'chatcmpl_compaction_fixture',object:'chat.completion.chunk',created:0,model:'no-call',
+      choices:[{index:0,delta,finish_reason:finish}]})+'\\n\\n');
+    response.end('data: [DONE]\\n\\n');return;
+   }
+   if((providerRequests!==1&&!(cfg.successorStages&&providerRequests===2))||!tool)throw Error('Unexpected model request or missing captured executor');
+   const call={id:'call_canonical_stage_'+providerRequests,type:'function',function:{name:tool.function.name,arguments:'{}'}};
+   response.writeHead(200,{'Content-Type':'text/event-stream'});
+   for(const [delta,finish] of [[{role:'assistant',tool_calls:[{index:0,...call}]},null],[{},'tool_calls']])
+    response.write('data: '+JSON.stringify({id:'chatcmpl_canonical_stage',object:'chat.completion.chunk',created:0,model:'no-call',
+      choices:[{index:0,delta,finish_reason:finish}]})+'\\n\\n');
+   response.end('data: [DONE]\\n\\n');
+  }catch(e){response.writeHead(503);response.end(String(e))}
+ });
+ await new Promise(resolve=>trap.listen(0,'127.0.0.1',resolve));trap.unref();
+ const baseURL='http://127.0.0.1:'+trap.address().port+'/v1';
+ await fs.writeFile(root+'/worker-runtime.json',JSON.stringify({baseURL}),{mode:0o600,flag:'wx'});
+ await installProvider(ctx,baseURL);
+ await ctx.session.hook('title',async event=>{event.result='Canonical installed stages fixture'});
+ const stageTool={name:'writhelm_canonical_stage_checkpoint',description:'Publish the exact canonical fixture stage checkpoint, not independent acceptance.',
+  input:{type:'object',properties:{},additionalProperties:false},options:{codemode:false,permission:'read'},
+  execute:async(_input,actual)=>{try{
+   if(actual.sessionID!==prepared.nativeSessionId||++stageCalls!==1)throw Error('Wrong original stage tool');
+   const signal=actual.signal,channel=await registry.contextChannel(actual.sessionID,signal);
+   const reservation=JSON.parse(cfg.reserveJSON).payload,assignment={assignmentId:prepared.assignmentId,generation:0};
+   const publish=async(operation,payload)=>{
+    const reply=await sendContext(channel,'commands',contextJSON({formatVersion:3,projectId:cfg.projectId,requestKey:randomUUID(),operation,payload}),signal);
+    if(reply.outcome?.kind!=='success')throw Error(operation+': '+contextJSON(reply));
+    return reply;
+   };
+   const key=()=>({projectId:cfg.projectId,id:randomUUID(),revision:0});
+   await publish('update_plan',{key:key(),task:reservation.task,expectedGeneration:null,steps:[],reason:'Continue canonical stages',
+    previousCheckpoint:null,bodies:[],assignment});
+   await publish('record_loaded_view',{key:key(),data:{task:reservation.task,manifest:reservation.manifest,assignment,previous:null,
+    additions:[],discoveredGaps:[]},bodies:[]});
+   const frame=await registry.workerContext(actual.sessionID,signal);
+   const observations=await ctx.session.context({sessionID:actual.sessionID});
+   const effectCtx={session:{context:i=>Effect.tryPromise(async()=>(await ctx.session.context(i)).map(
+      message=>Schema.decodeUnknownSync(SessionMessage.Info)(message))),
+    instructions:{entry:{list:i=>Effect.tryPromise(()=>ctx.session.instructions.entry.list(i))}}}};
+   const source=await Effect.runPromise(sources.capture(effectCtx,{sessionID:actual.sessionID,model:{providerID:'stage-fixture',id:'no-call'},
+    messages:observations.map(m=>({id:m.id}))},frame.profileJSON,'Deterministic mechanical fixture observation; no semantic extraction claim',
+    contextJSON({canonicalFrame:frame.basis,operation:'stage-boundary'}),frame.packet));
+   const publisher=new NativeWorkerCheckpoints(registry,sources,custody);
+   const extraction={source:source.artifact,sourceDigest:source.digest,proof:source.proof,gaps:[],pending:[],
+    entries:[{status:'observed',text:'The installed stage tool reached its original canonical assignment; source bytes will remain unchanged.',
+      sourceMessageIds:source.artifact.nativeMessages.map(m=>m.messageId),obligationIds:frame.obligationIds,
+      uncertainty:'Producer observation, not independent acceptance',exactFragments:[]}]};
+   const attempt=await publisher.prepare(actual.sessionID,extraction);
+   await publisher.publish(actual.sessionID,attempt,signal);
+   const current=await registry.workerContext(actual.sessionID,signal),previous=JSON.parse(current.checkpointJSON);
+   const rows=JSON.parse(current.packet).flatMap(e=>{try{return [JSON.parse(e.value)]}catch{return []}});
+   const task=rows.find(r=>r.family==='task-revisions');
+   if(!task||task.payload.stages.length!==2)throw Error('Actual canonical staged task missing');
+   const snapshot={...task.payload.base.code[0],retainedLocatorId:randomUUID()};
+   const active=await registry.initialContext('ses_worker_preparation_controller',
+    {assignmentId:prepared.assignmentId,executionGeneration:'0',bindingJSON:contextJSON(prepared.binding)},startIntent,signal);
+   const executionId=JSON.parse(active.assignmentJSON).payload.intendedExecution.executionId;
+   await retention.retain({assignmentId:prepared.assignmentId,generation:'0',executionId,snapshot},signal);
+   const stage=JSON.parse((await registry.stageContext(actual.sessionID,signal)).stageJSON).currentStage;
+   const checkpoint={...previous.payload,artifacts:[snapshot],stageResults:[{stageId:stage.id,result:'Source bytes unchanged at the first installed canonical boundary',
+    selfCheck:[{criterion:0,outcome:'passed',report:'Native Git retention/boundary observation confirms a clean tree',evidence:[]}],
+    remainingProblems:[],commits:[snapshot]}]};
+   await publish('record_checkpoint',{key:{projectId:cfg.projectId,id:randomUUID()},data:checkpoint,
+    expectedAssignmentGeneration:BigInt(current.recordGeneration),bodies:[]});
+   return {content:'First stage canonically retained; continue from the exact second stage. This is not independent acceptance.'};
+  }catch(e){await fs.writeFile(root+'/failure.json',JSON.stringify({error:String(e.stack??e),providerRequests,prompts,stageCalls}),{mode:0o600});throw e}}};
+ stageHandler=stageTool.execute;
+ await ctx.tool.transform(editor=>editor.add(stageTool));
+ const signal=AbortSignal.timeout(cfg.successorCooperative?270000:cfg.successorStages?180000:100000);
+ let native,sources,deployment,startIntent;
+ const timer=setInterval(async()=>{
+  if(busy||done)return;busy=true;
+  try{
+   const go=JSON.parse(await fs.readFile(root+'/go.json','utf8'));
+   native=OpenCode.make({baseUrl:go.origin,headers:go.headers});
+   custody=new LinuxNativeCustody(cfg.root+'/controller-'+cfg.controllerId+'/native',[cfg.sourceRoot,cfg.worktreeParent]);await custody.initialize();
+   const service=new NativeRuntimeClient(cfg.origin,cfg.proof,cfg.storeId,cfg.projectId,cfg.controllerId,cfg.hostId);
+   registry=await createNativeCredentialRegistry(ctx,native,go.origin,custody,service,cfg.origin,new LinuxWorkRequestCustody(controllerRoot+'/requests',
+    [cfg.sourceRoot,cfg.worktreeParent]));
+   await registry.adopt(cfg.principalId,cfg.credentialId,cfg.token);
+   await registry.bind('ses_worker_preparation_controller',cfg.credentialId,cfg.sourceRoot);
+   const projects=await native.project.list(),project=projects.find(p=>p.canonical===cfg.sourceRoot);
+   if(!project)throw Error('Actual native project missing');
+   const git=new LinuxGitWitness({path:'/usr/bin/git',sha256:createHash('sha256').update(await fs.readFile('/usr/bin/git')).digest('hex')});
+   workers=new NativePassiveWorkers(native,registry,custody,'ses_worker_preparation_controller',
+    {sourceRoot:cfg.sourceRoot,worktreeParent:cfg.worktreeParent,nativeProjectId:project.id,repositoryId:cfg.repositoryId,
+     controllerId:cfg.controllerId,hostId:cfg.hostId,agents:{'executor-v1':'build','reviewer-v1':'plan'}},git);
+   const bridge=new ProtectedNativeBridge(registry,custody,'ses_worker_preparation_controller',cfg.hostId);
+   const connected=new ConnectedNativeAdapter(ctx,native.session,bridge,cfg.hostId);
+   deployment=new LinuxNativeCustody(controllerRoot+'/bootstrap',[cfg.sourceRoot,cfg.worktreeParent]);await deployment.initialize();
+   const globalBootstrap=new LinuxNativeCustody(cfg.root+'/bootstrap',[cfg.sourceRoot,cfg.worktreeParent]);await globalBootstrap.initialize();
+   await retainAutomaticWorkerRuntime(globalBootstrap,{storeId:cfg.storeId,projectId:cfg.projectId,controllerId:cfg.controllerId,
+    hostId:cfg.hostId,root:controllerRoot,controllerSessionID:'ses_worker_preparation_controller',sourceRoot:cfg.sourceRoot,
+    nativeOrigin:go.origin,serviceOrigin:cfg.origin,serviceProof:cfg.proof,ownerOrderRoot:cfg.root});
+   await deployment.retain('passive-profile','current',contextJSON({formatVersion:1,repositoryId:cfg.repositoryId,
+    worktreeParent:cfg.worktreeParent,git:{path:'/usr/bin/git',sha256:createHash('sha256').update(await fs.readFile('/usr/bin/git')).digest('hex')},
+    agents:{'executor-v1':'build','reviewer-v1':'plan'}}));
+    initial=new NativeInitialAdapter(ctx,native,registry,custody,deployment,'ses_worker_preparation_controller',
+     sid=>connected.owns(sid),undefined,undefined,
+     (sid,binding)=>connected.sameBindingCooperativelyPaused(sid,binding),
+     (sid,binding)=>connected.continuedPacketMatches(sid,binding));await initial.register();
+   sources=new NativeContextSources(registry,custody);
+   retention=new NativeResultRetention(cfg.sourceRoot,custody,git,
+    (request,abort)=>registry.retentionPermit(prepared.nativeSessionId,request,abort),
+    (request,abort)=>workers.resultRetentionWorktree(request.assignmentId,request.generation,request.executionId,contextJSON(request.snapshot),abort));
+   transport=await listenNativeTransport(cfg.transportOrigin,Buffer.from(cfg.transportProof,'base64url'),bridge,connected,sources,workers,initial,undefined,retention);
+   const payload=JSON.parse(cfg.reserveJSON).payload,driver=new NativeWorkerPreparation(registry,workers,custody,
+    'ses_worker_preparation_controller',{projectId:cfg.projectId,controllerId:cfg.controllerId,hostId:cfg.hostId,worktreeParent:cfg.worktreeParent});
+   const selection=contextJSON({task:payload.task,manifest:payload.manifest,profile:payload.profile,resources:payload.resources,reviewSubjects:[]});
+   if(cfg.productionRouting){
+    const orderStore=new LinuxNativeCustody(cfg.root+'/owner-orders',[cfg.sourceRoot,cfg.worktreeParent]);await orderStore.initialize();
+    const order=new NativeOwnerOrder(orderStore,{storeId:cfg.storeId,projectId:cfg.projectId,controllerId:cfg.controllerId,sessionID:'ses_worker_preparation_controller'});
+    const frame=await registry.dispatchContext('ses_worker_preparation_controller',cfg.planId,signal);
+    const task=JSON.parse(frame.entries[0].taskJSON);
+    const proposed=await order.propose({proposalId:randomUUID(),planRefJSON:cfg.planRefJSON,tasks:[{
+     taskJSON:contextJSON({family:'task-revisions',key:task.key,digest:createHash('sha256').update(contextJSON(task)).digest('hex')}),after:[]}]});
+    // Explicit owner-channel FIXTURE selection; never executed by a model tool.
+    await order.select(proposed.proposalId,proposed.proposalDigest,null);
+   }
+   prepared=cfg.planned?await driver.runPlannedController(selection,cfg.preparationId,{planRefJSON:cfg.planRefJSON},signal):
+    await driver.runController(selection,cfg.preparationId,signal);
+   if(prepared.phase!=='binding-confirmed')throw Error('Preparation failed: '+contextJSON(prepared));
+   const before=await native.session.context({sessionID:prepared.nativeSessionId});
+   if(before.length||prompts||providerRequests)throw Error('Passive preparation woke the native session');
+   const frame=await registry.controllerContext('ses_worker_preparation_controller',contextJSON(payload.profile),signal);
+   const p=JSON.parse(frame.profileRecordJSON).payload;
+   await provisionExecutionDeployment({root:controllerRoot,projectId:cfg.projectId,forbiddenAreas:[cfg.sourceRoot,cfg.worktreeParent],
+    profileRecordJSON:frame.profileRecordJSON,executionJSON:contextJSON({formatVersion:1,profileKeyJSON:contextJSON(payload.profile),
+     model:{providerID:'stage-fixture',id:'no-call'},baseURL,routeID:'fixture',effortOptionKey:null,nativeOptions:{maxTokens:512}}),
+    contextPolicyJSON:contextJSON({formatVersion:1,profileKeyJSON:contextJSON(payload.profile),policyId:p.compactionPolicyId,
+     nativeProfileId:p.nativeProfileId,auto:true,background:false,keepTokens:2048,bufferTokens:1024})});
+   await ctx.session.hook('prompt',async e=>{if(e.sessionID===prepared.nativeSessionId)prompts++});
+   await ctx.session.hook('context',async e=>{if(e.sessionID===prepared.nativeSessionId)lastContext=e});
+   const sourceModel=async e=>{
+    if(e.sessionID!==prepared.nativeSessionId)return;
+    if(providerRequests===0)return;
+    const stage=JSON.parse((await registry.stageContext(e.sessionID,signal)).stageJSON);
+    if(stage.completedStageIds.length!==1||!JSON.stringify(lastContext.system).includes('Second canonical installed boundary'))
+      throw Error('Next native request lost canonical stage after recovery');
+    resolveCut(stage);throw Error('Deterministic cut before second provider dispatch');
+   };
+   await ctx.session.hook('model.request',sourceModel);
+   const starter=new NativeInitialStart(registry,initial,custody,deployment,'ses_worker_preparation_controller',cfg.projectId);
+   const started=await starter.runController(contextJSON({assignment:prepared.assignmentSelector,binding:prepared.binding}),cfg.startId,signal);
+   if(started.phase!=='active-admission-confirmed')throw Error('Canonical start failed: '+contextJSON(started));
+   startIntent=started.intentId;
+   const observedCut=cfg.productionRouting?(async()=>{
+    const until=Date.now()+65000;while(Date.now()<until){
+     try{const observation=JSON.parse(await fs.readFile(root+'/worker-result.json','utf8'));
+      const current=JSON.parse((await registry.stageContext(prepared.nativeSessionId,signal)).stageJSON);
+      if(contextJSON(current)!==contextJSON(observation.stage))throw Error('Worker observation is stale');
+      return current
+     }catch(e){if(e.code!=='ENOENT')throw e}
+     await new Promise(resolve=>setTimeout(resolve,100))
+    }throw Error('Production worker next-stage timeout');
+   })():cut;
+   const stage=await Promise.race([observedCut,new Promise((_,reject)=>setTimeout(()=>reject(Error('Canonical next stage timeout')),65000))]);
+   let compaction;
+   if(cfg.workerCompaction){
+    await native.session.wait({sessionID:prepared.nativeSessionId});
+    const before=await registry.workerContext(prepared.nativeSessionId,signal);
+    await native.session.compact({sessionID:prepared.nativeSessionId,delivery:'queue'});
+    const until=Date.now()+65000;
+    while(Date.now()<until){
+     try{compaction=JSON.parse(await fs.readFile(root+'/worker-compaction-cold.json','utf8'));break}
+     catch(error){if(error.code!=='ENOENT')throw error}
+     await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    if(!compaction)throw Error('Worker compaction/cold recovery did not complete');
+    const after=await registry.workerContext(prepared.nativeSessionId,signal);
+    if(after.checkpointReferenceJSON===before.checkpointReferenceJSON||
+      contextJSON(JSON.parse(after.checkpointReferenceJSON))!==contextJSON(compaction.checkpoint)||
+      JSON.parse(after.checkpointJSON).payload.stageResults.length!==1)
+     throw Error('Compaction did not retain a new exact stage-preserving canonical checkpoint');
+   }
+   if(cfg.productionRouting){
+    prompts=(await fs.readFile(root+'/prompt-count','utf8')).length;
+    stageCalls=(await fs.readFile(root+'/stage-count','utf8')).length;
+    try{await fs.access(root+'/controller-enrollment-attempts');throw Error('Worker attempted planner enrollment')}
+    catch(error){if(error.code!=='ENOENT')throw error}
+   }
+   await native.session.wait({sessionID:prepared.nativeSessionId});
+   const restored=await starter.restoreController(cfg.startId,signal);
+    if(restored.phase!=='active-admission-restored'||prompts!==1||providerRequests!==(cfg.workerCompaction?2:1)||stageCalls!==1)
+     throw Error('Canonical cold/replay duplicated launch or stage effect');
+    let successor;
+    if(cfg.successorPreparation){
+     const controller='ses_worker_preparation_controller',channel=await registry.contextChannel(controller,signal);
+     const currentAssignment=async()=>{
+      const rows=await sendContext(channel,'reads',contextJSON({formatVersion:2,projectId:cfg.projectId,operation:'list_work_records',
+       subject:{family:'assignments',taskId:payload.task.taskId,pageSize:32,cursor:null}}),signal);
+      const row=rows.data.items.find(r=>r.key.id===prepared.assignmentId);if(!row)throw Error('Original assignment missing');
+      const exact=await sendContext(channel,'reads',contextJSON({formatVersion:2,projectId:cfg.projectId,operation:'read_assignments',
+       subject:{key:row.key,generation:row.generation}}),signal);
+      return exact.data.payload;
+     };
+     const command=async(operation,payload)=>{
+      const result=await sendContext(channel,'commands',contextJSON({formatVersion:3,projectId:cfg.projectId,
+       requestKey:randomUUID(),operation,payload}),signal);
+      if(result.kind!=='settled'||result.outcome?.kind!=='success')throw Error(operation+': '+contextJSON(result));
+      return result;
+     };
+     const before=await registry.workerContext(prepared.nativeSessionId,signal),checkpoint=JSON.parse(before.checkpointReferenceJSON);
+     const originalContext=await native.session.context({sessionID:prepared.nativeSessionId});
+     await native.session.interrupt({sessionID:prepared.nativeSessionId,resume:false});await native.session.wait({sessionID:prepared.nativeSessionId});
+     let a=await currentAssignment();const stop=randomUUID(),correlation=randomUUID();
+     await command('request_native_transition',{assignmentId:prepared.assignmentId,expectedGeneration:a.generation,
+      intentId:stop,correlationId:correlation,transition:'stop',checkpoint,bodies:[]});
+     a=await currentAssignment();
+     await command('observe_native_transition',{assignmentId:prepared.assignmentId,expectedGeneration:a.generation,
+      intentId:stop,expectedIntentGeneration:0,outcome:'confirmed',observations:[{kind:'work',reference:a.binding}],bodies:[]});
+     a=await currentAssignment();const recovery={projectId:cfg.projectId,id:randomUUID()};
+     await command('record_recovery',{key:recovery,expectedGeneration:a.generation,
+      data:{assignment:{assignmentId:prepared.assignmentId,generation:0},decision:'bind-existing',
+       basis:[{kind:'work',reference:checkpoint}],isolatedResources:[],retainedClaims:a.requiredResources,remainingUncertainty:[]},bodies:[]});
+     a=await currentAssignment();
+     const recoveryReference=a.recovery;
+     if(recoveryReference?.family!=='recoveries'||recoveryReference.key.id!==recovery.id)throw Error('Exact recovery reference was not retained');
+     const intended={...a.intendedExecution,executionId:randomUUID(),nativeSessionId:'ses_installed_canonical_successor'};
+     const prepareIntent=randomUUID();
+     await command('rebind_assignment',{assignmentId:prepared.assignmentId,expectedGeneration:a.generation,task:a.task,
+      manifest:a.manifest,profile:a.profile,checkpoint,recovery:recoveryReference,intentId:prepareIntent,correlationId:randomUUID(),
+      bodies:[],intendedExecution:intended});
+     let predecessorCredentialHeld=false;
+     try{await registry.sourceIdentity(prepared.nativeSessionId,signal)}catch{predecessorCredentialHeld=true}
+     if(!predecessorCredentialHeld)throw Error('Predecessor credential survived canonical rebind');
+     const worktreesBefore=await native.worktree.list({projectID:project.id});
+     const passive=await workers.prepare(prepared.assignmentId,'1',signal),proof=await workers.proof(prepared.assignmentId,'1');
+     if(passive.directory!==path.join(cfg.worktreeParent,prepared.workspaceId))throw Error('Successor changed original workspace');
+     const credential=await registry.prepare(randomUUID(),randomUUID()),delegationId=randomUUID();
+     a=await currentAssignment();
+     const enrollment=contextJSON({formatVersion:3,projectId:cfg.projectId,requestKey:randomUUID(),operation:'register_delegation',payload:{
+      delegationId,binding:{controllerId:cfg.controllerId,projectId:cfg.projectId,principalId:credential.principalId,
+       initialCredentialId:credential.credentialId,taskId:a.task.taskId,assignmentId:prepared.assignmentId,executionId:intended.executionId,
+       executionGeneration:1,template:intended.template,subjectResults:[]},expectedAssignmentGeneration:a.generation,
+      verifierVersion:1,verifierDigest:credential.verifierDigest,knowledgeCapabilities:['READ']}});
+     const enrolled=await sendContext(await registry.preparationEnrollmentChannel(controller),'commands',enrollment,signal);
+     if(enrolled.outcome?.kind!=='success')throw Error('Successor enrollment: '+contextJSON(enrolled));
+     a=await currentAssignment();
+     await command('bind_assignment',{assignmentId:prepared.assignmentId,expectedGeneration:a.generation,intentId:prepareIntent,
+      expectedIntentGeneration:0,nativeHostId:cfg.hostId,nativeSessionId:passive.sessionID,workspaceId:a.workspaceId,
+      observations:[{kind:'artifact',artifact:JSON.parse(proof.snapshotJSON)}],bodies:[]});
+     a=await currentAssignment();
+     await registry.bind(passive.sessionID,credential.credentialId,passive.directory,
+      {assignmentId:prepared.assignmentId,executionGeneration:'1',bindingJSON:contextJSON(a.binding)});
+     const repeated=await workers.proof(prepared.assignmentId,'1');
+     if(contextJSON(repeated)!==contextJSON(proof))throw Error('Retained successor passive proof changed');
+     const context=await native.session.context({sessionID:passive.sessionID});
+     const inbox=await native.session.inbox.list({sessionID:passive.sessionID});
+     const worktrees=await native.worktree.list({projectID:project.id});
+     if(context.length||inbox.length||contextJSON(worktrees)!==contextJSON(worktreesBefore)||
+       worktrees.filter(w=>w.directory===passive.directory).length!==1||
+       contextJSON(await native.session.context({sessionID:prepared.nativeSessionId}))!==contextJSON(originalContext))
+      throw Error('Successor preparation repeated input or changed the predecessor history');
+     successor={successorPrepared:true,predecessorCredentialHeld,successorPreparationWorktreeCount:worktrees.filter(w=>w.directory===passive.directory).length,
+      successorPrompts:context.length,successorSessionId:passive.sessionID,executionGeneration:'1'};
+     if(cfg.successorHandoff){
+      let inheritedContextHeld=false;
+      try{await registry.workerContext(passive.sessionID,signal)}catch{inheritedContextHeld=true}
+      if(!inheritedContextHeld)throw Error('Inherited checkpoint was silently disclosed as successor context');
+      await fs.writeFile(root+'/successor-handoff-in-progress','Explicit fixture bootstrap; ordinary context remains held',{mode:0o600,flag:'wx'});
+      const started=await starter.runController(contextJSON({assignment:{family:'assignments',
+       key:{projectId:cfg.projectId,id:prepared.assignmentId},generation:a.generation},binding:a.binding}),randomUUID(),signal);
+      if(started.phase!=='active-admission-confirmed')throw Error('Successor initial preparation: '+contextJSON(started));
+      await native.session.wait({sessionID:passive.sessionID});
+      // Explicit controller-selected native input in this fixture, not automatic
+      // recursive disclosure or a model's assertion that old memory is applicable.
+      const handoffText=contextJSON({kind:'explicit-controller-selected-fixture-handoff',predecessor:checkpoint,
+       checkpoint:JSON.parse(before.checkpointJSON),plan:JSON.parse(before.planJSON),
+       memory:before.checkpointMemoryJSON===null?null:JSON.parse(before.checkpointMemoryJSON),
+       limits:'Mechanical fixture transfer only. Keep attributed statuses, completed stage and remaining work; no semantic extraction or acceptance claim.'});
+      const handoffID='msg_explicit_successor_handoff_fixture';
+      await ctx.session.synthetic({sessionID:passive.sessionID,id:handoffID,text:handoffText,
+       metadata:{kind:'controller-selected-handoff-fixture',executionGeneration:'1'},delivery:'steer',resume:true});
+      await native.session.wait({sessionID:passive.sessionID});
+      const entries=(await ctx.session.instructions.entry.list({sessionID:passive.sessionID}))
+       .filter(e=>e.key.startsWith('writhelm-')).map(e=>({key:e.key,value:e.value}))
+       .sort((x,y)=>x.key<y.key?-1:x.key>y.key?1:0);
+      const packet=contextJSON(entries),observed=await ctx.session.context({sessionID:passive.sessionID});
+      if(observed.filter(m=>m.id===handoffID).length!==1)throw Error('Explicit native handoff original missing');
+      const effectCtx={session:{context:i=>Effect.tryPromise(async()=>(await ctx.session.context(i))
+       .map(m=>Schema.decodeUnknownSync(SessionMessage.Info)(m))),
+       instructions:{entry:{list:i=>Effect.tryPromise(()=>ctx.session.instructions.entry.list(i))}}}};
+      const source=await Effect.runPromise(sources.capture(effectCtx,{sessionID:passive.sessionID,
+       model:{providerID:'stage-fixture',id:'no-call'},messages:observed.map(m=>({id:m.id}))},
+       contextJSON(payload.profile),'Explicit mechanical handoff fixture, not semantic extraction qualification',
+       'Exact controller-selected handoff from '+contextJSON(checkpoint),packet));
+      const worker=await registry.contextChannel(passive.sessionID,signal);
+      const publish=async(operation,payload)=>{
+       const result=await sendContext(worker,'commands',contextJSON({formatVersion:3,projectId:cfg.projectId,
+        requestKey:randomUUID(),operation,payload}),signal);
+       if(result.outcome?.kind!=='success')throw Error('Successor '+operation+': '+contextJSON(result));
+       return result.outcome.result;
+      };
+      const key=()=>({projectId:cfg.projectId,id:randomUUID(),revision:0}),assignment={assignmentId:prepared.assignmentId,generation:1};
+      const plan=key(),view=key(),memory=key(),cut={projectId:cfg.projectId,id:randomUUID()};
+      const previous=JSON.parse(before.checkpointJSON).payload;
+      await publish('update_plan',{key:plan,task:payload.task,expectedGeneration:null,steps:previous.planSteps,
+       reason:'Explicit controller-selected native handoff fixture; no new completion',previousCheckpoint:null,bodies:[],assignment});
+      await publish('record_loaded_view',{key:view,data:{task:payload.task,manifest:payload.manifest,assignment,
+       previous:null,additions:[],discoveredGaps:[]},bodies:[]});
+      const cutResult=await publish('record_source_cut',{key:cut,data:{task:payload.task,assignment,nativeHostId:cfg.hostId,
+       nativeSessionId:passive.sessionID,profile:payload.profile,sourceFormatVersion:1,
+       renderedRequestDigest:source.proof.renderedRequestDigest,packetDigest:source.proof.packetDigest,
+       retainedLocatorId:source.artifact.locatorId,nativeMessages:source.proof.nativeMessages,retainedFragments:[],pending:[]},bodies:[]});
+      const cutReference={family:'source-cuts',key:cut,digest:cutResult.digest};
+      const body=text=>({digest:createHash('sha256').update(text).digest('hex'),byteLength:Buffer.byteLength(text)});
+      const content=body(handoffText);
+      await publish('record_memory',{key:memory,data:{task:payload.task,assignment,previous:null,sourceCutId:cut.id,
+       entries:[{id:randomUUID(),status:'observed',content,sources:[{kind:'work',reference:cutReference}],
+        remainingObligationIds:before.obligationIds,uncertainty:'Explicit mechanical controller input; not semantic extraction or independent acceptance',
+        exactRequiredFragments:[]}],gaps:[],pending:[]},bodies:[{digest:content.digest,body:handoffText}]});
+      const reportText='Current generation handoff retained from exact native controller input; predecessor stage remains completed and next stage remains unfinished.';
+      const report=body(reportText);
+      a=await currentAssignment();
+      await publish('record_checkpoint',{key:{projectId:cfg.projectId,id:randomUUID()},expectedAssignmentGeneration:a.generation,
+       data:{...previous,assignment,loadedView:view,sourceCutId:cut.id,plan,planGeneration:0,memory,
+        report,handoff:'unfinished',retrospective:null,result:null,notification:null},
+       bodies:[{digest:report.digest,body:reportText}]});
+      const after=await registry.workerContext(passive.sessionID,signal),currentCheckpoint=JSON.parse(after.checkpointJSON);
+      if(after.executionGeneration!=='1'||currentCheckpoint.payload.assignment.generation!==1||
+       contextJSON(currentCheckpoint.payload.stageResults)!==contextJSON(previous.stageResults)||
+       currentCheckpoint.payload.handoff!=='unfinished'||after.checkpointReferenceJSON===before.checkpointReferenceJSON)
+       throw Error('Current-generation handoff changed progress or reused the predecessor checkpoint');
+      await fs.unlink(root+'/successor-handoff-in-progress');
+      const restored=await starter.restoreController(started.startId,signal);
+      if(restored.phase!=='active-admission-restored')throw Error('Current-generation initial original did not restore');
+      const remaining=JSON.parse((await registry.stageContext(passive.sessionID,signal)).stageJSON);
+      if(remaining.completedStageIds.length!==1)throw Error('Successor lost completed stage');
+      const normalPrompts=observed.filter(m=>m.type==='user'&&m.metadata?.executionGeneration==='1').length;
+      if(normalPrompts!==1||providerRequests!==1)throw Error('Successor handoff repeated input or dispatched before readiness');
+      Object.assign(successor,{inheritedContextHeld,currentGenerationContextRestored:true,completedStagePreserved:true,
+       explicitHandoffInputs:1,successorNormalPrompts:normalPrompts,currentCheckpoint:JSON.parse(after.checkpointReferenceJSON)});
+      if(cfg.successorStages){
+       await fs.writeFile(root+'/successor-stage-two-permitted','Explicit remaining-stage fixture',{mode:0o600,flag:'wx'});
+       await ctx.session.synthetic({sessionID:passive.sessionID,id:'msg_successor_remaining_stage_fixture',
+        text:'Continue only the remaining canonical stage. Prior completion is retained; review and acceptance remain outstanding.',
+        metadata:{kind:'explicit-remaining-stage-fixture',executionGeneration:'1'},delivery:'steer',resume:true});
+       const until=Date.now()+45000;let completed;
+       while(Date.now()<until){
+        try{completed=JSON.parse(await fs.readFile(root+'/worker-successor-stage-result.json','utf8'));break}
+        catch(error){if(error.code!=='ENOENT')throw error}
+        await new Promise(resolve=>setTimeout(resolve,100));
+       }
+       if(!completed)throw Error('Successor remaining stage did not reach canonical boundary');
+       await native.session.wait({sessionID:passive.sessionID});
+       const final=await registry.workerContext(passive.sessionID,signal);
+       if(JSON.parse(final.checkpointJSON).payload.stageResults.length!==2||providerRequests!==2||
+        (await fs.readFile(root+'/stage-count','utf8')).length!==2)throw Error('Successor repeated or lost a stage effect');
+       const result=JSON.parse(await fs.readFile(root+'/successor-result.json','utf8'));
+       Object.assign(successor,{successorStageEffects:1,currentCheckpoint:JSON.parse(final.checkpointReferenceJSON),successorResult:result,
+        successorResultOriginalReplayed:true});
+       if(cfg.successorCooperative){
+        await fs.writeFile(root+'/cooperative-in-progress','Exact fixture canonical pause/resume in progress',{mode:0o600,flag:'wx'});
+        await fs.writeFile(root+'/successor-ready-for-cooperative.json','{}',{mode:0o600,flag:'wx'});
+        const until=Date.now()+100000;let continuation,evidencePublished=false;
+        while(Date.now()<until){
+         try{throw Error(await fs.readFile(root+'/cooperative-failure.txt','utf8'))}
+         catch(error){if(error.code!=='ENOENT')throw error}
+         if(!evidencePublished){
+          try{
+           const raw=await fs.readFile(root+'/cooperative-evidence-command.json','utf8');
+           const evidenceChannel=await registry.contextChannel(passive.sessionID,signal);
+           const evidence=await sendContext(evidenceChannel,'commands',raw,signal);
+           await fs.writeFile(root+'/cooperative-evidence-result.json',contextJSON(evidence),{mode:0o600,flag:'wx'});
+           evidencePublished=true;
+          }catch(error){if(error.code!=='ENOENT')throw error}
+         }
+         try{continuation=JSON.parse(await fs.readFile(root+'/cooperative-complete.json','utf8'));break}
+         catch(error){if(error.code!=='ENOENT')throw error}
+         await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        if(!continuation)throw Error('Canonical successor cooperative engine did not finish');
+        await native.session.wait({sessionID:passive.sessionID});
+        const context=await native.session.context({sessionID:passive.sessionID});
+        const originals=context.filter(m=>m.id===continuation.nativeMessageId&&m.type==='synthetic'&&m.metadata?.executionGeneration==='1');
+        if(originals.length!==1||providerRequests!==2||(await fs.readFile(root+'/stage-count','utf8')).length!==2)
+         throw Error('Canonical cooperative continuation repeated an input, model request or stage effect');
+        await fs.unlink(root+'/cooperative-in-progress');
+        Object.assign(successor,{canonicalCooperativeResume:true,continuedNativeOriginalCount:originals.length,
+         continuationNativeMessageId:continuation.nativeMessageId});
+       }
+      }
+     }
+    }
+    await fs.writeFile(root+'/result.json',JSON.stringify({passiveAndBound:true,canonicalStages:true,assignmentId:prepared.assignmentId,
+    nativeSessionId:prepared.nativeSessionId,
+    wakes:prompts,providerRequests,stageCalls,completedStageIds:stage.completedStageIds,realNative:true,realCanonical:true,
+    productionRouting:Boolean(cfg.productionRouting),fixtureRelayCalls,
+    controllerEnrollmentAttempts:0,compacted:Boolean(compaction),coldContextRestored:Boolean(compaction),
+     compactionCheckpoint:compaction?.checkpoint,...successor}),{mode:0o600,flag:'wx'});
+   done=true;
+  }catch(e){if(e.code!=='ENOENT'){
+   await fs.writeFile(root+'/failure.json',JSON.stringify({error:String(e.stack??e)}),{mode:0o600});done=true;
+  }}finally{busy=false}
+ },100);
+ return async()=>{clearInterval(timer);await initial?.close();await transport?.close();trap.close()};
+ }};
+export default cfg.workerCompaction?nativePrimaryPlugin(primary,ctx=>
+ registerAutomaticWorkerContext(ctx,cfg.root,cfg.storeId,cfg.origin).pipe(Effect.orDie)):primary;
+`,{mode:0o600})
+  const env={PATH:"/usr/bin:/bin",HOME:root+"/home",XDG_CONFIG_HOME:root+"/config",XDG_DATA_HOME:root+"/data",
+    XDG_STATE_HOME:root+"/state",XDG_CACHE_HOME:root+"/cache",XDG_RUNTIME_DIR:root+"/runtime",OPENCODE_DB:root+"/data/native.db",OPENCODE_DESKTOP_TEST_ROOT:root}
+  for(const folder of ["home","config/opencode","data","state","cache","runtime"])await fs.mkdir(path.join(root,folder),{recursive:true,mode:0o700})
+  await fs.writeFile(root+"/config/opencode/opencode.json",JSON.stringify({plugins:[plugin],policies:primaryPolicyStatements,
+    compaction:{auto:true,background:false,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}}),{mode:0o600})
+  const socket=createServer();await new Promise<void>(resolve=>socket.listen(0,"127.0.0.1",resolve))
+  const port=(socket.address() as {port:number}).port;await new Promise<void>(resolve=>socket.close(()=>resolve()))
+  execFileSync(c.cli,["service","set","port",String(port)],{env,stdio:"pipe"})
+  const endpoint=await Service.ensure({file:root+"/state/opencode/service.json",version:"2.2.5",command:[c.cli,"serve","--service"],env})
+  try{
+    const native=OpenCode.make({baseUrl:endpoint.url,headers:{...Service.headers(endpoint),"x-opencode-directory":c.sourceRoot}})
+    await native.agent.list()
+    // The controller session must carry the governed pre-start permission set (the
+    // installFreshPrimaryPolicy canonical shape): controllerAdmission verifies the
+    // permissions tail equals primaryPermissionRules and never repairs it after start.
+    await native.session.create({id:"ses_worker_preparation_controller" as never,location:{directory:c.sourceRoot},
+      permissions:primaryPermissionRules.map(rule=>({...rule}))})
+    await fs.writeFile(root+"/go.json",JSON.stringify({origin:endpoint.url,headers:Service.headers(endpoint)}),{mode:0o600,flag:"wx"})
+    const until=Date.now()+(c.successorCooperative?270000:c.successorStages?180000:95000)
+    while(Date.now()<until){
+      try{throw Error(await fs.readFile(root+"/failure.json","utf8"))}catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e}
+      try{
+        const raw=await fs.readFile(root+"/result.json","utf8")
+        if(c.workerCompaction||c.successorHandoff){
+          const result=JSON.parse(raw),session=await native.session.get({sessionID:c.successorHandoff?result.successorSessionId:result.nativeSessionId})
+          const expectedCheckpoint=c.successorHandoff?result.currentCheckpoint:result.compactionCheckpoint
+          const promptCount=await fs.readFile(root+"/prompt-count","utf8"),stageCount=await fs.readFile(root+"/stage-count","utf8")
+          await fs.writeFile(root+"/host-cold-reopen.json",JSON.stringify({sessionID:session.id,checkpoint:expectedCheckpoint}),{mode:0o600,flag:"wx"})
+          await promisify(execFile)(c.cli,["service","stop"],{env})
+          const reopened=await Service.ensure({file:root+"/state/opencode/service.json",version:"2.2.5",command:[c.cli,"serve","--service"],env})
+          if(reopened.url!==endpoint.url)throw Error("Cold native host changed the bound origin")
+          const worker=OpenCode.make({baseUrl:reopened.url,headers:{...Service.headers(reopened),"x-opencode-directory":session.location.directory}})
+          await worker.agent.list()
+          const coldUntil=Date.now()+45000
+          let restored
+          while(Date.now()<coldUntil){
+            try{throw Error(await fs.readFile(root+"/failure.json","utf8"))}
+            catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}
+            try{restored=JSON.parse(await fs.readFile(root+"/worker-compaction-host-cold.json","utf8"));break}
+            catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}
+            await new Promise(resolve=>setTimeout(resolve,100))
+          }
+          if(!restored?.safeContextAccess||JSON.stringify(restored.checkpoint)!==JSON.stringify(expectedCheckpoint)||
+            await fs.readFile(root+"/prompt-count","utf8")!==promptCount||await fs.readFile(root+"/stage-count","utf8")!==stageCount)
+            throw Error("Full host cold recovery lost context or repeated the prompt/effect")
+          try{await fs.access(root+"/host-cold-model-attempts");throw Error("Full host cold recovery attempted a model request")}
+          catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error}
+          result.hostColdContextRestored=true
+          await fs.writeFile(root+"/host-cold-result.json",JSON.stringify(result),{mode:0o600,flag:"wx"})
+          process.stdout.write(JSON.stringify(result));return
+        }
+        process.stdout.write(raw);return
+      }catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e}
+      await new Promise(resolve=>setTimeout(resolve,100))
+    }
+    throw Error("Installed canonical stage journey timed out; inspect "+root)
+  }finally{await promisify(execFile)(c.cli,["service","stop"],{env})}
+}
+
 let input="";for await(const chunk of process.stdin){input+=chunk;assert.ok(Buffer.byteLength(input)<65536)}
 const cfg=JSON.parse(input),sessionID="ses_worker_preparation_controller",sessions=new Map<string,any>(),inventory:Array<{directory:string;strategy:string}>=[]
+if(cfg.installedStages){await installedCanonicalStages(cfg);process.exit(0)}
 let trees=0,receivers=0,lost=!cfg.canonicalStartupFault,wakes=0
 let nativeReadAction:undefined|(()=>Promise<unknown>)
 let startupFaultHits=0
@@ -522,7 +1322,7 @@ try{
     const selected=contextJSON({assignment:prepared.assignmentSelector,binding:prepared.binding})
     const call={...actual,id:Schema.decodeUnknownSync(Tool.CallID)("call_initial_start")}
     const started=cfg.planned?await starter.runController(selected,cfg.startId,signal):await starter.run(selected,call)
-     assert.equal(started.phase,"active-admission-confirmed");assert.equal(started.completionAsserted,false)
+     assert.equal(started.phase,"active-admission-confirmed","initial start outcome: "+JSON.stringify((started as {outcome?:unknown}).outcome));assert.equal(started.completionAsserted,false)
      if(process.env.WRITHELM_TEST_REAL_HOOKS==="1")await new Promise<never>(()=>{})
     await boundary;assert.equal(contextEvent.options.maxTokens,64);assert.equal(contextEvent.options.effort,"bounded")
     const restored=cfg.planned?await starter.restoreController(cfg.startId,signal):await starter.run(selected,call,started.startId)

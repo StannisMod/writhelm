@@ -11,6 +11,7 @@ import {LinuxGitWitness} from "../src/linux-git-witness.js"
 import {boundedWorkChannel,boundedPlanningKnowledgeChannel,boundedDispatchPlanChannel,LinuxWorkRequestCustody} from "../src/connected-tools.js"
 import {contextJSON} from "../src/native-context-codec.js"
 import {exactJSON} from "../src/strict-json.js"
+import {execFileSync} from "node:child_process"
 
 let input=""
 for await(const chunk of process.stdin)input+=chunk
@@ -23,6 +24,11 @@ const native:any={session:{get:async()=>({id:c.sessionID,location:{directory:c.w
   model:{list:async()=>({data:[inventory]}),default:async()=>({data:inventory})},
   config:{get:async()=>[{type:"document",info:{compaction:{auto:true,keep:{tokens:2048},buffer:1024},experimental:{background_compaction:false}}}]}}
 const gitPath=await fs.realpath("/usr/bin/git")
+// This fixture explicitly prepares a Git project; enrollment must not initialize
+// arbitrary documentation folders as a side effect.
+for(const args of [["init"],["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","Fixture base"]]){
+  execFileSync(gitPath,args,{cwd:c.work,env:{...process.env,GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null"}})
+}
 const git=new LinuxGitWitness({path:gitPath,sha256:createHash("sha256").update(await fs.readFile(gitPath)).digest("hex")})
 const work=boundedWorkChannel(c.projectId,"controller",c.origin,c.token,4*1024*1024,requests,"synthetic-chat:"+c.sessionID)
 const knowledge=boundedPlanningKnowledgeChannel(c.projectId,c.origin,c.token,requests,"synthetic-knowledge:"+c.sessionID)
@@ -69,7 +75,7 @@ assert.equal(task.launchAuthorized,false)
 const readRecord=async(operation:string,key:any,digest:string)=>{
   const reply=exactJSON(await work.send("reads",contextJSON({formatVersion:2,projectId:c.projectId,operation,
     subject:{key,digest}}),signal),()=>{throw Error("invalid exact work read")})
-  assert.equal(reply.kind,"read")
+  assert.equal(reply.kind,"read","work read failed: "+JSON.stringify(reply))
   return reply.data
 }
 const canonical=await readRecord("read_task_revisions",task.task,task.taskReference.digest)
@@ -79,7 +85,19 @@ const create=JSON.parse((await custody.read("preparation-command",preparationIde
 const verification=create.payload.newVerificationPlan
 const referenceDigest=createHash("sha256").update(contextJSON({formatVersion:1,family:"verification-plans",
   key:verification.key,payload:verification.data})).digest("hex")
-const canonicalPlan=await readRecord("read_verification_plans",verification.key,referenceDigest)
+const canonicalPlan=await readRecord("read_verification_plans",verification.key,referenceDigest).catch(async e=>{
+  const page=exactJSON(await work.send("reads",contextJSON({formatVersion:2,projectId:c.projectId,operation:"list_work_records",
+    subject:{family:"verification-plans",taskId:null,cursor:null,pageSize:32}}),signal),()=>{throw Error("invalid service reply")})
+  const server=[]
+  for(const item of page.data.items){
+    const rec=exactJSON(await work.send("reads",contextJSON({formatVersion:2,projectId:c.projectId,operation:"read_verification_plans",
+      subject:{key:item.key,digest:item.digest}}),signal),()=>{throw Error("invalid server read")})
+    server.push({key:item.key,serverDigest:item.digest,payload:rec.data?.payload})
+  }
+  const err=new Error("VERIFICATION-PLAN MISMATCH DIAGNOSTIC "+JSON.stringify({clientKey:verification.key,
+    clientDigest:referenceDigest,clientPayload:verification.data,server}))
+  err.cause=e;throw err
+})
 assert.deepEqual(canonicalPlan.payload.gates.map((g:any)=>g.boundary),["pure","native","native"])
 assert.ok(canonicalPlan.payload.gates.at(-1).reason.includes("baseline/unchanged"))
 assert.ok(canonicalPlan.payload.reason.includes("Planner: reconcile"))

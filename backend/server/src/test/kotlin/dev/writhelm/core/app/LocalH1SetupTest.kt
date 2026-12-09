@@ -118,10 +118,16 @@ class LocalH1SetupTest {
             }
             val controller=broker.session(session)
             assertTrue(instance.app.coordinationCapture(controller.token,controller.projectId).work.records.isEmpty())
-            val prototype=revision(91001)
+            // P45 preparation-driver contract: clause-only source closure. The approval references
+            // clauses only, so the structure partition covers the whole content with clauses and the
+            // packet needs no context fragment (mirrors the adapter-side preparation fixture).
+            val closureText="X0\nY0\n"; val closureFirst="X0\n".toByteArray().size
             val revision=dev.writhelm.core.knowledge.DocumentRevision(
                 dev.writhelm.core.knowledge.RevisionKey(dev.writhelm.core.knowledge.DocumentKey(controller.projectId,java.util.UUID.randomUUID()),
-                    java.util.UUID.randomUUID()),prototype.content,prototype.structure)
+                    java.util.UUID.randomUUID()),dev.writhelm.core.knowledge.Utf8Content.fromText(closureText),
+                dev.writhelm.core.knowledge.StructureIndex(listOf(
+                    dev.writhelm.core.knowledge.ClauseSpan(dev.writhelm.core.knowledge.ClauseId("X"),dev.writhelm.core.knowledge.ByteSpan(0,closureFirst)),
+                    dev.writhelm.core.knowledge.ClauseSpan(dev.writhelm.core.knowledge.ClauseId("Y"),dev.writhelm.core.knowledge.ByteSpan(closureFirst,closureText.toByteArray().size))),emptyList()))
             fun publish(payload:CommandPayload,token:String=controller.token) {
                 val r=assertIs<dev.writhelm.core.store.CommandResult.Settled>(instance.app.execute(token,
                     CommandCodec().encode(CoreCommand(java.util.UUID.randomUUID(),controller.projectId,payload))))
@@ -129,7 +135,7 @@ class LocalH1SetupTest {
             }
             publish(CommandPayload.Propose(revision))
             val packet=packet(listOf(dev.writhelm.core.workflow.ReviewItem(java.util.UUID.randomUUID(),revision.x()),
-                dev.writhelm.core.workflow.ReviewItem(java.util.UUID.randomUUID(),revision.contextReference())),listOf(revision.contextReference()))
+                dev.writhelm.core.workflow.ReviewItem(java.util.UUID.randomUUID(),revision.y())),emptyList())
             val request=java.util.UUID.randomUUID()
             publish(CommandPayload.Request(request,packet))
             val requestDigest=dev.writhelm.core.workflow.ApprovalRequest(request,controller.projectId,controller.principalId,packet,
@@ -145,12 +151,17 @@ class LocalH1SetupTest {
                 child.outputStream.use {it.write(StrictJson.encode(obj("root" to str(privateRoot.resolve("controller").toString()),
                     "work" to str(work.toString()),"worktreeParent" to str(parent.toString()),"sessionID" to str(session),
                     "storeId" to uuid(instance.storeId),"projectId" to uuid(controller.projectId),"controllerId" to uuid(controller.controllerId),"repositoryId" to uuid(java.util.UUID.randomUUID()),
-                    "requestId" to uuid(request),"origin" to str(origin),"token" to str(controller.token))))}
+                    "requestId" to uuid(request),"clauseIds" to JArray(listOf(str("X"),str("Y"))),
+                    "origin" to str(origin),"token" to str(controller.token))))}
                 assertTrue(child.waitFor(60,TimeUnit.SECONDS),"Preparation driver timed out: $root")
                 assertEquals(0,child.exitValue(),Files.readString(output))
                 val state=instance.app.coordinationCapture(controller.token,controller.projectId).work
+                // P45-hardened driver contract: draft + hardened task + one replayed retained
+                // historical (legacy) task = 3 task revisions; each executable task pins its own
+                // input manifest and verification plan and owns one head.
                 for(family in listOf(WorkFamily.PROFILES,WorkFamily.TASK_REVISIONS,WorkFamily.TASK_HEADS,WorkFamily.INPUT_MANIFESTS,WorkFamily.VERIFICATION_PLANS))
-                    assertEquals(if(family==WorkFamily.TASK_REVISIONS)2 else 1,state.records.values.count {it.identity.family==family},family.tag)
+                    assertEquals(when(family) {WorkFamily.PROFILES->1;WorkFamily.TASK_REVISIONS->3;else->2},
+                        state.records.values.count {it.identity.family==family},family.tag)
                 assertTrue(state.records.values.none {it.identity.family==WorkFamily.ASSIGNMENTS},"Preparation never dispatches")
                 assertEquals(1,state.records.values.count {it.identity.family==WorkFamily.DISPATCH_PLANS})
             } finally {server.stop(0,5000);runBlocking {http.mcp.close()}}
@@ -267,17 +278,22 @@ class LocalH1SetupTest {
             "subject" to obj("family" to str("task-heads"),"taskId" to JNull,"pageSize" to num(32),"cursor" to JNull))))
         assertTrue(listing is dev.writhelm.core.work.WorkRead.Listing)
     }
-    @Test fun launcherPreDiscoveryPreparationIsIdempotentAndPreservesUserBytesAndUnsafeGit() {
+    @Test fun launcherDiscoveryDoesNotInitializeGitAndPreservesUserBytesAndUnsafeGit() {
         val root=Files.createTempDirectory("writhelm-launch-preparation-")
         val workspace=Files.createDirectory(root.resolve("project"));val client=root.resolve("client")
         val git=Path.of("/usr/bin/git").toRealPath();val pin=Digest.of(Files.readAllBytes(git))
         Files.writeString(workspace.resolve("owner.txt"),"do not stage or commit\n")
         assertEquals(workspace,dev.writhelm.service.prepareAutomaticClientProject(workspace,client,git,pin))
-        val head=Files.readAllBytes(workspace.resolve(".git/refs/heads/main"))
+        assertFalse(Files.exists(workspace.resolve(".git")))
         assertEquals(workspace,dev.writhelm.service.prepareAutomaticClientProject(workspace,client,git,pin))
-        assertContentEquals(head,Files.readAllBytes(workspace.resolve(".git/refs/heads/main")))
+        assertFalse(Files.exists(workspace.resolve(".git")))
         assertEquals("do not stage or commit\n",Files.readString(workspace.resolve("owner.txt")))
         assertFalse(Files.exists(workspace.resolve(".git/index")),"User files must not be staged")
+        val controllerRoot=client.resolve("controller")
+        dev.writhelm.service.AutomaticPassiveDeployment(root.resolve("worktrees"),client,git,pin)
+            .provision(java.util.UUID.randomUUID(),java.util.UUID.randomUUID(),workspace,controllerRoot)
+        assertNotNull(dev.writhelm.service.PassiveRuntimeLayout.read(controllerRoot))
+        assertFalse(Files.exists(workspace.resolve(".git")),"Passive metadata must not initialize source Git")
         val inside=Files.createDirectories(client.resolve("project"))
         assertFails {dev.writhelm.service.prepareAutomaticClientProject(inside,client,git,pin)}
         assertFalse(Files.exists(inside.resolve(".git")))
@@ -323,6 +339,15 @@ class LocalH1SetupTest {
             observations.trustedFallback=installed?.trustedFacts
             try {
             val git=Path.of("/usr/bin/git").toRealPath()
+            // This composition fixture needs a retained Git base. Import-aware
+            // production enrollment deliberately does not initialize user Git;
+            // create the test-owned empty base explicitly instead.
+            for(args in listOf(listOf("init","--quiet"),listOf("-c","user.name=Composition fixture",
+                "-c","user.email=fixture@invalid","commit","--allow-empty","--quiet","-m","Test-owned composition base"))) {
+                val child=ProcessBuilder(listOf(git.toString(),"-C",workspace.toString())+args).redirectErrorStream(true).start()
+                val output=child.inputStream.readAllBytes().decodeToString()
+                assertTrue(child.waitFor(10,TimeUnit.SECONDS));assertEquals(0,child.exitValue(),output)
+            }
             val broker=installed?.broker ?: LinuxTestClientEnrollment(instance.app,root.resolve("private/enrollment"),instance.storeId,
                 instance.anchorProjectId,instance.ownerToken,LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git)))) {session->
                 // Native-session observation is explicitly synthetic in this harness unit test;
@@ -769,24 +794,31 @@ class LocalH1SetupTest {
                     WorkKey.Id(enrolled.projectId,java.util.UUID.randomUUID()),CRecordRetrospectiveData(remediation.first,author.subject,null,"no-significant-new-findings",emptyList()),emptyList()))),author.token))
                 fixtureFacts=fixtureFacts.copy(retainedSnapshots=fixtureFacts.retainedSnapshots+amended,
                     submittedDiffs=fixtureFacts.submittedDiffs+WorkSubmittedDiff(remediation.first,listOf(amended),WorkBodyReference(changes.digest,changes.sizeBytes)))
-                val amendedResult=assertNotNull(publish(WorkCommand(java.util.UUID.randomUUID(),enrolled.projectId,CSubmitResultOperation(CSubmitResult(
+                val amendedSubmit=WorkCommand(java.util.UUID.randomUUID(),enrolled.projectId,CSubmitResultOperation(CSubmitResult(
                     WorkKey.Id(enrolled.projectId,java.util.UUID.randomUUID()),CSubmitResultData(remediation.first,author.subject,remediation.second,listOf(amended),
-                        WorkBodyReference(changes.digest,changes.sizeBytes),listOf(criterion.id),emptyList(),retro,emptyList()),listOf(CSubmitResultBodiesItem(changes.digest,changes.text()))))),author.token))
+                        WorkBodyReference(changes.digest,changes.sizeBytes),listOf(criterion.id),emptyList(),retro,emptyList()),listOf(CSubmitResultBodiesItem(changes.digest,changes.text())))))
+                val amendedResult=assertNotNull(publish(amendedSubmit,author.token))
                 val plan=DispatchPlanCandidate(enrolled.projectId,java.util.UUID.randomUUID(),enrolled.controllerId,listOf(DispatchPlanEntry(remediation.first,
                     remediation.second,profileKey,listOf(WorkKey.Resource(enrolled.projectId,java.util.UUID.randomUUID())),java.util.UUID.randomUUID(),java.util.UUID.randomUUID())),candidatePlan.candidateChecks)
                 assertIs<dev.writhelm.core.store.LogicalOutcome.Success>(assertIs<dev.writhelm.core.store.CommandResult.Settled>(instance.app.execute(enrolled.token,
                     DispatchPlanCommandCodec().encode(DispatchPlanCommand(java.util.UUID.randomUUID(),plan)))).receipt.outcome)
                 val current=instance.app.coordinationCapture(enrolled.token,enrolled.projectId)
                 val amendedPlan=current.work.reference(WorkFamily.DISPATCH_PLANS,WorkKey.Id(enrolled.projectId,plan.planId))
-                val oldProbe=WorkCommand((resultRef.identity.key as WorkKey.Id).id,enrolled.projectId,CCreateTaskRevisionOperation(CCreateTaskRevision(
-                    taskKey,current.work.task(taskKey),null,emptyList())))
+                // P45 composed-inputs alignment: candidate assembly observes the exact published
+                // result through a read-only result-replay probe; a task-creation probe cannot
+                // establish retention/diff facts for it (mirrors the default-path projectionProbe).
+                val oldProbe=submit.copy(requestKey=(resultRef.identity.key as WorkKey.Id).id,
+                    operation=(submit.operation as CSubmitResultOperation).let {
+                        CSubmitResultOperation(it.value.copy(bodies=emptyList())) })
                 observations.arm(CompositionSyntheticFacts.Scope(instance.storeId,enrolled.projectId,enrolled.controllerId,current.basis),oldProbe,fixtureFacts,fixtureProfiles)
                 val oldCheckRecord=(StrictJson.decode(Files.readAllBytes(area.resolve("native/candidate-test-result-${Digest.of(assessed.checks.single().runId.toString().toByteArray()).hex}.json"))) as JObject).entries
                 val oldPermit=assertFailsWith<WorkFault> {instance.app.nativeCandidateTestPermit(enrolled.token,enrolled.projectId,enrolled.controllerId,intended.nativeHostId,
                     assessed.assemblyJSON,amendedPlan,oldCheckRecord.getValue("original").string())}
-                assertEquals(WorkProblem.BLOCKED_INPUT,oldPermit.problem,"Service admission must reject old result/check evidence for amended plan")
-                val probe=WorkCommand((amendedResult.identity.key as WorkKey.Id).id,enrolled.projectId,CCreateTaskRevisionOperation(CCreateTaskRevision(
-                    remediation.first,current.work.task(remediation.first),null,emptyList())))
+                assertEquals(WorkProblem.BLOCKED_INPUT,oldPermit.problem,"Service admission must reject old result/check evidence for amended plan; actual refusal at: "+
+                    oldPermit.stackTrace.take(14).joinToString(" | "))
+                val probe=amendedSubmit.copy(requestKey=(amendedResult.identity.key as WorkKey.Id).id,
+                    operation=(amendedSubmit.operation as CSubmitResultOperation).let {
+                        CSubmitResultOperation(it.value.copy(bodies=emptyList())) })
                 observations.arm(CompositionSyntheticFacts.Scope(instance.storeId,enrolled.projectId,enrolled.controllerId,current.basis),probe,fixtureFacts,fixtureProfiles)
                 val activated=(client.invoke(controllerSession,"writhelm_activate_candidate",obj("planRefJSON" to str(WorkIdentityCodec().encodeReference(amendedPlan).decodeToString()))) as JObject).entries
                 val profile=(activated.getValue("profile") as JObject).entries
@@ -1431,8 +1463,13 @@ class LocalH1SetupTest {
             val isolated=broker.session("ses_other_project")
             assertNotEquals(enrolled.projectId,different.projectId);assertNotEquals(first.controllerId,isolated.controllerId)
             moved=true;assertFailsWith<IllegalArgumentException> {broker.session("ses_new_one")};moved=false
-            assertEquals(listOf(".git"),Files.list(workspace).use { paths ->paths.map { it.fileName.toString() }.toList() }) // no secret/config files in work area
-            assertEquals(enrolled.projectId,broker.project(Files.createDirectory(workspace.resolve("nested"))).projectId)
+            assertTrue(Files.list(workspace).use {paths->paths.findAny().isEmpty},
+                "Enrollment must create neither source Git nor secret/config files in the user area")
+            val nested=Files.createDirectory(workspace.resolve("nested"))
+            val nestedProject=broker.project(nested)
+            assertNotEquals(enrolled.projectId,nestedProject.projectId,
+                "Without a Git root, explicitly selected distinct documentation roots must not be merged by ancestry")
+            assertEquals(nestedProject.projectId,broker.project(nested).projectId)
             val pool=java.util.concurrent.Executors.newFixedThreadPool(2)
             try {
                 val parallel=(1..2).map { pool.submit<java.util.UUID> {

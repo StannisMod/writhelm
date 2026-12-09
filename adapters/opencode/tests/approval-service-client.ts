@@ -7,6 +7,7 @@ import { createRoot } from "solid-js"
 import * as solid from "solid-js"
 import * as effect from "effect"
 import * as sdk from "@opencode/plugin/gui"
+import * as rpc from "@opencode/plugin/rpc"
 import { createRequire } from "node:module"
 import { runInNewContext } from "node:vm"
 import { readFileSync } from "node:fs"
@@ -28,6 +29,7 @@ import { ModelReads } from "../src/model-read.js"
 import {ReviewDisplayCustody} from "../src/review-display-custody.js"
 import {PlannerIncidents} from "../src/planner-incidents.js"
 import {approvalReference} from "../src/link.js"
+import {primaryPermissionRules} from "../src/primary-policy.js"
 
 let text="";for await(const chunk of process.stdin)text+=chunk
 const input=JSON.parse(text) as {root:string;work:string;sessionID:string;controllerId:string;projectId:string;requestId:string;
@@ -46,7 +48,10 @@ const channel={...boundedPlanningKnowledgeChannel(input.projectId,profile.origin
   new LinuxWorkRequestCustody(path.join(input.root,"approval-tool-requests"),[input.work]),input.sessionID),
   readBinding:contextJSON({storeId:profile.storeId,projectId:input.projectId,controllerId:input.controllerId,sessionID:input.sessionID,principalId:profile.agent.principalId,
     scope:"controller",delegationId:null,assignmentId:null,executionGeneration:null,bindingJSON:null})}
-let permissions:any[]=[]
+// Session permission invariant: this synthetic session models a W3-created governed
+// session, so its pre-start permission set already carries the governed deny rules;
+// the P2-v3 enrollment gate in native-primary refuses sessions without them.
+let permissions:any[]=primaryPermissionRules.map(rule=>({...rule}))
 const ctx={app:{version:"2.2.5"},location:{directory:input.work},session:{
   get:async()=>({id:input.sessionID,location:{directory:input.work},permissions}),context:async()=>[],
   update:async(value:any)=>{permissions=value.permissions},hook:async()=>({dispose:async()=>{}})},
@@ -90,7 +95,7 @@ try{
   const sandbox:any={console,process,Buffer,URL,TextDecoder,TextEncoder,document,window,setTimeout,clearTimeout,setInterval,clearInterval,
     AbortSignal,AbortController,fetch,performance,module:{exports:{}},exports:{}}
   sandbox.exports=sandbox.module.exports
-  sandbox.require=(id:string)=>id==="@opencode/plugin/gui"?sdk:id==="solid-js"?solid:id==="effect"?effect:
+  sandbox.require=(id:string)=>id==="@opencode/plugin/gui"?sdk:id==="@opencode/plugin/rpc"?rpc:id==="solid-js"?solid:id==="effect"?effect:
     id==="electron"?{dialog:{}}:require(id)
   runInNewContext(readFileSync(new URL("../../dist/gui-experimental.cjs",import.meta.url),"utf8"),sandbox)
   const definition=sandbox.module.exports.default??sandbox.module.exports

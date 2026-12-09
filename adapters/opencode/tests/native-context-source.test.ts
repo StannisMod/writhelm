@@ -19,6 +19,15 @@ import { NativeRuntimeClient } from "../src/native-runtime-client.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { LinuxWorkRequestCustody } from "../src/connected-tools.js"
 import { NativeWorkerRestoration } from "../src/native-worker-restoration.js"
+import { NativeWorkerCheckpoints } from "../src/native-worker-checkpoint.js"
+import { NativeWorkerCompaction } from "../src/native-worker-compaction.js"
+import { NativeControllerContinuations } from "../src/native-controller-continuation.js"
+import { NativeControllerRestoration } from "../src/native-controller-restoration.js"
+import { NativeControllerCompaction } from "../src/native-controller-compaction.js"
+import { exactJSON } from "../src/strict-json.js"
+import {registerNativeContextDispatcher} from "../src/native-context-dispatch.js"
+import {nativeContextAdmission} from "../src/native-context-reference.js"
+import type {NativeContextRuntime} from "../src/native-runtime.js"
 
 test("two-subject reconnect scopes missing source proof and unfamiliar notice across two custody recoveries",async()=>{
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
@@ -119,11 +128,308 @@ test("two-subject reconnect scopes missing source proof and unfamiliar notice ac
   }finally{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()))}
 })
 
-test("MOCK worker recovery returns current safe access, not the pre-read authority snapshot",async()=>{
+test("REAL custody staged context publisher preserves exact prefix across cold retry; service is MOCK",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"stage-context-publisher-"))
+  const root=path.join(area,"custody"),work=path.join(area,"work")
+  await fs.mkdir(work)
+  const custody=new LinuxNativeCustody(root,[work]);await custody.initialize()
+  const id="00000000-0000-0000-0000-000000000001",sessionID="ses_staged_context"
+  const stageResults=[{stageId:id,result:"Completed producer stage, not acceptance",
+    selfCheck:[{criterion:0,outcome:"passed",report:"Compared exact output",evidence:[]}],
+    remainingProblems:["Independent review pending"],commits:[]}]
+  const initial={key:{projectId:id,id},payload:{handoff:"unfinished",stageResults,artifacts:[],pending:[]}}
+  const frame={bindingJSON:"exact-binding",taskJSON:contextJSON({projectId:id,taskId:id,revision:0}),
+    profileJSON:contextJSON({projectId:id,profileId:id,revision:0}),manifestJSON:"{}",
+    packet:"exact mandatory instructions",assignmentId:id,executionGeneration:"0",recordGeneration:"4",
+    planJSON:contextJSON({key:{projectId:id,id,revision:0},payload:{generation:0,steps:[]}}),
+    loadedViewJSON:contextJSON({key:{projectId:id,id,revision:0}}),memoryJSON:null,
+    checkpointJSON:contextJSON(initial),obligationIds:[],reusableBodies:[]}
+  const source={scope:{scope:"assignment",sessionID,projectId:id,hostId:id,bindingJSON:frame.bindingJSON},
+    profileJSON:frame.profileJSON,packet:frame.packet,locatorId:id,pendingNativeMessages:[]}
+  const proof={renderedRequestDigest:"a".repeat(64),packetDigest:"b".repeat(64),nativeMessages:[]}
+  const sources={read:async()=>source,proof:async()=>proof}
+  const posted=new Map<string,string>(),records=new Map<string,unknown>()
+  let loseCheckpointReply=true,uniqueEffects=0
+  const channel={projectID:id,send:async(route:string,raw:string)=>{
+    const command=exactJSON(raw,()=>{throw Error("invalid JSON")})
+    if(route==="commands"){
+      const previous=posted.get(command.requestKey)
+      if(previous!==undefined)assert.equal(previous,raw,"Retry must preserve command bytes")
+      else{
+        posted.set(command.requestKey,raw);uniqueEffects++
+        const family={record_source_cut:"source-cuts",record_memory:"memory",record_checkpoint:"checkpoints"}[command.operation as string]
+        assert.ok(family)
+        const record={formatVersion:1,family,key:command.payload.key,payload:command.payload.data}
+        records.set(contextJSON(command.payload.key),record)
+         if(command.operation==="record_checkpoint"){
+          assert.equal(contextJSON(command.payload.data.stageResults),contextJSON(stageResults))
+           frame.checkpointJSON=contextJSON(record)
+           Object.assign(frame,{checkpointReferenceJSON:contextJSON({family:"checkpoints",key:command.payload.key,
+             digest:createHash("sha256").update(contextJSON(record)).digest("hex")})})
+        }
+      }
+      if(command.operation==="record_checkpoint"&&loseCheckpointReply)throw Error("MOCK lost committed reply")
+      return contextJSON({kind:"settled",identity:{requestKey:command.requestKey,projectId:id},
+        outcome:{kind:"success",operation:command.operation}})
+    }
+    return contextJSON({kind:"read",data:records.get(contextJSON(command.subject.key))})
+  }}
+  const registry={workerContext:async()=>frame,contextChannel:async()=>channel}
+  const publisher=new NativeWorkerCheckpoints(registry as never,sources as never,custody)
+  const attempt=await publisher.prepare(sessionID,{source,proof,gaps:[],entries:[],pending:[],sourceDigest:"c".repeat(64)} as never)
+  const retained=await custody.read("context-attempt",attempt);assert.ok(retained)
+  await assert.rejects(publisher.publish(sessionID,attempt,new AbortController().signal))
+  assert.equal(uniqueEffects,3)
+  loseCheckpointReply=false
+  const coldCustody=new LinuxNativeCustody(root,[work]);await coldCustody.initialize()
+  const cold=new NativeWorkerCheckpoints(registry as never,sources as never,coldCustody)
+  const confirmed=await cold.publish(sessionID,attempt,new AbortController().signal)
+  const replayed=await cold.publish(sessionID,attempt,new AbortController().signal)
+  assert.equal(contextJSON(confirmed.checkpoint),contextJSON(replayed.checkpoint))
+  assert.equal(uniqueEffects,3)
+  assert.equal(await coldCustody.read("context-attempt",attempt),retained)
+  assert.equal(contextJSON(exactJSON(confirmed.frame.checkpointJSON,()=>{throw Error("invalid")}).payload.stageResults),
+    contextJSON(stageResults))
+  // Exercise the real foreground coordinator too. Generation below is a pure
+  // deterministic fixture: no provider, SDK server or live model is contacted.
+  const profile={profileJSON:frame.profileJSON,model:{providerID:"MOCK",id:"no-call"},
+    baseURL:null,routeID:"fixture",effortOptionKey:"effort",nativeOptions:{maxTokens:64,effort:"bounded"}}
+  Object.assign(frame,{nativeReady:true,finishedHandoff:false,profileRecordJSON:contextJSON({
+    family:"profiles",key:exactJSON(frame.profileJSON,()=>{throw Error("invalid")}),
+    payload:{route:profile.routeID,effort:"bounded",model:{providerId:"MOCK",modelId:"no-call"},
+      outputReserveTokens:64,compactionReserveTokens:64}})})
+  Object.assign(source,{system:"Exact extraction instructions",prompt:"Deterministic extraction request",nativeMessages:[]})
+  let unchanged=true,modelCalls=0
+  Object.assign(sources,{scopeKind:()=>"assignment",currentScope:async()=>source.scope,
+    capture:()=>Effect.succeed({artifact:source,digest:"c".repeat(64),proof}),
+    unchanged:()=>Effect.succeed(unchanged)})
+  Object.assign(registry,{scopeKind:()=>"assignment"})
+  const callbacks=new Map<string,Array<(event:any)=>Effect.Effect<void,unknown>>>()
+   const hook=(name:string,callback:any)=>Effect.acquireRelease(Effect.sync(()=>{
+     callbacks.set(name,[...(callbacks.get(name)??[]),callback])
+     return {dispose:Effect.sync(()=>callbacks.set(name,(callbacks.get(name)??[]).filter(c=>c!==callback)))}
+   }),registration=>registration.dispose)
+  const ctx={app:{version:"2.2.5"},tool:{hook},session:{hook,
+    generate:({sessionID,prompt}:any)=>Effect.gen(function*(){
+      modelCalls++
+      const generated={sessionID,model:profile.model,messages:[Message.user(prompt)],system:[],tools:{},options:{}}
+      for(const callback of callbacks.get("generate")??[])yield* callback(generated)
+      for(const callback of callbacks.get("model.request")??[])
+        yield* callback({sessionID,model:profile.model,kind:"generate",baseURL:null})
+      return {text:contextJSON({formatVersion:1,entries:[],gaps:[],pending:[]})}
+    })}}
+  const coordinator=new NativeWorkerCompaction(ctx as never,registry as never,sources as never,coldCustody,profile)
+  await Effect.runPromise(Effect.scoped(Effect.gen(function*(){
+    yield* coordinator.register(false)
+    const event={sessionID,model:profile.model} as SessionCompaction
+    yield* coordinator.compact(event)
+    assert.ok(event.result)
+    assert.equal(contextJSON(exactJSON(frame.checkpointJSON,()=>{throw Error("invalid")}).payload.stageResults),
+      contextJSON(stageResults))
+    assert.equal(JSON.parse(event.result.summary).kind,"writhelm-unfinished-context")
+    assert.equal(JSON.parse(event.result.summary).task.taskId,id)
+    unchanged=false
+    const late={sessionID,model:profile.model} as SessionCompaction
+    const rejected=yield* Effect.exit(coordinator.compact(late))
+    assert.equal(rejected._tag,"Failure")
+    assert.equal(late.result,undefined,"Late native inputs must prevent context replacement")
+  })))
+   assert.equal(modelCalls,2,"Only two deterministic extraction fixture invocations")
+   unchanged=true
+   Object.assign(registry,{inspect:async()=>({scope:"assignment",hostId:id,workRoot:work}),
+     sourceIdentity:async()=>({scope:"assignment"})})
+   Object.assign(ctx.session,{get:()=>Effect.succeed({location:{directory:work}}),context:()=>Effect.succeed([])})
+   let workFresh=true
+   const runtime={hostId:id,registry,sources,custody:coldCustody,checkContextPolicy:async()=>{},
+     deployment:{read:async()=>contextJSON({formatVersion:1,profileKeyJSON:profile.profileJSON,model:profile.model,
+       baseURL:profile.baseURL,routeID:profile.routeID,effortOptionKey:profile.effortOptionKey,nativeOptions:profile.nativeOptions})},
+     admitTool:async()=>{if(!workFresh)throw Error("MOCK stale work packet")}} as unknown as NativeContextRuntime
+   let current=runtime
+   const config={root,hostId:id,workRoot:work}
+   await Effect.runPromise(Effect.scoped(Effect.gen(function*(){
+     yield* registerNativeContextDispatcher(ctx as never,config,()=>current)
+     const admission=nativeContextAdmission(root,id,work)
+     const request={sessionID,model:{...profile.model,variant:"default"},kind:"compaction"} as unknown as Parameters<typeof admission.request>[0]
+     yield* Effect.promise(()=>assert.rejects(admission.request(request)))
+     const compact={sessionID,model:profile.model} as SessionCompaction
+     for(const callback of callbacks.get("compaction")??[])yield* callback(compact)
+     assert.ok(compact.result)
+     workFresh=false
+     yield* Effect.promise(()=>admission.request(request))
+     yield* Effect.promise(()=>assert.rejects(admission.request({...request,baseURL:"http://127.0.0.1:9"} as never)))
+     yield* Effect.promise(()=>assert.rejects(runtime.admitTool(sessionID),/stale work packet/))
+     yield* Effect.promise(()=>assert.rejects(admission.request({...request,kind:"generate"} as never)))
+     const original=compact.result
+     compact.result={...original,summary:"Unrelated replacement"}
+     yield* Effect.promise(()=>assert.rejects(admission.request(request)))
+     compact.result=original
+     const checkpoint=(frame as any).checkpointReferenceJSON
+     Object.assign(frame,{checkpointReferenceJSON:contextJSON({family:"checkpoints",key:{id},digest:"0".repeat(64)})})
+     yield* Effect.promise(()=>assert.rejects(admission.request(request)))
+     Object.assign(frame,{checkpointReferenceJSON:checkpoint})
+     current={...runtime}
+     yield* Effect.promise(()=>assert.rejects(admission.request(request)))
+     workFresh=true
+     const counts=[...callbacks].map(([key,values])=>[key,values.length])
+     const next={sessionID,model:profile.model} as SessionCompaction
+     for(const callback of [...callbacks.get("compaction")??[]])yield* callback(next)
+     assert.deepEqual([...callbacks].map(([key,values])=>[key,values.length]),counts,
+       "Replacement must dispose the old coordinator hooks rather than accumulate them")
+     yield* Effect.promise(()=>admission.request(request))
+   })))
+   assert.ok([...callbacks.values()].every(values=>values.length===0))
+   assert.throws(()=>nativeContextAdmission(root,id,work))
+})
+
+test("controller extraction retains completed results and remaining work without a task or canonical records",()=>{
+  const extraction=new NativeContextExtraction({app:{version:"2.2.5"}} as never,{} as never,{
+    profileJSON:"{}",model:{providerID:"MOCK",id:"no-call"},baseURL:null,routeID:"fixture",
+    effortOptionKey:null,nativeOptions:{maxTokens:64},scopeKind:"controller"})
+  const source={nativeMessages:[{messageId:"message-one",rawJSON:'{"text":"Inspected source; question remains"}'}]}
+  const entry={status:"reported",text:"Inspected source; result remains unverified",
+    sourceMessageIds:["message-one"],obligationIds:[],uncertainty:"No test was run",exactFragments:[]}
+  const value={formatVersion:2,entries:[entry,{...entry,status:"hypothesis",text:"Need resolve the open question"}],
+    gaps:[],pending:["Unknown physical outcome remains pending"],completedWork:[0],remainingWork:[1]}
+  const validate=(v:unknown)=>(extraction as any).validate(JSON.stringify(v),source,[])
+  const result=validate(value)
+  assert.deepEqual(result.progress,{completedWork:[0],remainingWork:[1]})
+  assert.equal(result.entries[0].status,"reported")
+  assert.equal(result.entries[1].status,"hypothesis")
+  assert.deepEqual(result.entries[0].obligationIds,[])
+  assert.equal(result.pending[0],value.pending[0])
+  assert.deepEqual(validate({...value,entries:[],completedWork:[],remainingWork:[]}).progress,
+    {completedWork:[],remainingWork:[]})
+  for(const invalid of [
+    {...value,formatVersion:1}, {...value,completedWork:undefined}, {...value,remainingWork:undefined},
+    {...value,completedWork:[2]}, {...value,completedWork:[-1]}, {...value,completedWork:[0.5]},
+    {...value,completedWork:[0,0]}, {...value,entries:[{...entry,status:"verified"}]},
+    {...value,entries:[{...entry,sourceMessageIds:["foreign-message"]}]},
+    {...value,entries:[{...entry,obligationIds:["00000000-0000-4000-a000-000000000002"]}]},
+  ])assert.throws(()=>validate(invalid))
+})
+
+test("planner and importer no-task continuations survive lost replies and cold restoration without replaying work",async()=>{
+ for(const role of ["planner","importer"]){
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"controller-no-task-")),work=path.join(area,"work")
+  await fs.mkdir(work)
+  const custody=new LinuxNativeCustody(path.join(area,"custody"),[work]);await custody.initialize()
+  const id="00000000-0000-4000-a000-000000000001",sessionID="ses_"+role
+  const profileJSON=contextJSON({projectId:id,id,revision:0})
+  const scope={scope:"controller",projectId:id,controllerId:id,hostId:id,sessionID}
+  const frame:any={frontierJSON:"[]",plansJSON:[],packet:contextJSON([{value:contextJSON({exactTaskContracts:[]})}]),
+    previousJSON:null,previousReferenceJSON:null,reusableBodies:[],obligationIds:[],nativeReady:true}
+  const profile={profileJSON,model:{providerID:"MOCK",id:"no-call"},baseURL:null,routeID:"fixture",
+    effortOptionKey:null,nativeOptions:{maxTokens:64}}
+  frame.profileRecordJSON=contextJSON({family:"profiles",key:JSON.parse(profileJSON),payload:{
+    route:"fixture",effort:"native-default",model:{providerId:"MOCK",modelId:"no-call"},
+    outputReserveTokens:64,compactionReserveTokens:64}})
+  const source:any={scope,profileJSON,packet:frame.packet,locatorId:id,nativeMessages:[{messageId:"m1"}],
+    pendingNativeMessages:[{messageId:"late-owner-message"}],
+    prompt:contextJSON({basis:contextJSON({basis:contextJSON(frame)})})}
+  const proof={renderedRequestDigest:"a".repeat(64),packetDigest:"b".repeat(64),nativeMessages:[]}
+  const sources:any={currentScope:async()=>scope,read:async()=>source,proof:async()=>proof,readCut:async()=>source}
+  const records=new Map<string,string>(),bodies=new Map<string,string>()
+  let lose=true,effects=0,originalRaw:string|undefined
+  const registry:any={controllerContext:async()=>frame,contextChannel:async()=>({projectID:id,
+    send:async(route:string,raw:string)=>{
+      const command=JSON.parse(raw)
+      if(route==="commands"){
+        if(originalRaw===undefined){originalRaw=raw;effects++}
+        else assert.equal(raw,originalRaw,"Cold retry must keep exact request bytes and key")
+        const record={formatVersion:1,family:"controller-continuations",key:command.payload.key,payload:command.payload.data}
+        const recordJSON=contextJSON(record),digest=createHash("sha256").update(recordJSON).digest("hex")
+        records.set(digest,recordJSON)
+        for(const b of command.payload.bodies)bodies.set(b.digest,b.body)
+        frame.previousJSON=recordJSON
+        frame.previousReferenceJSON=contextJSON({family:"controller-continuations",key:record.key,digest})
+        if(lose)throw Error("lost original publication response")
+        return contextJSON({kind:"settled",outcome:{kind:"success"},identity:{requestKey:command.requestKey}})
+      }
+      if(command.operation==="read_controller_continuations")return contextJSON({kind:"read",data:JSON.parse(records.get(command.subject.digest)!)})
+      if(command.operation==="read_work_body")return contextJSON({kind:"read",data:{body:bodies.get(command.subject.digest)}})
+      throw Error("Unexpected operation")
+    }})}
+  const extracted:any={source,proof,sourceDigest:"c".repeat(64),gaps:[],pending:["Unknown effect must be reconciled"],
+    entries:[{status:"reported",text:"Inspected files; no verification was run",sourceMessageIds:["m1"],obligationIds:[],
+      uncertainty:"Unverified observation",exactFragments:[]},
+      {status:"hypothesis",text:"Resolve remaining question",sourceMessageIds:["m1"],obligationIds:[],
+        uncertainty:"Needs owner evidence",exactFragments:[]}],
+    progress:{completedWork:[0],remainingWork:[1]}}
+  const publisher=new NativeControllerContinuations(registry,sources,custody,profileJSON,null)
+  const attempt=await publisher.prepare(sessionID,frame,extracted)
+  await assert.rejects(publisher.publish(sessionID,attempt,new AbortController().signal))
+  const coldCustody=new LinuxNativeCustody(custody.root,[work]);await coldCustody.initialize()
+  const cold=new NativeControllerContinuations(registry,sources,coldCustody,profileJSON,null)
+  lose=false
+  const confirmed=await cold.publish(sessionID,attempt,new AbortController().signal)
+  assert.equal(effects,1)
+  const payload=JSON.parse(frame.previousJSON).payload
+  assert.equal("frontier" in payload,false)
+  assert.equal("tasks" in payload.entries[0],false)
+  assert.deepEqual(payload.entries[0].entry.sources,[])
+  assert.deepEqual(payload.progress.completedWork,[0])
+  assert.deepEqual(payload.progress.remainingWork,[1])
+  assert.ok(payload.progress.chatPending.some((v:string)=>v.includes("late-owner-message")))
+  const restored=await new NativeControllerRestoration(registry,sources,profileJSON).recover(sessionID,new AbortController().signal)
+  const residual=JSON.parse(restored.residual)
+  assert.deepEqual(residual.progress,payload.progress)
+  assert.equal("originalFrontier" in residual,false)
+  assert.equal("currentFrontier" in residual,false)
+  assert.equal(residual.entries[0].status,"reported")
+  assert.equal(JSON.parse(residual.entries[0].content).statement,extracted.entries[0].text)
+  assert.equal(residual.entries[1].status,"hypothesis")
+  assert.equal(confirmed.reference.digest,JSON.parse(frame.previousReferenceJSON).digest)
+  assert.equal(effects,1,"Restoration never republishes work or physical effects")
+  const foreign={...sources,currentScope:async()=>({...scope,controllerId:"00000000-0000-4000-a000-000000000002"})}
+  await assert.rejects(new NativeControllerRestoration(registry,foreign as never,profileJSON).recover(sessionID,new AbortController().signal))
+  // Exercise the actual compaction coordinator/hook sequence with deterministic
+  // generation, not just the publisher. No provider is invoked.
+  originalRaw=undefined
+  source.system="Exact extraction instructions"
+  Object.assign(sources,{scopeKind:()=>"controller",unchanged:()=>Effect.succeed(true),
+    capture:(_ctx:any,_event:any,_profile:any,_instruction:any,basisJSON:string)=>{
+      source.prompt=contextJSON({basis:basisJSON})
+      return Effect.succeed({artifact:source,digest:"c".repeat(64),proof})
+    }})
+  const callbacks=new Map<string,Array<(event:any)=>Effect.Effect<void,unknown>>>()
+  const hook=(name:string,callback:any)=>Effect.sync(()=>callbacks.set(name,[...(callbacks.get(name)??[]),callback]))
+  let generated=0
+  const ctx:any={app:{version:"2.2.5"},session:{hook,generate:({prompt}:any)=>Effect.gen(function*(){
+    generated++
+    const event={sessionID,model:profile.model,messages:[Message.user(prompt)],system:[],tools:{},options:{}}
+    for(const callback of callbacks.get("generate")??[])yield* callback(event)
+    for(const callback of callbacks.get("model.request")??[])yield* callback({sessionID,model:profile.model,kind:"generate",baseURL:null})
+    return {text:contextJSON({formatVersion:2,entries:extracted.entries,gaps:[],pending:extracted.pending,
+      completedWork:[0],remainingWork:[1]})}
+  })}}
+  const coordinator=new NativeControllerCompaction(ctx,registry,sources,coldCustody,profile,null)
+  await Effect.runPromise(Effect.scoped(Effect.gen(function*(){
+    yield* coordinator.register(false)
+    const event={sessionID,model:profile.model} as SessionCompaction
+    yield* coordinator.compact(event)
+    assert.ok(event.result)
+    const summary=JSON.parse(event.result.summary)
+    assert.equal("frontier" in summary,false)
+    assert.deepEqual(summary.progress.completedWork,[0])
+    assert.deepEqual(summary.progress.remainingWork,[1])
+    assert.ok(summary.progress.chatPending.includes(extracted.pending[0]))
+    assert.equal(summary.residualFactsNotNorms[0].text,extracted.entries[0].text)
+  })))
+  assert.equal(generated,1)
+  assert.equal(effects,2,"One explicit new compaction publication, no physical operation")
+ }
+})
+
+test("MOCK worker recovery preserves stage results and returns current safe access, not the pre-read authority snapshot",async()=>{
   const hash=(s:string)=>createHash("sha256").update(s).digest("hex")
   const memoryKey={id:"memory"},report="retained report"
+  const stageResults=[{stageId:"stage-one",result:"Exact result, not acceptance",
+    selfCheck:[{criterion:0,outcome:"passed",report:"Producer comparison",evidence:[]}],
+    remainingProblems:["Later independent review remains"],commits:[{commit:{algorithm:"sha1",hex:"a".repeat(40)}}]}]
   const checkpoint={key:{id:"checkpoint"},payload:{memory:memoryKey,sourceCutId:"cut",report:{digest:hash(report),byteLength:Buffer.byteLength(report)},
-    assignment:{id:"assignment"},handoff:"unfinished",pending:[],artifacts:[]}}
+    assignment:{id:"assignment"},handoff:"unfinished",pending:[],artifacts:[],stageResults}}
   const checkpointJSON=contextJSON(checkpoint),reference={family:"checkpoints",key:checkpoint.key,digest:hash(checkpointJSON)}
   const memory=contextJSON({key:memoryKey,payload:{sourceCutId:"cut",gaps:[],entries:[]}})
   const frame={checkpointJSON,checkpointMemoryJSON:memory,checkpointSourceJSON:contextJSON({key:{id:"cut"},payload:{packetDigest:"packet",nativeMessages:[]}}),
@@ -134,6 +440,8 @@ test("MOCK worker recovery returns current safe access, not the pre-read authori
   const restored=await new NativeWorkerRestoration(registry as never,{readCut:async()=>({locatorId:"cut"})} as never)
     .recover("ses_recovery",new AbortController().signal)
   assert.equal(reads,2);assert.equal(restored.safeContextAccess,false)
+  assert.deepEqual(JSON.parse(restored.residual).retainedStageResults,stageResults)
+  assert.equal(JSON.parse(restored.residual).kind,"restored-residual-not-norms")
 })
 
 test("MOCK restoration confirms exact native instructions and current selector after the last write",async()=>{
@@ -284,6 +592,32 @@ test("REAL scoped HTTP/custody with MOCK Effect-native source: exact cut, pendin
     await assert.rejects(source.captureContext(nativeClient as never,{...expanded,messages:[{role:"tool",
       content:[{type:"tool-result",id:"call_missing",name:"read"}]}]} as never,profile,contextJSON(entries)))
     observations=originalObservations
+     assert.equal((await source.read("ses_source", captured.artifact.locatorId, captured.digest)).scope.assignmentId, id)
+     const toolFlowObservations=observations
+     const toolOriginal={id:"msg_tool_owner",type:"assistant",agent:"build",model:{providerID:"MOCK",id:"no-live-model",variant:"default"},
+       time:{created:1,completed:2},content:[{type:"tool",id:"call_original",name:"read",state:{status:"completed",input:{},
+         content:[{type:"text",text:"Exact completed tool observation"}]},time:{created:1,completed:2}}],
+       cost:0,tokens:{input:0,output:0,reasoning:0,cache:{read:0,write:0}}}
+     observations=[native("msg_first","Before tool"),decode(toolOriginal),native("msg_late","Pending after tool")]
+     const rendered={...event,model:{...event.model,variant:"default"},messages:[
+       {id:"msg_first",role:"user",content:[{type:"text",text:"Before tool"}]},
+       {id:"msg_tool_owner",role:"assistant",content:[{type:"tool-call",id:"call_original",name:"read",input:{}}]},
+       {role:"tool",content:[{type:"tool-result",id:"call_original",name:"read",result:{type:"text",value:"Exact completed tool observation"}}]}]
+     } as unknown as SessionCompaction
+     const toolCut=await Effect.runPromise(source.capture(ctx,rendered,profile,"system","basis",contextJSON(entries)))
+     assert.deepEqual(toolCut.proof.nativeMessages.map(m=>m.messageId),["msg_first","msg_tool_owner"])
+     assert.match(toolCut.artifact.nativeMessages[1]!.rawJSON,/Exact completed tool observation/)
+     assert.equal(toolCut.artifact.pendingNativeMessages[0]?.messageId,"msg_late")
+     assert.deepEqual(JSON.parse(toolCut.artifact.modelJSON),{providerID:"MOCK",id:"no-live-model"})
+     for(const bad of [
+       {...rendered,messages:[...rendered.messages,{role:"user",content:[{type:"text",text:"Anonymous input"}]}]},
+       {...rendered,messages:[...rendered.messages,rendered.messages[2]]},
+       {...rendered,messages:[...rendered.messages.slice(0,2),{role:"tool",content:[{type:"tool-result",id:"call_foreign",name:"read"}]}]},
+       {...rendered,messages:[rendered.messages[0],rendered.messages[2],rendered.messages[1]]},
+     ])await assert.rejects(Effect.runPromise(source.capture(ctx,bad as unknown as SessionCompaction,profile,"system","basis",contextJSON(entries))))
+     observations=[native("msg_first","Before tool"),decode({...toolOriginal,content:[]})]
+     await assert.rejects(Effect.runPromise(source.capture(ctx,rendered,profile,"system","basis",contextJSON(entries))),/native tool result original/)
+     observations=toolFlowObservations
     // Explicit MOCK native generation: the production helper composes the actual Effect APIs,
     // while this fixture drives their hooks and cancellation without any model/provider request.
     const hooks = new Map<string, (event: any) => Effect.Effect<void, unknown>>()
@@ -317,8 +651,15 @@ test("REAL scoped HTTP/custody with MOCK Effect-native source: exact cut, pendin
       model: event.model, baseURL: null, routeID: "MOCK", effortOptionKey: "effort", nativeOptions: { maxTokens: 64, effort: "MOCK-explicit" } })
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       yield* extraction.register()
-      const result = yield* extraction.extract(event, "ALL canonical remaining obligations", contextJSON(entries), [other])
-      assert.equal(result.entries[0]!.status, "proposed"); assert.equal(event.result, undefined)
+       const result = yield* extraction.extract(event, "ALL canonical remaining obligations", contextJSON(entries), [other])
+       assert.equal(result.entries[0]!.status, "proposed"); assert.equal(event.result, undefined)
+       const nativeDefault=yield* extraction.extract({...event,model:{...event.model,variant:"default"}} as SessionCompaction,
+         "ALL canonical remaining obligations",contextJSON(entries),[other])
+       assert.equal(nativeDefault.entries[0]!.status,"proposed")
+       const beforeVariant=generations
+       const wrongVariant=yield* extraction.extract({...event,model:{...event.model,variant:"unselected"}} as SessionCompaction,
+         "basis",contextJSON(entries),[other]).pipe(Effect.exit)
+       assert.equal(wrongVariant._tag,"Failure");assert.equal(generations,beforeVariant)
       const beforeWrong = generations; mode = "wrong-draft"
       const wrong = yield* extraction.extract(event, "basis", contextJSON(entries), [other]).pipe(Effect.exit)
       assert.equal(wrong._tag, "Failure"); assert.equal(generations, beforeWrong)

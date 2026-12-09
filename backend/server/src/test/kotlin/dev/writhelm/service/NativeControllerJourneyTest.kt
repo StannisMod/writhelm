@@ -31,7 +31,10 @@ class NativeControllerJourneyTest {
         fun stage(mode: String): JsonValue {
             val input=obj("stage" to str(mode),"root" to str(root.toString()),"origin" to str(origin),
                 "runtime" to obj("executable" to str(java.toString()),"classpath" to JArray(classpath.map(::str))))
-            val process=ProcessBuilder(node.toString(),"--max-old-space-size=128","--v8-pool-size=1","--conditions=browser","build/tests/integration-client.js")
+            // WRITHELM_NATIVE_ADAPTER is the compiled adapter build (src/ + tests/, see
+            // H1-DETERMINISTIC-JOURNEY-002 receipt); resolve the driver script from it directly.
+            val process=ProcessBuilder(node.toString(),"--max-old-space-size=128","--v8-pool-size=1","--conditions=browser",
+                adapterDirectory.resolve("tests/integration-client.js").toString())
                 .directory(adapterDirectory.toFile()).redirectError(root.resolve("$mode.stderr").toFile()).apply {
                     environment().clear();environment()["PATH"]=node.parent.toString()+":/usr/bin:/bin";environment()["UV_THREADPOOL_SIZE"]="1"
                 }.start()

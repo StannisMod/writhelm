@@ -54,7 +54,8 @@ internal object NativeWorkerContext {
                 plan.steps.all { it.state=="complete" } &&
                 (work.record(WorkFamily.DELIVERIES,cp.notification).payload as WDeliveriesPayload).value.state=="durable-delivered"
         } ?: false
-        val obligations=(task.criteria.map { it.id }+plan.steps.filter { it.state!="complete" }.map { it.id }).distinct().sortedBy { it.toString() }
+        val obligations=(task.criteria.map { it.id }+plan.steps.filter { it.state!="complete" }.map { it.id }+
+            task.stages.drop(checkpoint?.stageResults?.size ?: 0).map {it.id}).distinct().sortedBy { it.toString() }
         fun record(r: WorkRecord)=str(WorkCodec().encodeRecord(r,true).decodeToString())
         val closure=H1ProtectedReads().closure(state,c)
         val policy=Auth2Policy(state.authority,state.projection)
@@ -71,7 +72,7 @@ internal object NativeWorkerContext {
         }
         workRequire(reusable.size<=4096,WorkProblem.INCOMPLETE_HANDOFF)
         val instructions=NativeAssignmentPacket.render(state,project,subject,reviewTickets).map { obj("key" to str(it.first),"value" to str(it.second)) }
-        return obj("formatVersion" to num(2),"basis" to state.basis.json(),"nativeReady" to JBoolean(nativeReady),"finishedHandoff" to JBoolean(finishedHandoff),"assignmentId" to uuid(subject.assignmentId),
+        val legacy=obj("formatVersion" to num(2),"basis" to state.basis.json(),"nativeReady" to JBoolean(nativeReady),"finishedHandoff" to JBoolean(finishedHandoff),"assignmentId" to uuid(subject.assignmentId),
             "executionGeneration" to str(subject.generation.toString()),"recordGeneration" to str(a.generation.toString()),
             "bindingJSON" to str(identityCodec.encodeReference(requireNotNull(a.binding)).decodeToString()),
             "taskJSON" to str(identityCodec.encodeKey(a.task).decodeToString()),"manifestJSON" to str(identityCodec.encodeReference(a.manifest).decodeToString()),
@@ -85,6 +86,14 @@ internal object NativeWorkerContext {
             "reusableBodies" to JArray(reusable.values.sortedBy { it.digest.hex }.map { StrictJson.decode(identityCodec.encodeBodyReference(it)) }),
             "obligationIds" to JArray(obligations.map(::uuid)),"packet" to str(StrictJson.encode(JArray(instructions),2*1024*1024).decodeToString()),
             "handoffDeliveries" to nativeHandoffDeliveries(work,subject))
+        if(task.stages.isEmpty())return legacy
+        val completed=checkpoint?.stageResults.orEmpty();validateStageResults(task,completed)
+        val stage=obj("task" to StrictJson.decode(identityCodec.encodeKey(a.task)),
+            "checkpoint" to (a.checkpoint?.let {str(identityCodec.encodeReference(it).decodeToString())} ?: JNull),
+            "completedStageIds" to JArray(completed.map {uuid(it.stageId)}),
+            "currentStage" to (task.stages.getOrNull(completed.size)?.let(::encodeWTaskStage) ?: JNull),
+            "cleanCommits" to JArray(completed.lastOrNull()?.commits.orEmpty().map(::encodeWSnapshot)))
+        return JObject(legacy.entries+("stageJSON" to str(StrictJson.encode(stage,1024*1024).decodeToString())))
     }
 }
 

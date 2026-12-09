@@ -106,8 +106,9 @@ internal class H1LegacyReads(private val navigation: H1Navigation) {
         fun recorded(ref: KnowledgeReference,seen: Set<KnowledgeReference> = emptySet()): ApprovalTrace? {
             if(seen.size>=256 || ref in seen)throw H1ReadFault("UNAVAILABLE")
             s.approvals[ref]?.let { return it }
+            s.imported[ref]?.let { return it }
             val link=s.continuity[ref] ?: return null;val source=recorded(link.source,seen+ref) ?: return null
-            return ApprovalTrace(source.origin,source.requestId,source.approvedBy,source.assessmentIds+link.assessmentId)
+            return source.continued(link.assessmentId)
         }
         val observation=base.core.approvalTrace(Actor(c.credential.principalId),ref)
         val frozen=(c.scope as? CredentialScope.Assignment)?.let { scope ->
@@ -116,7 +117,9 @@ internal class H1LegacyReads(private val navigation: H1Navigation) {
             s.manifests.getValue(subject.base.knowledgeManifestId).provenance[ref]
         }
         return obj("reference" to reference(ref),"fragments" to JArray(fragments.map { obj("span" to span(it.span),"text" to str(it.content.text())) }),
-            "observation" to str(if(observation is WorkflowResult.Success)"APPROVED" else (observation as WorkflowResult.Failure).problem.name),
+            "observation" to str(if(observation is WorkflowResult.Success)
+                if(observation.value.imported!=null)"IMPORTED" else "APPROVED"
+                else (observation as WorkflowResult.Failure).problem.name),
             "trace" to ((frozen ?: (observation as? WorkflowResult.Success)?.value ?: recorded(ref))?.let(::trace) ?: JNull))
     }
 }

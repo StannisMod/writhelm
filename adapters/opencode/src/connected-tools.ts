@@ -77,6 +77,15 @@ export function boundedWorkChannel(projectID: string, scope: "controller" | "ass
 }
 
 export const planningKnowledgeCommands = new Set(["propose_revision", "request_approval", "submit_review", "record_assessment", "pin_consumer"])
+export const importerCommands=new Set(["record_source","replace_source","reopen_import","record_mapping",
+  "ask_import_question","inherit_rule","import_historical_task","record_survey","record_import_continuation",
+  "record_reconciliation","prepare_cleanup","finish_cleanup","finalize_import"].map(op=>"import_"+op))
+export const importerReads=new Set(["read_import","list_imported_tasks"])
+export function boundedImportChannel(projectID:string,origin:string,token:string,custody:WorkRequestCustody,
+  bindingIdentity:string,fetcher:typeof fetch=fetch):BoundWorkChannel {
+  return boundedChannel(projectID,"controller",origin,token,4*1024*1024,custody,bindingIdentity,
+    importerCommands,importerReads,"3",fetcher)
+}
 export const planningKnowledgeReads = new Set(["list_projects", "list_documents", "list_revisions", "list_requests", "list_manifests",
   "read_revision", "read_clause", "read_context", "read_approval_trace", "read_request", "read_resolution", "read_manifest", "read_review_bundle"])
 /** Same protected controller identity, closed knowledge v1 planning operations ONLY. Neither resolve_approval
@@ -281,10 +290,10 @@ export async function registerConnectedWorkTools(ctx: Plugin.Context, resolver: 
             return {content:JSON.stringify({kind:"error",code:"TASK_PREPARATION_REQUIRED",
               hint:"Use writhelm_prepare_task with contract-coverage-v1 for fresh executable tasks; writhelm_resume_task recovers retained original preparations. Draft authoring and trusted historical service replay retain their existing semantics."})}
            let original=raw
-           const before=route==="commands"&&(beforeResult&&parsed.operation==="submit_result"||beforeLaunch)
+           const before=route==="commands"&&(beforeResult&&["submit_result","record_checkpoint"].includes(parsed.operation)||beforeLaunch)
              ? async(retained:string,fresh:boolean)=>{
                original=retained
-               if(parsed.operation==="submit_result")await beforeResult?.(retained,fresh,actual)
+               if(["submit_result","record_checkpoint"].includes(parsed.operation))await beforeResult?.(retained,fresh,actual)
                await beforeLaunch?.(retained,actual)
              } : undefined
            const reply = await channel.send(route, raw, actual.signal,before)

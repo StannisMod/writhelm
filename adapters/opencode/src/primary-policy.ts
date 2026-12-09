@@ -9,6 +9,8 @@ export const primaryPolicyStatements = [
   {action:"tool.use",resource:"*",effect:"deny"},
   {action:"tool.use",resource:"question:*",effect:"allow"},
   {action:"tool.use",resource:"read:*",effect:"allow"},
+  {action:"tool.use",resource:"glob:*",effect:"allow"},
+  {action:"tool.use",resource:"grep:*",effect:"allow"},
   {action:"tool.use",resource:"writhelm_*:*",effect:"allow"},
 ]
 /** Required native fallback policy: failure/unload of the server plugin must not restore ordinary

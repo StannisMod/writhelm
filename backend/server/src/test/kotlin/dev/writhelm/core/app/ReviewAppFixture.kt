@@ -88,17 +88,19 @@ internal class ReviewAppFixture {
         install(key(plannerKey) { bridge.work(base,observe,it,H1ObservedFacts(head,observations.facts.copy(native=mapOf(startId to start)),observations.qualifiedProfiles)) })
     }
     fun publishedActiveApp(onCapture: ()->Unit={},publication: PublicationDriver=PublicationDriver.Native,
-        nativeSafety:NativeRuntimeSafety=UnavailableNativeRuntimeSafety): H1Application =
-        publishedStartApp(true,onCapture,publication,nativeSafety)
+        nativeSafety:NativeRuntimeSafety=UnavailableNativeRuntimeSafety,
+        retentionEffectQualification:RetentionEffectQualification=RetentionEffectQualification { _,_,_,_,_->false }): H1Application =
+        publishedStartApp(true,onCapture,publication,nativeSafety,retentionEffectQualification=retentionEffectQualification)
     fun publishedPendingStartApp():H1Application =
         publishedStartApp(false,{},PublicationDriver.Native,UnavailableNativeRuntimeSafety)
     fun publishedBoundApp():H1Application =
         publishedStartApp(false,{},PublicationDriver.Native,UnavailableNativeRuntimeSafety,requestStart=false)
     private fun publishedStartApp(confirmStart:Boolean,onCapture:()->Unit,publication:PublicationDriver,
-        nativeSafety:NativeRuntimeSafety,requestStart:Boolean=true): H1Application {
+        nativeSafety:NativeRuntimeSafety,requestStart:Boolean=true,
+        retentionEffectQualification:RetentionEffectQualification=RetentionEffectQualification { _,_,_,_,_->false }): H1Application {
         val options=H1Options(H1RuntimeFacts { state,command -> onCapture();H1ObservedFacts(state.basis,runtimeFacts,observations.qualifiedProfiles,
             NativeExecutionAdmission.expected(state,command)) },AppOptions(admission=AdmissionPolicy(formatVersion=2),publication=publication),
-            nativeSafety=nativeSafety)
+            nativeSafety=nativeSafety,retentionEffectQualification=retentionEffectQualification)
         val app=H1Application.initialize(directory(),storeId,H1Genesis(base.core,base.authority.records(),base.work),options)
         fun publish(command: WorkCommand) {
             val result=assertIs<CommandResult.Settled>(app.execute(plannerToken,codec.encodeCommand(command)))

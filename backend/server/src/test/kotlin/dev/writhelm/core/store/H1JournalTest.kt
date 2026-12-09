@@ -116,7 +116,8 @@ class H1JournalTest {
         }
         val dispatch=mapOf("record_dispatch_plan" to "dispatch-plans","bind_dispatch_attempt" to "dispatch-attempts",
             "materialize_dispatch_dependency" to "dispatch-materializations","close_dispatch_inputs" to "dispatch-closures")
-        assertEquals(H1Catalog.workOperations-dispatch.keys,checked)
+        assertEquals(H1Catalog.workOperations-dispatch.keys,checked,
+            "Frozen model-2 receipt vectors must remain exact, not be rewritten for model 4")
         val replies=fields(frozen("concrete-command-replies-v2.json"))
         val newReplies=composed("examples/effects.json").list().associate { row -> fields(row).getValue("operation").string() to fields(row).getValue("reply") }
         checked.forEach { op ->
@@ -138,6 +139,14 @@ class H1JournalTest {
                 H1Catalog.result(operation,JObject(result.entries+("generation" to num(0))))
             }.problem)
         }
+
+        assertEquals(setOf("DUPLICATE_ID","FOREIGN_REFERENCE","INVALID_REFERENCE","INVALID_BINDING","NOT_READY"),
+            H1Catalog.workCodes.getValue("record_dispatch_plan"))
+        assertEquals(setOf("DUPLICATE_ID","FOREIGN_REFERENCE","INVALID_REFERENCE","INVALID_BINDING","INVALID_TRANSITION","NOT_READY"),
+            H1Catalog.workCodes.getValue("bind_dispatch_attempt"))
+        assertEquals(setOf("BLOCKED_INPUT","DIGEST_MISMATCH","DUPLICATE_ID","FOREIGN_REFERENCE","INVALID_REFERENCE","INVALID_BINDING","INVALID_SUBJECT","MISSING_BODY","NOT_FOUND","NOT_READY"),
+            H1Catalog.workCodes.getValue("materialize_dispatch_dependency"))
+        assertEquals(setOf("BLOCKED_INPUT","STALE_GENERATION"),H1Catalog.workCodes.getValue("close_dispatch_inputs"))
     }
 
     @Test fun `all31 composed work keys bodies and seven auth keys use closed generated paths and descriptors`() {

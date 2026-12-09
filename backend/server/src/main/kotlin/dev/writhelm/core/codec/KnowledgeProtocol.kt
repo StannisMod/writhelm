@@ -165,5 +165,8 @@ internal object GenerateKnowledgeProtocol {
         val output=java.io.File(args[0]);output.parentFile.mkdirs()
         output.writeBytes(StrictJson.encode(KnowledgeProtocol.exported(),1024*1024))
         java.io.File(output.parentFile,"model-work-export-v1.json").writeBytes(StrictJson.encode(WorkProtocol.exported(),1024*1024))
+        java.io.File(output.parentFile,"model-import-v1.json").writeBytes(StrictJson.encode(obj(
+            "formatVersion" to num(1),"commands" to dev.writhelm.core.importing.ImportProtocol.commandToolSchema(),
+            "reads" to dev.writhelm.core.importing.ImportProtocol.readToolSchema()),1024*1024))
     }
 }

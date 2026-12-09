@@ -23,6 +23,21 @@ import kotlin.test.*
 
 /** Real private HTTP/current-H/auth/Git boundary; native activation observations remain fixtures. */
 class NativeRuntimeEndpointTest {
+    @Test fun retentionGenerationUsesExactCurrentScopeAndRejectsMalformedOrForeignGenerationBeforeAnyEffect() {
+        val f=ReviewAppFixture()
+        // Explicit synthetic effect qualification; this read-only protocol test performs no retention.
+        f.publishedActiveApp(retentionEffectQualification=RetentionEffectQualification { _,_,subject,_,_->subject==WAssignmentSubject(f.assignment,0) }).use { app -> Boundary(f,app).use { b ->
+            fun request(generation:String)=obj("formatVersion" to num(1),"operation" to str("retention-permit"),
+                "projectId" to uuid(project),"assignmentId" to uuid(f.assignment),"executionGeneration" to str(generation),
+                "executionId" to uuid(f.intended.executionId),"snapshotJSON" to str(StrictJson.encode(encodeWSnapshot(f.snapshot)).decodeToString()))
+            assertEquals(200,b.call(request("0")).statusCode())
+            assertEquals(403,b.call(request("1")).statusCode())
+            for(generation in listOf("-1","01","1.5","9223372036854775808"))
+                assertEquals(400,b.call(request(generation)).statusCode(),generation)
+            assertEquals(403,b.call(request("0"),plannerToken).statusCode())
+            assertEquals("active",app.coordinationCapture(plannerToken,project).work.assignment(f.assignment).state)
+        } }
+    }
     private class Boundary(val f: ReviewAppFixture,val app: H1Application,host: java.util.UUID=f.intended.nativeHostId,
         controller: java.util.UUID=f.controller,onConnect: (()->Unit)?=null,
         onWorkerExecution:((String)->Unit)?=null): AutoCloseable {

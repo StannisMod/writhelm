@@ -69,6 +69,21 @@ internal class WrithelmService private constructor(val app: MechanismApp?,val li
     private val listings=linkedMapOf<UUID,Listing>()
     private val cursors=linkedMapOf<UUID,Cursor>()
     fun access(token: String)=h1?.inspectAccess(token) ?: checkNotNull(app).inspectAccess(token)
+    internal val importsEnabled get()=h1?.importsEnabled==true
+    internal fun importCommand(token:String,bytes:ByteArray):ServiceReply=guarded({
+        if(!importsEnabled)stop("UNSUPPORTED",400)
+        val value=StrictJson.decode(bytes,JsonLimits(bytes=2*1024*1024,stringBytes=1536*1024))
+        if(!dev.writhelm.core.importing.ImportProtocol.acceptsCommand(value))stop("INVALID_INPUT",400)
+        val a=access(token)
+        if(a.scope !is dev.writhelm.core.auth2.CredentialScope.Controller)stop("FORBIDDEN",403)
+        command(token,bytes)
+    },{it})
+    internal fun importRead(token:String,bytes:ByteArray):ServiceReply=guarded({
+        if(!importsEnabled)stop("UNSUPPORTED",400)
+        if(!dev.writhelm.core.importing.ImportProtocol.acceptsRead(StrictJson.decode(bytes,JsonLimits(bytes=16384))))
+            stop("INVALID_INPUT",400)
+        read(token,bytes,agent=true)
+    },{it})
     /** Controller-owned startup composition only; never selected by renderer/model arguments. */
     internal fun nativeEndpoint(project: UUID,controller: UUID,host: UUID,proof: ByteArray,onConnect: (()->Unit)?=null)=
         NativeRuntimeEndpoint(checkNotNull(h1) { "native work requires explicit H1 service" },project,controller,host,proof,onConnect)
@@ -130,6 +145,19 @@ internal class WrithelmService private constructor(val app: MechanismApp?,val li
         if(h1!=null) {
             val version=f.getValue("formatVersion").long()
             if(agent && version!=1L)stop("FORBIDDEN",403)
+            if(version==1L && f.getValue("operation").string() in setOf("read_import","list_imported_tasks")) {
+                val project=uuid(f.getValue("projectId"))
+                val data=if(f.getValue("operation").string()=="read_import") {
+                    val subject=f.getValue("subject").fields("importId")
+                    h1.readImport(token,project,uuid(subject.getValue("importId")))
+                } else {
+                    f.getValue("subject").fields()
+                    h1.readImportedTasks(token,project)
+                }
+                return@guarded ServiceReply(200,obj("formatVersion" to num(1),"kind" to str("read"),
+                    "basis" to (data as JObject).entries.getValue("basis"),
+                    "operation" to f.getValue("operation"),"data" to data)).also { it.bytes(limits.responseBytes) }
+            }
             val value=when(version) { 1L -> h1.read1(token,bytes);2L -> h1.read2(token,bytes);else -> stop("INVALID_INPUT",400) }
             return@guarded ServiceReply(200,value).also { it.bytes(limits.responseBytes) }
         }
@@ -225,12 +253,15 @@ internal class WrithelmService private constructor(val app: MechanismApp?,val li
         fun recorded(ref: KnowledgeReference,seen: Set<KnowledgeReference> = emptySet()): ApprovalTrace? {
             if(seen.size>=256 || ref in seen)stop("UNAVAILABLE",503)
             s.approvals[ref]?.let { return it }
+            s.imported[ref]?.let { return it }
             val link=s.continuity[ref] ?: return null
             val source=recorded(link.source,seen+ref) ?: return null
-            return ApprovalTrace(source.origin,source.requestId,source.approvedBy,source.assessmentIds+link.assessmentId)
+            return source.continued(link.assessmentId)
         }
         return obj("reference" to reference(ref),"fragments" to JArray(fragments.map { obj("span" to span(it.span),"text" to str(it.content.text())) }),
-            "observation" to str(if(observation is WorkflowResult.Success)"APPROVED" else (observation as WorkflowResult.Failure).problem.name),
+            "observation" to str(if(observation is WorkflowResult.Success)
+                if(observation.value.imported!=null)"IMPORTED" else "APPROVED"
+                else (observation as WorkflowResult.Failure).problem.name),
             "trace" to ((observation as? WorkflowResult.Success)?.value?.let(::trace) ?: recorded(ref)?.let(::trace) ?: JNull))
     }
     private fun bundle(v: AppReadView,s: WorkflowSnapshot,sub: JsonValue): JsonValue {

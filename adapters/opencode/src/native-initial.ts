@@ -8,10 +8,15 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
 import { closedObject, nativeUnavailable, uuidPattern, type NativeSubject } from "./native-runtime-client.js"
-import { reviewerToolAllowed, nativeEffortMatches } from "./native-context-policy.js"
+import { reviewerToolAllowed, nativeEffortMatches, NativeContextPolicy } from "./native-context-policy.js"
+import { primaryPermissionRules } from "./primary-policy.js"
 
 const parse=(raw:string)=>exactJSON(raw,nativeUnavailable)
 const same=(a:unknown,b:unknown)=>contextJSON(a)===contextJSON(b)
+// Usage, money and UI timestamps are not execution authority.
+const sessionAdmissionIdentity=(info:Awaited<ReturnType<OpenCodeClient["session"]["get"]>>)=>
+  JSON.stringify({id:info.id,parentID:info.parentID,fork:info.fork,revert:info.revert,
+    location:info.location,model:info.model,permissions:info.permissions})
 // Pinned native 2.2.5 persists an omitted model variant as explicit default.
 const sameModel=(a:any,b:any)=>a&&b&&same({...a,variant:a.variant??"default"},{...b,variant:b.variant??"default"})
 const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
@@ -77,7 +82,7 @@ export function initialReleasePermissions(permissions:readonly Readonly<{action:
 type Original={raw:string;digest:string;packet:string;profileJSON:string;deploymentJSON:string;epoch:string}
 type Gate={original:Original;envelope:any;closed:boolean;wait:Promise<void>;resolve:()=>void;reject:(e:Error)=>void;
   held:Promise<void>;heldResolve:()=>void;heldReject:(e:Error)=>void;arming?:Promise<void>}
-type Native=Pick<OpenCodeClient,"session">
+type Native=Pick<OpenCodeClient,"session">&Partial<Pick<OpenCodeClient,"config"|"model"|"agent">>
 
 /** Distinct initial NORMAL prompt protocol. It never fabricates a continuation or treats an inbox
  * match/ack/native idle as completed work. Canonical ACTIVE plus the observed held boundary opens
@@ -86,6 +91,14 @@ export class NativeInitialAdapter {
   private readonly gates=new Map<string,Gate>()
   private closed=false
   private registered=false
+  /** Merge seam (import-docs single-shot idempotence x I3 split-host per-location targets):
+   * each distinct plugin location context registers this adapter's hooks exactly once; a
+   * repeat registration on the SAME target is still refused (feature's hardening), while a
+   * different location target of the same split host registers its own hook set (main's
+   * I3 contract). Admission/dispose stay adapter-wide. */
+  private readonly registeredTargets=new Set<Plugin.Context>()
+  private readonly registrations:Array<{dispose():Promise<void>}>=[]
+  private readonly stageContexts=new Map<string,string>()
   constructor(private readonly ctx:Plugin.Context,private readonly native:Native,private readonly registry:NativeCredentialRegistry,
     private readonly custody:LinuxNativeCustody,private readonly deployment:LinuxNativeCustody,private readonly controllerSessionID:string,
     private readonly connected:(sessionID:string)=>boolean=()=>false,
@@ -152,10 +165,15 @@ export class NativeInitialAdapter {
     return gate.arming
   }
   managed(sessionID:string){return this.gates.has(sessionID)}
+  /** Local restoration cursor only; callers still enter current admission. */
+  released(sessionID:string){return !this.closed&&this.gates.get(sessionID)?.closed===false}
+  private staged(gate:Gate){
+    return parse(gate.original.packet).some((entry:any)=>typeof entry.key==="string"&&entry.key.startsWith("writhelm-task-stage-"))
+  }
   /** Same-incarnation plugin reload only. Rebuild closed local gates from protected ORIGINAL
    * records, then re-enter the existing canonical ACTIVE release protocol. Never dispatch a prompt
    * or infer a new host incarnation/adoption from retained metadata, native idle or inbox presence. */
-  async restore():Promise<ReadonlyArray<Readonly<{sessionID:string;intentId:string;phase:"active-admission-restored"|"initial-held"}>>> {
+  async restore(onlySessionID?:string,strict=false):Promise<ReadonlyArray<Readonly<{sessionID:string;intentId:string;phase:"active-admission-restored"|"initial-held"}>>> {
     if(this.closed)nativeUnavailable()
     // Re-observation may fail before prepare/release is reached. Never leave an old positive
     // in-memory gate usable while a credential/binding is being reconstructed or refused.
@@ -170,6 +188,7 @@ export class NativeInitialAdapter {
       if(!uuidPattern.test(e.intentId)||row.keyDigest!==hash(e.intentId)||hash(original.raw)!==original.digest||
          typeof e.nativeSessionId!=="string"||sessions.has(e.nativeSessionId))nativeUnavailable()
       sessions.add(e.nativeSessionId)
+      if(onlySessionID!==undefined&&e.nativeSessionId!==onlySessionID)continue
       if(this.assignedReceiver&&e.nativeSessionId!==this.controllerSessionID)continue
       // Validate the immutable original/held witness even when the current receiver cannot be
       // adopted. Malformed protected records are corruption, never a reason to forget a session.
@@ -182,7 +201,8 @@ export class NativeInitialAdapter {
           const gate=await this.prepare({assignmentId:e.assignmentId,executionGeneration:e.executionGeneration,bindingJSON:binding.bindingJSON},e.intentId)
           if((await this.frame(gate)).active){await this.release(e.nativeSessionId);phase="active-admission-restored"}
       }
-      }catch{
+      }catch(error){
+          if(strict)throw error
           // Current revocation, source/profile change, pending/unknown outcome or missing held
           // boundary keeps this receiver held. It cannot disable independent primary planning.
       }
@@ -230,8 +250,10 @@ export class NativeInitialAdapter {
       [event.prompt.files,event.prompt.agents,event.prompt.skills].some(v=>v?.length))nativeUnavailable()
   }
   async register(target=this.ctx){
-    if(process.platform!=="linux"||target.app.version!=="2.2.5")nativeUnavailable()
-    const registrations:Array<{dispose():Promise<void>}>=[]
+    if(this.closed||this.registeredTargets.has(target)||process.platform!=="linux"||
+      !["2.2.5","2.4.2"].includes(target.app.version))nativeUnavailable()
+    this.registeredTargets.add(target)
+    const registrations=this.registrations
     registrations.push(await target.session.hook("prompt",async event=>{
       if(!this.applies(event.sessionID))return
       await this.admitPrompt(event)
@@ -243,7 +265,7 @@ export class NativeInitialAdapter {
       await this.admitModel(event)
     }))
     this.registered=true
-    return {async dispose(){for(const registration of registrations.reverse())await registration.dispose()}}
+    return {async dispose(){for(const registration of registrations.splice(0).reverse())await registration.dispose()}}
   }
   /** Read-only service capture: no current-policy RPC, permission mutation, prompt or model call.
     * Same-binding cooperative resume additionally needs the connected adapter's original pause
@@ -254,7 +276,8 @@ export class NativeInitialAdapter {
     if(!["start","resume","bound-access","access","retention"].includes(r.purpose)||typeof r.profileJSON!=="string"||typeof r.sessionID!=="string")nativeUnavailable()
     const subject=closedObject(r.subject,["assignmentId","executionGeneration","bindingJSON"])
     if(r.purpose==="resume"&&await this.cooperativeResume?.(r.sessionID,subject.bindingJSON)!==true)nativeUnavailable()
-    if(subject.executionGeneration!=="0")nativeUnavailable()
+    if(typeof subject.executionGeneration!=="string"||!/^(0|[1-9][0-9]*)$/.test(subject.executionGeneration)||
+      BigInt(subject.executionGeneration)>9223372036854775807n)nativeUnavailable()
     // This private observation is called while the service owns captured H. Restoring assignment
     // authority here would call back into that same service and deadlock. Use immutable scoped
     // enrollment metadata; current authority/binding are independently checked by service admission.
@@ -277,7 +300,7 @@ export class NativeInitialAdapter {
       if(original||value.profileJSON!==r.profileJSON||value.deploymentJSON!==deployment||
         contextJSON(e.binding)!==subject.bindingJSON||e.assignmentId!==subject.assignmentId||e.executionGeneration!==subject.executionGeneration)nativeUnavailable()
       const witness=await this.witness(e.intentId)
-      if(!witness||(witness.heldJSON===null&&r.purpose!=="bound-access"))nativeUnavailable()
+      if(!witness||(!witness.heldJSON&&!witness.preparedJSON&&r.purpose!=="bound-access"))nativeUnavailable()
       original=value
     }
     const version2=original!==undefined?await this.protocol(original,parse(original.raw).intentId):undefined
@@ -289,9 +312,20 @@ export class NativeInitialAdapter {
           parse(original.packet).filter((v:any)=>v.key.startsWith("writhelm-record-")).map((v:any)=>parse(v.value))
             .find((v:any)=>v.family==="assignment-bindings"&&v.key?.assignmentId===subject.assignmentId)?.payload?.intendedExecution?.template,true))})
       if(arming!==undefined&&arming!==target||confirmed!==undefined&&confirmed!==arming)nativeUnavailable()
+      // Merge seam (import-docs pre-dispatch launch witness x main post-protocol arming gate):
+      // on main the v2 protocol record is retained inside deliver(), where arm() follows within
+      // the same operation, so protocol-without-arming exists only for milliseconds. import-docs
+      // added the protected launch-readiness witness (prepareLaunch) BEFORE the original prompt
+      // dispatch; from that witness on, protocol-without-arming is a legitimate long-lived state,
+      // and a probe in that window answers exactly like main's pre-protocol state: pristine
+      // receiver with its create-time set, packet installed, nothing dispatched. Every strict
+      // check below still applies once arming, its confirmation or the dispatch itself exists
+      // (a mid-arm interruption stays fail-closed).
+      const preArm=arming===undefined&&confirmed===undefined&&await this.custody.read("initial-dispatch",e.intentId)===undefined
       const pendingDeny=r.purpose==="bound-access"&&confirmed===undefined&&same(info.permissions,denyAll)
-      if(!pendingDeny&&(arming!==target||!same(info.permissions,parse(parse(target).permissionsJSON))))nativeUnavailable()
-      if(r.purpose!=="bound-access"&&confirmed!==target)nativeUnavailable()
+      if(!pendingDeny&&!same(info.permissions,parse(parse(target).permissionsJSON)))nativeUnavailable()
+      if(!preArm&&!pendingDeny&&arming!==target)nativeUnavailable()
+      if(!preArm&&r.purpose!=="bound-access"&&confirmed!==target)nativeUnavailable()
       if(arming!==undefined||r.purpose!=="bound-access"){
         const entries=parse(original.packet),installed=await this.ctx.session.instructions.entry.list({sessionID:r.sessionID})
         if(!entries.every((entry:any)=>installed.some(value=>value.key===entry.key&&value.value===entry.value)))nativeUnavailable()
@@ -336,16 +370,64 @@ export class NativeInitialAdapter {
     }
     const after=await this.native.session.get({sessionID:r.sessionID})
     if(r.purpose==="resume"&&await this.cooperativeResume?.(r.sessionID,subject.bindingJSON)!==true)nativeUnavailable()
-    if(this.closed||!same(after,info)||await this.deployment.read("execution-profile",contextJSON(parse(r.profileJSON).key))!==deployment)nativeUnavailable()
+    if(this.closed||sessionAdmissionIdentity(after)!==sessionAdmissionIdentity(info)||await this.deployment.read("execution-profile",contextJSON(parse(r.profileJSON).key))!==deployment)nativeUnavailable()
+    return {requestDigest:hash(requestJSON),epoch:r.epoch}
+  }
+  /** Read-only controller phase observation under the service's current authority
+   * snapshot. Never calls back into service policy, changes native state or wakes
+   * a model. The current controller profile is supplied by the authenticated peer. */
+  async controllerAdmission(requestJSON:string){
+    const r=closedObject(parse(requestJSON),["sessionID","profileJSON","epoch"])
+    if(this.closed||r.sessionID!==this.controllerSessionID||typeof r.profileJSON!=="string"||
+      typeof r.epoch!=="string"||!/^[0-9a-f]{64}$/.test(r.epoch)||
+      !this.registry.bound(r.sessionID)||this.registry.scopeKind(r.sessionID)!=="controller")nativeUnavailable()
+    const receiver=this.registry.boundRecord(r.sessionID)
+    if(receiver?.scope!=="controller"||receiver.sessionID!==this.controllerSessionID||receiver.epoch!==r.epoch)nativeUnavailable()
+    const key=contextJSON(parse(r.profileJSON).key)
+    const deployment=await this.deployment.read("execution-profile",key)
+    if(deployment===undefined)nativeUnavailable()
+    const model=this.deploymentModel(r.profileJSON,deployment)
+    const selected=async(info:Awaited<ReturnType<OpenCodeClient["session"]["get"]>>)=>{
+      if(info.model)return sameModel(info.model,model.selected)
+      const models=this.native.model
+      if(!models)return false
+      const location={directory:receiver.workRoot}
+      // Primary-agent selection does not change the session's selected model.
+      // Use the same native default lookup as project preparation.
+      const fallback=(await models.default({location})).data
+      return !!fallback&&sameModel({providerID:fallback.providerID,id:fallback.id},model.selected)
+    }
+    const before=await this.native.session.get({sessionID:r.sessionID})
+    if(before.id!==r.sessionID||before.parentID||before.fork||before.revert||before.location.directory!==receiver.workRoot||
+      !await selected(before)||
+      !same(before.permissions?.slice(-primaryPermissionRules.length),primaryPermissionRules))nativeUnavailable()
+    const config=this.native.config
+    if(!config)nativeUnavailable()
+    await new NativeContextPolicy({session:this.native.session,config},this.deployment).check(r.sessionID,receiver.workRoot,r.profileJSON)
+    // Native lifecycle is owned by the harness. Exact source-cut coverage and
+    // pending-input preservation are checked by the context source adapter,
+    // not by requiring every historical tool to have a terminal status here.
+    const after=await this.native.session.get({sessionID:r.sessionID})
+    if(this.closed||sessionAdmissionIdentity(before)!==sessionAdmissionIdentity(after)||!await selected(after)||
+      await this.deployment.read("execution-profile",key)!==deployment)nativeUnavailable()
     return {requestDigest:hash(requestJSON),epoch:r.epoch}
   }
   async admitPrompt(event:SessionPrompt){
     const gate=this.gates.get(event.sessionID);if(!gate||this.closed)nativeUnavailable()
-    if(gate.closed){this.checkPrompt(event,gate);if(!this.dispatchable(await this.frame(gate)))nativeUnavailable()}
-    else await this.admitTool(event.sessionID)
+    if(event.messageID===gate.envelope.messageId){
+      this.checkPrompt(event,gate)
+      if(!this.dispatchable(await this.frame(gate)))nativeUnavailable()
+    }else{
+      // Exact envelope matching belongs to the initial dispatch, not every subsequent native
+      // user input. A follow-up cannot arrive before the original dispatch or replace launch.
+      const dispatched=await this.custody.read("initial-dispatch",gate.envelope.intentId)
+      if(dispatched!==contextJSON({digest:gate.original.digest,messageId:gate.envelope.messageId}))nativeUnavailable()
+      await this.admitTool(event.sessionID)
+    }
   }
   async prepare(subject:NativeSubject,intentId:string){
-    if(this.closed||!uuidPattern.test(intentId)||subject.executionGeneration!=="0")nativeUnavailable()
+    if(this.closed||!uuidPattern.test(intentId)||typeof subject.executionGeneration!=="string"||
+      !/^(0|[1-9][0-9]*)$/.test(subject.executionGeneration)||BigInt(subject.executionGeneration)>9223372036854775807n)nativeUnavailable()
     const frame=await this.registry.initialContext(this.controllerSessionID,subject,intentId)
     if(this.closed)nativeUnavailable()
     if(typeof frame.envelopeJSON!=="string"||hash(frame.envelopeJSON)!==frame.envelopeDigest)nativeUnavailable()
@@ -400,11 +482,45 @@ export class NativeInitialAdapter {
     if(!await this.packet(gate))nativeUnavailable()
     return gate
   }
+  /** No inbox admission or native request while preparing. The service may
+   * confirm launch readiness from this protected, same-incarnation witness. */
+  async prepareLaunch(subject:NativeSubject,intentId:string):Promise<Readonly<{preparedJSON:string|null}>|null>{
+    const gate=await this.prepare(subject,intentId),e=gate.envelope
+    const value=contextJSON({digest:gate.original.digest,messageId:e.messageId,sessionID:e.nativeSessionId,
+      packetDigest:hash(gate.original.packet),profileDigest:hash(gate.original.profileJSON),epoch:gate.original.epoch})
+    const previous=await this.custody.read("initial-prepared",intentId)
+    if(previous!==undefined){if(previous!==value)nativeUnavailable();return this.launchWitness(intentId)}
+    if(await this.custody.read("initial-dispatch",intentId)!==undefined)nativeUnavailable()
+    const before=await this.native.session.get({sessionID:e.nativeSessionId})
+    const [context,inbox]=await Promise.all([this.native.session.context({sessionID:e.nativeSessionId}),
+      this.native.session.inbox.list({sessionID:e.nativeSessionId})])
+    const frame=await this.frame(gate)
+    const template=parse(frame.assignmentJSON).payload.intendedExecution.template
+    // Session permission invariant (v3): the receiver is CREATED with the exact intended set.
+    // Verify it read-only here; a deny-all receiver is a pre-v3 legacy session and fails closed.
+    if(context.length||inbox.length||before.cost!==0||
+      !same(before.permissions,initialReleasePermissions(this.model(gate).permissions,template,true)))nativeUnavailable()
+    if(!await this.packet(gate)||!this.dispatchable(frame)||
+       sessionAdmissionIdentity(before)!==sessionAdmissionIdentity(await this.native.session.get({sessionID:e.nativeSessionId})))nativeUnavailable()
+    await this.custody.retain("initial-prepared",intentId,value)
+    return this.launchWitness(intentId)
+  }
+  /** Normalized readiness witness for the launch protocol: exactly the retained
+   * preparation record, or null when no original exists. */
+  private async launchWitness(intentId:string):Promise<Readonly<{preparedJSON:string|null}>|null>{
+    const witness=await this.witness(intentId)
+    return witness===null?null:{preparedJSON:witness.preparedJSON??null}
+  }
   async deliver(subject:NativeSubject,intentId:string){
     const gate=await this.prepare(subject,intentId),e=gate.envelope
     const dispatch=contextJSON({digest:gate.original.digest,messageId:e.messageId})
     const previous=await this.custody.read("initial-dispatch",intentId)
     if(previous!==undefined){if(previous!==dispatch)nativeUnavailable();return this.witness(intentId)}
+    const preInfo=await this.native.session.get({sessionID:e.nativeSessionId})
+    const preTemplate=parse((await this.frame(gate)).assignmentJSON).payload.intendedExecution.template
+    // v3: verify the create-time set read-only before dispatch; a legacy deny-all receiver fails closed.
+    // (The service's prepareLaunch witness, when used, additionally confirmed the same boundary.)
+    if(!same(preInfo.permissions,initialReleasePermissions(this.model(gate).permissions,preTemplate,true)))nativeUnavailable()
     await this.arm(gate)
     if(!this.dispatchable(await this.frame(gate)))nativeUnavailable()
     if(!await this.custody.retain("initial-dispatch",intentId,dispatch))return this.witness(intentId)
@@ -447,6 +563,14 @@ export class NativeInitialAdapter {
       const binding=await this.registry.inspect(sessionID)
       if(binding?.scope!=="assignment")nativeUnavailable()
       const frame=await this.frame(gate),a=parse(frame.assignmentJSON).payload
+      if(this.staged(gate)){
+        const current=await this.registry.stageContext(sessionID)
+        if(typeof current.stageJSON!=="string")nativeUnavailable()
+        const stage=parse(current.stageJSON)
+        event.system.push({type:"text",text:"Current canonical task stage (producer self-check is not acceptance): "+current.stageJSON})
+        if(stage.currentStage===null)event.system.push({type:"text",text:"All task stages have boundary records. Do not begin another coding stage; prepare the exact final result and independent review handoff."})
+        this.stageContexts.set(sessionID,hash(current.stageJSON))
+      }
       if(a.intendedExecution.template==="reviewer-v1")for(const name of Object.keys(event.tools))
          if(!reviewerToolAllowed(name))delete event.tools[name]
   }
@@ -468,6 +592,10 @@ export class NativeInitialAdapter {
     if(!gate||this.closed||gate.closed)nativeUnavailable()
     const complete=await this.packet(gate),frame=await this.frame(gate)
     if(this.gates.get(sessionID)!==gate||this.closed||gate.closed||!complete||!frame.active)nativeUnavailable()
+    if(this.staged(gate)){
+      const current=await this.registry.stageContext(sessionID)
+      if(typeof current.stageJSON!=="string"||this.stageContexts.get(sessionID)!==hash(current.stageJSON))nativeUnavailable()
+    }
     if(toolName!==undefined&&parse(frame.assignmentJSON).payload.intendedExecution.template==="reviewer-v1"&&!reviewerToolAllowed(toolName))nativeUnavailable()
   }
   async awaitBoundary(sessionID:string,signal:AbortSignal){
@@ -495,10 +623,18 @@ export class NativeInitialAdapter {
       if(h.digest!==original.digest||h.messageId!==envelope.messageId||h.sessionID!==envelope.nativeSessionId)nativeUnavailable()
     }
     const protocol=await this.protocol(original as Original,intentId)
-    return {formatVersion:protocol===undefined?1:2,envelopeJSON:original.raw,envelopeDigest:original.digest,packetDigest:hash(original.packet),epoch:original.epoch,
-      heldJSON:held??null,...(protocol===undefined?{}:{protocolJSON:protocol,
+    const prepared=await this.custody.read("initial-prepared",intentId)
+    if(prepared!==undefined){
+      const p=closedObject(parse(prepared),["digest","messageId","sessionID","packetDigest","profileDigest","epoch"])
+      if(p.digest!==original.digest||p.messageId!==envelope.messageId||p.sessionID!==envelope.nativeSessionId||
+        p.packetDigest!==hash(original.packet)||p.profileDigest!==hash(original.profileJSON)||p.epoch!==original.epoch)nativeUnavailable()
+    }
+    const version=protocol===undefined&&prepared===undefined?1:2
+    return {formatVersion:version,envelopeJSON:original.raw,envelopeDigest:original.digest,packetDigest:hash(original.packet),epoch:original.epoch,
+      heldJSON:held??null,...(version===2?{protocolJSON:protocol??null,
         armingJSON:await this.custody.read("initial-arming",intentId)??null,
-        armingConfirmedJSON:await this.custody.read("initial-arming-confirmed",intentId)??null})}
+        armingConfirmedJSON:await this.custody.read("initial-arming-confirmed",intentId)??null,
+        preparedJSON:prepared??null}:{})}
   }
   async release(sessionID:string){
     const gate=this.gates.get(sessionID);if(!gate||this.closed)nativeUnavailable()
@@ -540,7 +676,7 @@ export class NativeInitialAdapter {
     if(!(await this.frame(gate)).active||this.closed||this.gates.get(sessionID)!==gate)nativeUnavailable()
     gate.closed=false;gate.resolve()
   }
-  async close(){this.closed=true;for(const gate of this.gates.values()){
+  async close(){if(this.closed)return;this.closed=true;for(const gate of this.gates.values()){
     const error=new Error("initial native admission closed; reconcile original effects");gate.reject(error);gate.heldReject(error)
-  }}
+  }for(const registration of this.registrations.splice(0).reverse())await registration.dispose()}
 }

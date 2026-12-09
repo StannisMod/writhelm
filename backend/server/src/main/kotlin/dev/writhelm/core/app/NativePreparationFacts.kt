@@ -93,6 +93,10 @@ internal class CanonicalTaskDecisionFacts(private val delegate: H1RuntimeFacts):
             when(val op=command.operation) {
                 is CCreateTaskRevisionOperation -> op.value.data
                 is CReserveAssignmentOperation -> state.work.getValue(command.projectId).task(op.value.task)
+                is CRequestNativeTransitionOperation -> {
+                    val work=state.work.getValue(command.projectId)
+                    work.task(work.assignment(op.value.assignmentId).task)
+                }
                 else -> return original
             }
         } catch(_: Exception) { return original }
@@ -217,6 +221,35 @@ internal fun verifiedDispatchClosureAssessment(state:H1BoundState,command:Dispat
     } catch(_:Exception) { null }
 }
 
+/** Current read-only native observation of exact retained source inputs. This does not
+ * authorize reservation, create retention effects or qualify an execution profile. */
+private fun declaredNativeInputs(state:H1BoundState,command:WorkCommand):Triple<WorkKey.TaskRevision,WorkReference,WorkKey.Profile>? {
+    val reserve=(command.operation as? CReserveAssignmentOperation)?.value
+    if(reserve!=null)return Triple(reserve.task,reserve.manifest,reserve.profile)
+    val request=(command.operation as? CRequestNativeTransitionOperation)?.value ?: return null
+    if(request.transition !in setOf("start","resume"))return null
+    val a=state.work.getValue(command.projectId).assignment(request.assignmentId)
+    if(a.generation!=request.expectedGeneration || a.binding==null)return null
+    return Triple(a.task,a.manifest,a.profile)
+}
+
+internal class NativeReservationSourceFacts(private val delegate:H1RuntimeFacts,
+    private val observe:(H1BoundState,WorkCommand,WSnapshot)->Boolean):H1RuntimeFacts {
+    override fun capture(state:H1BoundState,command:WorkCommand):H1ObservedFacts {
+        val original=delegate.capture(state,command)
+        if(original.basis!=state.basis)return original
+        val selection=try{declaredNativeInputs(state,command)}catch(_:Exception){null} ?: return original
+        val snapshots=try {state.work.getValue(command.projectId).task(selection.first).base?.code.orEmpty()}
+            catch(_:Exception){return original}
+        val retained=snapshots.filter { snapshot ->
+            snapshot.commit!=null && snapshot.dirtyContentDigest==null &&
+                try{observe(state,command,snapshot)}catch(_:Exception){false}
+        }
+        return H1ObservedFacts(original.basis,original.facts.copy(
+            retainedSnapshots=original.facts.retainedSnapshots+retained),original.qualifiedProfiles,original.executionAdmission)
+    }
+}
+
 /** Check declared reservation inputs at the captured head. This does not create or remove a gap,
  * qualify a profile, prove a full assignment packet, or establish discovery of undeclared norms. */
 internal class DeclaredPrebindingInputVerifier(private val observations:H1RuntimeFacts):ReservationProofControl {
@@ -224,16 +257,16 @@ internal class DeclaredPrebindingInputVerifier(private val observations:H1Runtim
     override fun packet(state:H1BoundState,command:WorkCommand):ReservationPacketProof?=null
     override fun inputs(state:H1BoundState,command:WorkCommand):ReservationInputProof? {
         return try {
-            val op=(command.operation as? CReserveAssignmentOperation)?.value ?: return null
+            val selection=declaredNativeInputs(state,command) ?: return null
             val observed=observations.capture(state,command)
             if(observed.basis!=state.basis)return null
             val facts=observed.facts;val work=state.work.getValue(command.projectId)
             if(work.modelVersion!=4)return null
-            val task=work.task(op.task)
-            val manifest=(work.resolve(op.manifest).payload as? WInputManifestsPayload)?.value ?: return null
-            val profile=work.reference(WorkFamily.PROFILES,op.profile)
-            if(task.state!="executable" || task.unresolved.isNotEmpty() || task.executionProfile!=op.profile ||
-                manifest.task!=op.task || manifest.base!=task.base || manifest.knownGaps.isNotEmpty() ||
+            val task=work.task(selection.first)
+            val manifest=(work.resolve(selection.second).payload as? WInputManifestsPayload)?.value ?: return null
+            val profile=work.reference(WorkFamily.PROFILES,selection.third)
+            if(task.state!="executable" || task.unresolved.isNotEmpty() || task.executionProfile!=selection.third ||
+                manifest.task!=selection.first || manifest.base!=task.base || manifest.knownGaps.isNotEmpty() ||
                 task.kind in setOf("implementation","remediation") && task.approvedDesign.isEmpty() ||
                 task.approvedDesign.any { it !in facts.approvedDecisions })return null
             val base=task.base ?: return null
@@ -262,7 +295,7 @@ internal class DeclaredPrebindingInputVerifier(private val observations:H1Runtim
                 if(result.task!=dependency.producer || manifest.items.none { it.mandatory && (it.source as? WSourceVariant2Value)?.value?.reference==ref })return null
             }
             val fingerprint=WorkCodec().fingerprint(command)
-            ReservationInputProof(state.basis,command.projectId,fingerprint,op.task,op.manifest,profile)
+            ReservationInputProof(state.basis,command.projectId,fingerprint,selection.first,selection.second,profile)
         }catch(_:Exception){null}
     }
 }
@@ -272,26 +305,26 @@ internal class DeclaredPrebindingInputVerifier(private val observations:H1Runtim
 internal class ReservationProofFacts(private val delegate: H1RuntimeFacts,private val proofs: ReservationProofControl): H1RuntimeFacts {
     override fun capture(state: H1BoundState,command: WorkCommand): H1ObservedFacts {
         val original=delegate.capture(state,command)
-        val op=(command.operation as? CReserveAssignmentOperation)?.value ?: return original
+        val selection=try{declaredNativeInputs(state,command)}catch(_:Exception){null} ?: return original
         if(original.basis!=state.basis)return original
         val expected=try {
             val work=state.work.getValue(command.projectId)
-            val task=work.task(op.task)
-            val profile=work.reference(WorkFamily.PROFILES,op.profile)
-            val manifest=(work.resolve(op.manifest).payload as? WInputManifestsPayload)?.value ?: return original
-            if(op.manifest.identity.family!=WorkFamily.INPUT_MANIFESTS || manifest.task!=op.task ||
-                task.base!=manifest.base || task.executionProfile!=op.profile || manifest.knownGaps.isNotEmpty())return original
+            val task=work.task(selection.first)
+            val profile=work.reference(WorkFamily.PROFILES,selection.third)
+            val manifest=(work.resolve(selection.second).payload as? WInputManifestsPayload)?.value ?: return original
+            if(selection.second.identity.family!=WorkFamily.INPUT_MANIFESTS || manifest.task!=selection.first ||
+                task.base!=manifest.base || task.executionProfile!=selection.third || manifest.knownGaps.isNotEmpty())return original
             val fingerprint=WorkCodec().fingerprint(command)
             ReservationProfileProof(state.basis,command.projectId,fingerprint,profile) to
-                ReservationPacketProof(state.basis,command.projectId,fingerprint,op.task,op.manifest,profile)
+                ReservationPacketProof(state.basis,command.projectId,fingerprint,selection.first,selection.second,profile)
         } catch(_: Exception) { return original }
         val profile=try { proofs.profile(state,command)==expected.first } catch(_: Exception) { false }
         val packet=try { proofs.packet(state,command)==expected.second } catch(_: Exception) { false }
         val input=if(state.work.getValue(command.projectId).modelVersion==4)try {
-            proofs.inputs(state,command)==ReservationInputProof(state.basis,command.projectId,expected.second.command,op.task,op.manifest,expected.second.profile)
+            proofs.inputs(state,command)==ReservationInputProof(state.basis,command.projectId,expected.second.command,selection.first,selection.second,expected.second.profile)
         } catch(_:Exception) { false } else false
-        val facts=original.facts.copy(verifiedPackets=if(packet)original.facts.verifiedPackets+op.manifest else original.facts.verifiedPackets,
-            prebindingClosures=if(input)original.facts.prebindingClosures+WorkPrebindingClosure(op.task,op.manifest,op.profile,expected.second.command) else original.facts.prebindingClosures)
+        val facts=original.facts.copy(verifiedPackets=if(packet)original.facts.verifiedPackets+selection.second else original.facts.verifiedPackets,
+            prebindingClosures=if(input)original.facts.prebindingClosures+WorkPrebindingClosure(selection.first,selection.second,selection.third,expected.second.command) else original.facts.prebindingClosures)
         return H1ObservedFacts(original.basis,facts,
             if(profile)original.qualifiedProfiles+expected.first.profile else original.qualifiedProfiles,original.executionAdmission)
     }
@@ -320,7 +353,7 @@ internal class NativeResultDiffTransportProof(private val native:NativeResultDif
         val execution=assignment.execution ?: return null
         val base=work.task(assignment.task).base?.code?.singleOrNull() ?: return null
         val result=data.artifacts.singleOrNull() ?: return null
-        if(data.assignment.generation!=0L || assignment.executionGeneration!=0L || assignment.state!="active")return null
+        if(data.assignment.generation!=assignment.executionGeneration || assignment.state!="active")return null
         val raw=native.resultDiffProof(data.assignment.assignmentId,data.assignment.generation,result) ?: return null
         val frame=raw.fields("formatVersion","preparationJSON","resultJSON","diffSha256","diffByteLength")
         workRequire(frame.getValue("formatVersion").long()==1L,WorkProblem.INVALID_SUBJECT)
@@ -328,7 +361,7 @@ internal class NativeResultDiffTransportProof(private val native:NativeResultDif
             .fields("formatVersion","assignmentId","generation","intentId","workspaceId","intendedExecution","taskJSON","profileJSON",
                 "baseJSON","snapshotJSON","artifactLocatorId","epoch","directory","agent","model")
         workRequire(job.getValue("formatVersion").long()==1L && uuid(job.getValue("assignmentId"))==data.assignment.assignmentId &&
-            job.getValue("generation").string()=="0" && uuid(job.getValue("workspaceId"))==assignment.workspaceId &&
+             job.getValue("generation").string()==data.assignment.generation.toString() && uuid(job.getValue("workspaceId"))==assignment.workspaceId &&
             job.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) &&
             decodeWExecutionIntent(job.getValue("intendedExecution"))==assignment.intendedExecution &&
             identityCodec.decodeKey(WorkFamily.TASK_REVISIONS,job.getValue("taskJSON").string().toByteArray())==assignment.task &&
@@ -374,11 +407,34 @@ internal class NativeResultDiffFacts(private val delegate:H1RuntimeFacts,private
 
 internal fun interface NativeResultRetentionRawControl {
     fun retentionProof(assignment:UUID,generation:Long,execution:UUID,result:WSnapshot):JsonValue?
+    fun stageBoundaryProof(assignment:UUID,generation:Long,execution:UUID,result:WSnapshot):JsonValue?=null
+    fun retainStageBoundary(assignment:UUID,generation:Long,execution:UUID,stage:UUID,
+        request:UUID,fingerprint:Digest,result:WSnapshot):JsonValue?=null
+    fun stageBoundaryOriginal(request:UUID,fingerprint:Digest):JsonValue?=null
 }
 
 /** A separately configured qualification must establish the retention profile's actual storage,
  * synchronization and recovery guarantees. Neither a native transport secret nor a ref supplies it. */
 internal fun interface ResultRetentionQualification { fun qualified(state:H1BoundState,command:WorkCommand):Boolean }
+
+/** Same exact original binding in current admission and original-H audit.
+ * This only validates an already protected custody original; no live worktree read. */
+internal fun validNativeStageBoundary(raw:JsonValue,controller:UUID,host:UUID,task:WorkKey.TaskRevision,
+    boundary:WorkStageBoundary,request:UUID,fingerprint:Digest):Boolean = try {
+    val snapshot=boundary.snapshots.single()
+    val frame=StrictJson.decode(raw.string().toByteArray(),JsonLimits(bytes=65536,stringBytes=32768))
+        .fields("formatVersion","request","controllerId","hostId","task","preparationDigest","diffSha256","diffByteLength")
+    val expected=obj("assignmentId" to uuid(boundary.assignment.assignmentId),
+        "generation" to str(boundary.assignment.generation.toString()),"executionId" to uuid(boundary.executionId),
+        "stageId" to uuid(boundary.stageId),"requestKey" to uuid(request),"commandFingerprint" to digest(fingerprint),
+        "snapshot" to encodeWSnapshot(snapshot))
+    digest(frame.getValue("preparationDigest"));digest(frame.getValue("diffSha256"))
+    frame.getValue("formatVersion")==num(1) &&
+        StrictJson.encode(frame.getValue("request")).contentEquals(StrictJson.encode(expected)) &&
+        uuid(frame.getValue("controllerId"))==controller && uuid(frame.getValue("hostId"))==host &&
+        identityCodec.decodeKey(WorkFamily.TASK_REVISIONS,StrictJson.encode(frame.getValue("task")))==task &&
+        frame.getValue("diffByteLength").long()>=0
+}catch(_:Exception){false}
 
 /** Optional, fail-closed service adapter. Caller authentication and submit permission remain in the
  * ordinary work reduction; this is a read-only exact-result observation, never an effect dispatch. */
@@ -387,31 +443,52 @@ internal class NativeResultRetentionFacts(private val delegate:H1RuntimeFacts,pr
     override fun capture(state:H1BoundState,command:WorkCommand):H1ObservedFacts {
         val original=delegate.capture(state,command)
         if(original.basis!=state.basis)return original
-        val data=(command.operation as? CSubmitResultOperation)?.value?.data ?: return original
+        val submitted=(command.operation as? CSubmitResultOperation)?.value?.data
+        val checkpoint=(command.operation as? CRecordCheckpointOperation)?.value?.data
+        val task=submitted?.task ?: checkpoint?.task ?: return original
+        val subject=submitted?.assignment ?: checkpoint!!.assignment
+        val manifest=submitted?.manifest ?: checkpoint!!.manifest
+        val artifacts=submitted?.artifacts ?: checkpoint!!.artifacts
+        if(submitted==null && checkpoint?.stageResults.isNullOrEmpty())return original
         return try {
-            val work=state.work.getValue(command.projectId);val assignment=work.assignment(data.assignment.assignmentId)
+            val work=state.work.getValue(command.projectId);val assignment=work.assignment(subject.assignmentId)
             val execution=assignment.execution ?: return original
             val delegation=assignment.delegationId?.let { state.authority.delegations[it] } ?: return original
             val credential=state.authority.credentials[execution.credentialId] ?: return original
             val base=work.task(assignment.task).base?.code?.singleOrNull() ?: return original
-            val result=data.artifacts.singleOrNull() ?: return original
-            if(assignment.state!="active" || data.assignment.generation!=0L || assignment.executionGeneration!=0L ||
-                assignment.task!=data.task || assignment.manifest!=data.manifest ||
+            val result=artifacts.singleOrNull() ?: return original
+            if(assignment.state!="active" || subject.generation!=assignment.executionGeneration ||
+                assignment.task!=task || assignment.manifest!=manifest ||
                 execution.executionId!=assignment.intendedExecution.executionId ||
                 delegation.status!=CredentialStatus.ACTIVE || credential.credential.status!=CredentialStatus.ACTIVE ||
                 credential.credential.replacedBy!=null || credential.scope!=CredentialScope.Assignment(delegation.id) ||
-                delegation.binding.assignmentId!=data.assignment.assignmentId || delegation.binding.executionGeneration!=data.assignment.generation ||
+                delegation.binding.assignmentId!=subject.assignmentId || delegation.binding.executionGeneration!=subject.generation ||
                 delegation.binding.executionId!=execution.executionId || base.commit==null || result.commit==null ||
                 base.dirtyContentDigest!=null || result.dirtyContentDigest!=null || base.repositoryId!=result.repositoryId ||
                 base.commit.algorithm!=result.commit.algorithm || !qualification.qualified(state,command))return original
-            val raw=native.retentionProof(data.assignment.assignmentId,data.assignment.generation,execution.executionId,result) ?: return original
+            if(checkpoint!=null){
+                val prior=assignment.checkpoint?.let {(work.resolve(it).payload as WCheckpointsPayload).value.stageResults}.orEmpty()
+                if(checkpoint.stageResults.size!=prior.size+1 || checkpoint.stageResults.take(prior.size)!=prior)return original
+                val fingerprint=WorkCodec(modelVersion=work.modelVersion).fingerprint(command)
+                val retained=native.retainStageBoundary(subject.assignmentId,subject.generation,execution.executionId,
+                    checkpoint.stageResults.last().stageId,command.requestKey,fingerprint,result) ?: return original
+                if(retained===JNull || retained!=native.stageBoundaryOriginal(command.requestKey,fingerprint))return original
+                if(!validNativeStageBoundary(retained,assignment.intendedExecution.controllerId,execution.nativeHostId,task,
+                    WorkStageBoundary(subject,execution.executionId,checkpoint.stageResults.last().stageId,setOf(result)),
+                    command.requestKey,fingerprint))return original
+            }
+            val raw=native.retentionProof(subject.assignmentId,subject.generation,execution.executionId,result) ?: return original
             if(raw===JNull)return original
             val frame=StrictJson.decode(raw.string().toByteArray(),JsonLimits(bytes=65536,stringBytes=32768))
                 .fields("formatVersion","assignmentId","generation","executionId","snapshot")
-            if(frame.getValue("formatVersion").long()!=1L || uuid(frame.getValue("assignmentId"))!=data.assignment.assignmentId ||
-                frame.getValue("generation").string()!=data.assignment.generation.toString() ||
+            if(frame.getValue("formatVersion").long()!=1L || uuid(frame.getValue("assignmentId"))!=subject.assignmentId ||
+                frame.getValue("generation").string()!=subject.generation.toString() ||
                 uuid(frame.getValue("executionId"))!=execution.executionId || decodeWSnapshot(frame.getValue("snapshot"))!=result)return original
-            H1ObservedFacts(original.basis,original.facts.copy(retainedSnapshots=original.facts.retainedSnapshots+result),original.qualifiedProfiles,original.executionAdmission)
+            val boundaries=if(checkpoint==null)original.facts.stageBoundaries else
+                original.facts.stageBoundaries+WorkStageBoundary(subject,execution.executionId,
+                    checkpoint.stageResults.last().stageId,setOf(result))
+            H1ObservedFacts(original.basis,original.facts.copy(retainedSnapshots=original.facts.retainedSnapshots+result,
+                stageBoundaries=boundaries),original.qualifiedProfiles,original.executionAdmission)
         } catch(_:Exception) { original }
     }
 }
@@ -465,7 +542,17 @@ internal class NativePreparationFacts(private val delegate:H1RuntimeFacts,privat
     }
     internal fun observe(state:H1BoundState,project:UUID,bind:CBindAssignment):Pair<WorkNativeObservation,WSnapshot>? {
         val work=state.work.getValue(project);val a=work.assignment(bind.assignmentId)
-        if(a.executionGeneration!=0L)return null // later generations need their explicit rebind/recovery producer
+        if(a.executionGeneration!=0L) {
+            val predecessor=WAssignmentSubject(bind.assignmentId,a.executionGeneration-1)
+            val checkpoint=a.checkpoint?.let { (work.resolve(it).payload as WCheckpointsPayload).value } ?: return null
+            val recovery=a.recovery?.let { (work.resolve(it).payload as WRecoveriesPayload).value } ?: return null
+            val prior=work.binding(predecessor).execution
+            workRequire(checkpoint.assignment==predecessor && recovery.assignment==predecessor &&
+                recovery.decision in setOf("not-started","bind-existing","revoked-isolated") &&
+                prior.workspaceId==a.workspaceId && prior.nativeHostId==a.intendedExecution.nativeHostId &&
+                prior.executionId!=a.intendedExecution.executionId &&
+                prior.nativeSessionId!=a.intendedExecution.nativeSessionId,WorkProblem.INVALID_BINDING)
+        }
         val raw=native.preparationProof(bind.assignmentId,a.executionGeneration) ?: return null
         val version=(raw as? JObject)?.entries?.get("formatVersion")?.long()
         val frame=raw.fields("formatVersion","preparationJSON","snapshotJSON","contextCount","inboxCount","nativeRunning","nativeJSON",
@@ -475,7 +562,7 @@ internal class NativePreparationFacts(private val delegate:H1RuntimeFacts,privat
         val job=StrictJson.decode(frame.getValue("preparationJSON").string().toByteArray(),JsonLimits(bytes=2*1024*1024,stringBytes=1024*1024))
             .fields("formatVersion","assignmentId","generation","intentId","workspaceId","intendedExecution","taskJSON","profileJSON",
                 "baseJSON","snapshotJSON","artifactLocatorId","epoch","directory","agent","model")
-        val subject=WAssignmentSubject(bind.assignmentId,0)
+        val subject=WAssignmentSubject(bind.assignmentId,a.executionGeneration)
         if(origin!=null){
             val p=StrictJson.decode(frame.getValue("protocolJSON").string().toByteArray())
                 .fields("formatVersion","kind","preparationDigest","originHostId","originSessionID","originEpoch","workerHostId","workerEpoch")
@@ -487,8 +574,7 @@ internal class NativePreparationFacts(private val delegate:H1RuntimeFacts,privat
                 uuid(p.getValue("workerHostId"))==a.intendedExecution.nativeHostId &&
                 p.getValue("workerEpoch").string()==epoch && job.getValue("epoch").string()==epoch,WorkProblem.INVALID_BINDING)
         }
-        workRequire(job.getValue("formatVersion").long()==1L && uuid(job.getValue("assignmentId"))==bind.assignmentId && job.getValue("generation").string()=="0" &&
-            uuid(job.getValue("intentId"))==bind.intentId && a.currentIntent==WorkKey.Id(project,bind.intentId) &&
+        workRequire(job.getValue("formatVersion").long()==1L && uuid(job.getValue("assignmentId"))==bind.assignmentId && job.getValue("generation").string()==a.executionGeneration.toString() &&            uuid(job.getValue("intentId"))==bind.intentId && a.currentIntent==WorkKey.Id(project,bind.intentId) &&
             uuid(job.getValue("workspaceId"))==a.workspaceId && job.getValue("epoch").string().matches(Regex("[0-9a-f]{64}")) &&
             decodeWExecutionIntent(job.getValue("intendedExecution"))==a.intendedExecution && a.state=="reserved",WorkProblem.INVALID_BINDING)
         workRequire(identityCodec.decodeKey(WorkFamily.TASK_REVISIONS,job.getValue("taskJSON").string().toByteArray())==a.task &&
@@ -514,7 +600,7 @@ internal class NativePreparationFacts(private val delegate:H1RuntimeFacts,privat
         val metadata=n.getValue("metadata").fields("writhelm").getValue("writhelm").fields("kind","assignmentId","executionGeneration",
             "controllerId","executionId","workspaceId","taskJSON","profileKeyJSON")
         workRequire(metadata.getValue("kind").string()=="passive-preparation-v1" && uuid(metadata.getValue("assignmentId"))==bind.assignmentId &&
-            metadata.getValue("executionGeneration").string()=="0" && uuid(metadata.getValue("controllerId"))==a.intendedExecution.controllerId &&
+            metadata.getValue("executionGeneration").string()==a.executionGeneration.toString() && uuid(metadata.getValue("controllerId"))==a.intendedExecution.controllerId &&
             uuid(metadata.getValue("executionId"))==a.intendedExecution.executionId && uuid(metadata.getValue("workspaceId"))==a.workspaceId &&
             metadata.getValue("taskJSON")==job.getValue("taskJSON") && identityCodec.decodeKey(WorkFamily.PROFILES,
                 metadata.getValue("profileKeyJSON").string().toByteArray())==a.profile,WorkProblem.INVALID_BINDING)
@@ -523,7 +609,7 @@ internal class NativePreparationFacts(private val delegate:H1RuntimeFacts,privat
         val key=state.authority.credentials.values.singleOrNull { it.scope==CredentialScope.Assignment(delegation.id) &&
             it.credential.status==CredentialStatus.ACTIVE && it.credential.replacedBy==null } ?: return null
         val b=delegation.binding
-        workRequire(b.assignmentId==bind.assignmentId && b.executionGeneration==0L && b.executionId==a.intendedExecution.executionId &&
+        workRequire(b.assignmentId==bind.assignmentId && b.executionGeneration==a.executionGeneration && b.executionId==a.intendedExecution.executionId &&
             b.controllerId==a.intendedExecution.controllerId && b.taskId==a.task.taskId,WorkProblem.INVALID_BINDING)
         val intent=(work.record(WorkFamily.NATIVE_INTENTS,WorkKey.Id(project,bind.intentId)).payload as WNativeIntentsPayload).value
         val execution=WExecution(b.executionId,b.principalId,key.credential.id,a.intendedExecution.nativeHostId,a.intendedExecution.nativeSessionId,a.workspaceId)

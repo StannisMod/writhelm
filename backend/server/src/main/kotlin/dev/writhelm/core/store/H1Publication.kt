@@ -3,8 +3,11 @@ package dev.writhelm.core.store
 
 import dev.writhelm.core.codec.*
 import dev.writhelm.core.work.*
+import dev.writhelm.core.knowledge.KnowledgeReference
+import dev.writhelm.core.workflow.ApprovalTrace
 
-/** Closed frozen-v2 journal catalogue. This is not command payload admission or domain policy. */
+/** Closed command3 catalogue with the separately activated import-namespace1 extension.
+ * This is not command payload admission or domain policy. Existing work/auth shapes stay unchanged. */
 internal object H1Catalog {
     val authOperations=setOf("register_project","register_controller","replace_work_grants","register_delegation","rotate_delegated_credential","revoke_delegated_credential","revoke_delegation")
     val resultFamilies=mapOf(
@@ -25,7 +28,7 @@ internal object H1Catalog {
         "confirm_condition" to "condition-confirmations", "prepare_continuation" to "continuations",
         "observe_continuation" to "continuations")
     val workOperations=resultFamilies.keys
-    val operations=workOperations+authOperations
+    val operations=workOperations+authOperations+ImportPublicationCatalog.operations
     val authCodes=authRejections+setOf("AUTH_DUPLICATE_ID","AUTH_STALE_DELEGATION","AUTH_STALE_ASSIGNMENT","AUTH_INVALID_BINDING","AUTH_TEMPLATE_CONFLICT","AUTH_SCOPE_CLOSED")
     private val immutableCodes=setOf("BLOCKED_INPUT","DIGEST_MISMATCH","DUPLICATE_ID","FOREIGN_REFERENCE","INVALID_REFERENCE","MISSING_BODY","NOT_FOUND")
     private val ownCodes=setOf("DIGEST_MISMATCH","DUPLICATE_ID","INCOMPLETE_HANDOFF","INVALID_REFERENCE","INVALID_SUBJECT","MISSING_BODY","STALE_GENERATION","WRONG_ASSIGNMENT")
@@ -108,4 +111,6 @@ internal class H1PublicationBindings(
     val validateRecord: (RecordKey,ByteArray,Boolean)->Unit,
     val preflight: (StoreSnapshot,StoreCommand,AuthenticatedActor)->Unit,
     val validateBoundary: (parentH: StoreSnapshot,candidateC: StoreSnapshot,receipt: Receipt)->Unit,
+    /** Mandatory only for the import-enabled profile; null grants no imported authority. */
+    val importedAuthority: ((StoreSnapshot)->Map<KnowledgeReference,ApprovalTrace>)? = null,
 )

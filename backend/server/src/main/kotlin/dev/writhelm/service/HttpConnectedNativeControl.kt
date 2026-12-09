@@ -4,6 +4,7 @@ package dev.writhelm.service
 import dev.writhelm.core.app.*
 import dev.writhelm.core.codec.*
 import dev.writhelm.core.knowledge.*
+import dev.writhelm.core.store.*
 import dev.writhelm.core.work.*
 import java.net.URI
 import java.net.http.HttpClient
@@ -16,7 +17,7 @@ import java.util.Base64
  * only by trusted startup and its separate retained proof, never a command/tool argument. Effects
  * are never retried here. Immutable reconcile deliberately does NOT first retain/re-authorize the
  * envelope: application runtime-facts capture can own the monitor during that call. */
-internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): ConnectedNativeControl,NativeSourceProofControl,NativePreparationProofControl,NativeInitialProofControl,NativeResultDiffRawControl,NativeResultRetentionRawControl,NativePreparedSourceControl,AutoCloseable {
+internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): ConnectedNativeControl,NativeSourceProofControl,NativePreparationProofControl,NativeInitialProofControl,NativeResultDiffRawControl,NativeResultRetentionRawControl,NativePreparedSourceControl,AutoCloseable,ImportObservationCustody,ImportCleanupPlanCustody,ImportCleanupReceipts {
     private val origin=HttpProfile(origin).origin
     private val proof=proof.copyOf().also { require(it.size==32) }
     private val client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build()
@@ -67,13 +68,14 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
     }
     /** Authenticated logical-host observation; legacy type/name retained temporarily for callers.
      * Digest describes the selected protocol, never executable bytes or process attestation. */
-    fun observeHostCapability(epoch: String,version: String): ObservedNativeProcess?=try {
+    fun observeHostCapability(epoch: String,version: String?=null): ObservedNativeProcess?=try {
         val current=startupIdentity()
         workRequire(current.getValue("epoch").string()==epoch,WorkProblem.NATIVE_UNKNOWN)
         val capability=call("host-capabilities").fields("version","protocol")
-        workRequire(capability.getValue("version").string()==version &&
+        val actualVersion=capability.getValue("version").string()
+        workRequire(actualVersion in setOf("2.2.5","2.4.2") && (version==null || actualVersion==version) &&
             capability.getValue("protocol").string()=="native-logical-host-v2",WorkProblem.NATIVE_UNKNOWN)
-        ObservedNativeProcess(version,Digest.of("native-logical-host-v2:$version".toByteArray()),epoch)
+        ObservedNativeProcess(actualVersion,Digest.of("native-logical-host-v2:$actualVersion".toByteArray()),epoch)
     } catch(_: Exception) { null }
     /** Narrow immutable source witness, not a raw artifact disclosure. May be called by runtime
      * capture under the service monitor: receiving peer must not query current service policy. */
@@ -85,6 +87,69 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
     override fun initialProof(intent:java.util.UUID):JsonValue?=try {
         call("initial-proof","intentId" to uuid(intent),maximum=1024*1024,stringMaximum=512*1024)
     }catch(_:Exception){null}
+    /** Reuses the existing protected native peer. Retaining metadata neither observes files nor
+     * performs cleanup; no model command can select the peer, custody kind or native path. */
+    override fun retain(locatorId:java.util.UUID,bytes:ByteArray) {
+        try {
+            val retained=RetainedImportEvidence.decode(StrictJson.decode(bytes,JsonLimits(bytes=2*1024*1024,
+                stringBytes=65536,collection=8192,tokens=200000)))
+            if(retained.locatorId!=locatorId || !retained.bytes().contentEquals(bytes))
+                fail(StoreProblem.INTEGRITY)
+            val result=call("import-observation-retain","locatorId" to uuid(locatorId),"rawJSON" to str(bytes.toString(Charsets.UTF_8)))
+            if(result!=JBoolean(true))fail(StoreProblem.UNAVAILABLE)
+        }catch(e:StoreFault) { throw e }
+        catch(_:Exception) { fail(StoreProblem.UNAVAILABLE) }
+    }
+    override fun original(locatorId:java.util.UUID):ByteArray? {
+        return try {
+            val result=call("import-observation-proof","locatorId" to uuid(locatorId),
+                maximum=4*1024*1024,stringMaximum=2*1024*1024)
+            if(result==JNull)null else result.string().toByteArray(Charsets.UTF_8)
+        }catch(_:Exception) { fail(StoreProblem.UNAVAILABLE) }
+    }
+    /** Private prepared-intent dispatch, never a model edit/path command. The native
+     * peer must independently resolve current admission and its retained plan.
+     * Transport loss means unknown; callers must use explicit recovery, not retry APPLY. */
+    fun cleanupImport(intentId:java.util.UUID,recover:Boolean=false):JsonValue =
+        call("import-cleanup","intentId" to uuid(intentId),"mode" to str(if(recover)"recover" else "apply"))
+    /** Retained original only, safe for historical audit without current source reads. */
+    fun cleanupImportOriginal(intentId:java.util.UUID):ByteArray? {
+        val result=call("import-cleanup-proof","intentId" to uuid(intentId))
+        return if(result==JNull)null else result.string().toByteArray(Charsets.UTF_8)
+    }
+    override fun cleanupReceiptOriginal(intent:java.util.UUID)=cleanupImportOriginal(intent)
+    fun checkpointImport(importId:java.util.UUID):ByteArray =
+        call("import-git-checkpoint","importId" to uuid(importId)).string().toByteArray(Charsets.UTF_8)
+    fun importGitProof(importId:java.util.UUID,plan:Digest):JsonValue =
+        call("import-git-proof","importId" to uuid(importId),"cleanupPlan" to digest(plan))
+    fun fenceImportOwnership(importId:java.util.UUID,transferId:java.util.UUID):JsonValue =
+        call("import-ownership-fence","importId" to uuid(importId),"transferId" to uuid(transferId))
+    override fun stageBoundaryProof(assignment:java.util.UUID,generation:Long,execution:java.util.UUID,result:WSnapshot):JsonValue?=
+        call("stage-boundary-proof","assignmentId" to uuid(assignment),"generation" to str(generation.toString()),
+            "executionId" to uuid(execution),"snapshot" to encodeWSnapshot(result))
+    override fun retainStageBoundary(assignment:java.util.UUID,generation:Long,execution:java.util.UUID,
+        stage:java.util.UUID,request:java.util.UUID,fingerprint:Digest,result:WSnapshot):JsonValue?=
+        call("stage-boundary-retain","request" to obj("assignmentId" to uuid(assignment),
+            "generation" to str(generation.toString()),"executionId" to uuid(execution),"stageId" to uuid(stage),
+            "requestKey" to uuid(request),"commandFingerprint" to digest(fingerprint),"snapshot" to encodeWSnapshot(result)))
+    override fun stageBoundaryOriginal(request:java.util.UUID,fingerprint:Digest):JsonValue?=
+        call("stage-boundary-original","requestKey" to uuid(request),"commandFingerprint" to digest(fingerprint))
+    override fun cleanupPlanOriginal(key:String):ByteArray? {
+        val result=call("import-cleanup-plan-proof","key" to str(key),maximum=3*1024*1024,stringMaximum=2*1024*1024)
+        return if(result==JNull)null else result.string().toByteArray(Charsets.UTF_8)
+    }
+    override fun retainCleanupPlan(key:String,bytes:ByteArray) {
+        if(call("import-cleanup-plan-retain","key" to str(key),"rawJSON" to str(bytes.toString(Charsets.UTF_8)))!=JBoolean(true))
+            fail(StoreProblem.UNAVAILABLE)
+    }
+    fun controllerAdmission(state:H1BoundState,project:java.util.UUID,sessionID:String,profile:WorkKey.Profile,epoch:String):Boolean=try {
+        val work=state.work.getValue(project)
+        val request=StrictJson.encode(obj("sessionID" to str(sessionID),
+            "profileJSON" to str(WorkCodec(modelVersion=work.modelVersion).encodeRecord(work.record(WorkFamily.PROFILES,profile),true).decodeToString()),
+            "epoch" to str(epoch))).decodeToString()
+        val proof=call("controller-admission","requestJSON" to str(request)).fields("requestDigest","epoch")
+        digest(proof.getValue("requestDigest"))==Digest.of(request.toByteArray()) && proof.getValue("epoch").string()==epoch
+    }catch(_:Exception){false}
     fun executionAdmission(state:H1BoundState,project:java.util.UUID,subject:WAssignmentSubject,purpose:String,epoch:String):Boolean=try {
         val work=state.work.getValue(project)
         val a=work.assignment(subject.assignmentId)
@@ -155,6 +220,11 @@ internal class HttpConnectedNativeControl(origin: String,proof: ByteArray): Conn
         call("pause","key" to str(key),"digest" to value.entries.getValue("digest"),"intent" to uuid(intent.id))
     }
     override fun reconcilePause(target: ConnectedBindingTarget,intent: WorkKey.Id): WorkNativeObservation?=null
+    fun reservationSource(snapshot:WSnapshot):Boolean=try {
+        val raw=StrictJson.encode(encodeWSnapshot(snapshot)).decodeToString()
+        val proof=call("reservation-source-proof","snapshotJSON" to str(raw)).fields("requestDigest")
+        digest(proof.getValue("requestDigest"))==Digest.of(raw.toByteArray())
+    }catch(_:Exception){false}
     override fun cooperativePauseHeld(target:ConnectedBindingTarget,intent:WorkKey.Id):Boolean=try {
         val (key,value)=binding(target)
         (call("cooperative-pause","key" to str(key),"digest" to value.entries.getValue("digest"),"intent" to uuid(intent.id)) as? JBoolean)?.value==true

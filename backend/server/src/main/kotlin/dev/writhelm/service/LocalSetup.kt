@@ -167,7 +167,7 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
     }.principalId
     internal class Project internal constructor(val directory:Path,val projectId:UUID,internal val ownerToken:String)
     internal class Controller internal constructor(val workRoot:Path,val projectId:UUID,val controllerId:UUID,val principalId:UUID,
-        val credentialId:UUID,internal val token:String)
+        val credentialId:UUID,internal val token:String,val nativeSessionId:String?=null)
     /** Provided by trusted native-client adapter, not a request-body owner/role assertion. */
     internal data class ObservedTestClientSession(val id:String,val directory:Path,val parentSessionId:String?,val forked:Boolean=false,val reverted:Boolean=false)
     fun session(nativeSessionId:String):Controller {
@@ -189,6 +189,27 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
         val controller=controller(project,nativeSessionId)
         approvalOrigin?.let { prepareApprovalClient(nativeSessionId,observed.directory,project,controller,it) }
         return controller
+    }
+    /** Service-owned onboarding, after trusted native root enrollment. No source
+     * body is read and no reconstruction/cleanup starts without an owner choice. */
+    fun importOnboarding(binding:Controller,host:UUID) {
+        if(!app.importsEnabled)return
+        val mode=app.nativeImportMode(binding.token,binding.projectId,binding.controllerId) as JObject
+        if(mode.entries.getValue("importId")!=JNull || mode.entries.getValue("onboardingEligible")!=JBoolean(true))return
+        val hints=dev.writhelm.core.importing.importCandidateHints(
+            dev.writhelm.core.importing.ImportSourceAccess(binding.workRoot))
+        if(hints.paths.isEmpty() && !hints.incomplete)return
+        val project=project(binding.workRoot);require(project.projectId==binding.projectId)
+        val enrollment=app.nativeImportEnrollment(binding.token,binding.projectId,binding.controllerId,host) as JObject
+        val importId=UUID.nameUUIDFromBytes("writhelm.import.onboarding.v1\u0000$storeId\u0000${binding.projectId}".toByteArray())
+        val requestKey=UUID.nameUUIDFromBytes("writhelm.import.open.v1\u0000$importId".toByteArray())
+        val bytes=StrictJson.encode(obj("formatVersion" to num(3),"projectId" to uuid(binding.projectId),
+            "requestKey" to uuid(requestKey),"operation" to str("open_import"),"payload" to obj(
+                "importId" to uuid(importId),"controllerId" to uuid(binding.controllerId),
+                "sessionId" to str(requireNotNull(binding.nativeSessionId)),
+                "sourceRootBinding" to enrollment.entries.getValue("rootBinding"))))
+        val result=app.execute(project.ownerToken,bytes)
+        require(result is CommandResult.Settled && result.receipt.outcome is LogicalOutcome.Success)
     }
     /** Native-main-only client files. Never returned by enrollment/tool replies. Each chat retains
      * its own unresolved answer; opening another project cannot replace that journal or owner key. */
@@ -272,7 +293,7 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
     fun project(directory:Path):Project=locked {
         val requested=directory.toRealPath()
         require(Files.isDirectory(requested) && !requested.startsWith(root) && !root.startsWith(requested))
-        val canonical=repositories.prepare(requested)
+        val canonical=repositories.discover(requested)
         require(!canonical.startsWith(root) && !root.startsWith(canonical))
         val id=UUID.nameUUIDFromBytes(("writhelm.test-client.project.v1\u0000$storeId\u0000$canonical").toByteArray(Charsets.UTF_8))
         val f=pending(id) {
@@ -307,7 +328,7 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
         publish(project.ownerToken,Auth3Command(id,project.projectId,Auth3Payload.RegisterController(controller,principal,credential,digest(f.getValue("verifier")))))
         val token=f.getValue("token").string();val access=app.inspectAccess(token)
         require(access.projectId==project.projectId && access.principalId==principal && access.scope==CredentialScope.Controller(controller))
-        Controller(project.directory,project.projectId,controller,principal,credential,token)
+        Controller(project.directory,project.projectId,controller,principal,credential,token,nativeSessionId)
     }
 }
 
@@ -351,7 +372,8 @@ internal class LinuxTestClientRepository(private val executable:Path,private val
         require(coordination.isAbsolute && !coordination.startsWith(canonical) && !canonical.startsWith(coordination))
         return LinuxServiceResourceGuard.withLock(coordination){prepareExclusive(canonical)}
     }
-    private fun prepareExclusive(directory:Path):Path {
+    /** Read-only onboarding: absence of Git is valid input, never init consent. */
+    @Synchronized fun discover(directory:Path):Path {
         val canonical=directory.toRealPath();require(Files.isDirectory(canonical))
         existing(canonical)?.let {return it}
         require(git(canonical,"rev-parse","--is-bare-repository").let { it.code!=0 || it.text!="true" }) { "Bare repository is not a working project directory" }
@@ -365,6 +387,12 @@ internal class LinuxTestClientRepository(private val executable:Path,private val
             }
             ancestor=ancestor.parent
         }
+        return canonical
+    }
+    /** Explicit later code-task preparation only; onboarding/import must use discover. */
+    private fun prepareExclusive(directory:Path):Path {
+        val canonical=discover(directory)
+        existing(canonical)?.let {return it}
         require(git(canonical,"init","--template=","--initial-branch=main").code==0)
         val tree=git(canonical,"hash-object","-t","tree","-w","--stdin").also {require(it.code==0)}.text
         require(tree.matches(Regex("[0-9a-f]{40}|[0-9a-f]{64}")))

@@ -257,14 +257,40 @@ export class NativeContextSources {
     const self = this
     return Effect.gen(function* () {
       const scope = yield* attempt(signal => self.currentScope(event.sessionID, signal))
+      // The wire profile represents the pinned native default by omission.
+      // Preserve named variants exactly; original native messages remain raw.
       const modelJSON = contextJSON({ providerID: event.model.providerID, id: event.model.id,
-        ...(event.model.variant === undefined ? {} : { variant: event.model.variant }) })
+        ...(event.model.variant === undefined || event.model.variant === "default" ? {} : { variant: event.model.variant }) })
       const entries = (yield* ctx.session.instructions.entry.list({ sessionID: event.sessionID }))
         .filter(item => item.key.startsWith("writhelm-")).map(item => ({ key: item.key, value: item.value }))
         .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
       if (!entries.length || contextJSON(entries) !== packet) return yield* Effect.fail(new Error("required native packet rendering changed or unavailable"))
-      const ids = event.messages.map(message => message.id)
-      if (!ids.length || ids.some(id => typeof id !== "string") || new Set(ids).size !== ids.length) return yield* Effect.fail(new Error("native source coverage is ambiguous"))
+      // Pinned native rendering emits an ID-bearing assistant followed by an
+      // ID-less tool message. The latter is not a separate stored message: its
+      // original lives in that assistant's native tool part. Resolve the exact
+      // call identity in BOTH rendered and stored history, never drop an
+      // anonymous message or invent an ID for it.
+      const ids:string[]=[],toolOwners:Array<{messageId:string;id:string;name:string}>=[]
+      const calls=new Map<string,{messageId:string;name:string}>(),results=new Set<string>()
+      for(const message of event.messages){
+        if(typeof message.id==="string"){
+          ids.push(message.id)
+          if(message.role==="assistant")for(const part of message.content??[]){
+            if(part.type!=="tool-call")continue
+            if(calls.has(part.id))return yield* Effect.fail(new Error("native tool call coverage is ambiguous"))
+            calls.set(part.id,{messageId:message.id,name:part.name})
+          }
+        }else {
+          if(message.role!=="tool"||!message.content.length)return yield* Effect.fail(new Error("native source coverage is ambiguous"))
+          for(const part of message.content){
+            if(part.type!=="tool-result")return yield* Effect.fail(new Error("anonymous native source is not a tool result"))
+            const owner=calls.get(part.id)
+            if(!owner||owner.name!==part.name||results.has(part.id))return yield* Effect.fail(new Error("native tool result coverage is ambiguous"))
+            results.add(part.id);toolOwners.push({...owner,id:part.id})
+          }
+        }
+      }
+      if (!ids.length || new Set(ids).size !== ids.length) return yield* Effect.fail(new Error("native source coverage is ambiguous"))
       const observations = yield* ctx.session.context({ sessionID: event.sessionID })
       const observed: Array<{ messageId: string; rawJSON: string }> = []
       let next = 0, bytes = 0, cut = -1
@@ -280,10 +306,19 @@ export class NativeContextSources {
       }
       if (next !== ids.length) return yield* Effect.fail(new Error("native source IDs/order unavailable"))
       const selected = observed.slice(0, cut), pendingNativeMessages = observed.slice(cut)
+      for(const owner of toolOwners){
+        const native=selected.find(m=>m.messageId===owner.messageId)
+        const value=native?JSON.parse(native.rawJSON):undefined
+        const matches=value?.type==="assistant"&&Array.isArray(value.content)?
+          value.content.filter((p:any)=>p.type==="tool"&&p.id===owner.id&&p.name===owner.name&&
+            ["completed","error"].includes(p.state?.status)):[]
+        if(matches.length!==1)return yield* Effect.fail(new Error("native tool result original is unavailable"))
+      }
       // The extraction request actually includes every observation named by the cut, not merely
       // caller assertions of coverage. Later native inputs remain separately pending.
-      const prompt = contextJSON({ basis, nativeMessages: selected })
-      const artifact: NativeSourceFormat1 = { formatVersion: 1, locatorId: randomUUID(), scope, profileJSON, modelJSON,
+      const locatorId=randomUUID()
+      const prompt = contextJSON({ basis, sourceLocatorId:locatorId, nativeMessages: selected })
+      const artifact: NativeSourceFormat1 = { formatVersion: 1, locatorId, scope, profileJSON, modelJSON,
         system, prompt, packet, nativeMessages: selected, pendingNativeMessages }
       const raw = contextJSON(artifact)
       self.decode(raw)

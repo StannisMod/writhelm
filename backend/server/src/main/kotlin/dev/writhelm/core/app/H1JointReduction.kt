@@ -443,13 +443,19 @@ internal class H1JointReduction {
             val submitted=(command.operation as? CSubmitResultOperation)?.value?.data?.let { data ->
                 observations.facts.submittedDiffs.filter { it.task==projection.binding.task && it.artifacts==data.artifacts && it.changes==data.changes }.flatMap { it.artifacts }
             }.orEmpty()
+            val stage=(command.operation as? CRecordCheckpointOperation)?.value?.data?.takeIf {
+                it.task==projection.binding.task && it.stageResults.isNotEmpty()
+            }?.artifacts.orEmpty()
             (projection.base.code+projection.manifest.artifacts+projection.reviewSubjects.flatMap { it.artifacts }+
-                projection.retainedOwnResults.flatMap { it.artifacts }+projection.retainedOwnReports.flatMap { it.artifacts }+submitted).toSet()
+                 projection.retainedOwnResults.flatMap { it.artifacts }+projection.retainedOwnReports.flatMap { it.artifacts }+submitted+stage).toSet()
         }
         if(assigned!=null && command.operation is CRecordEvidenceOperation) {
             val allowed=(listOf(assigned.task,assigned.manifest)+assigned.retainedOwnContinuation+
                 assigned.reviewSubjects+assigned.retainedOwnResults+assigned.retainedOwnReports).flatMap { r ->
-                    listOf(WorkReference(r.identity,r.digest))+r.references
+                    // Own continuation also contains mutable trackers. Their current
+                    // selectors are not immutable evidence inputs; retain only their
+                    // explicitly linked immutable references, never fabricate a ref.
+                    (if(r.identity.family.mutable)emptyList() else listOf(WorkReference(r.identity,r.digest)))+r.references
                 }.toSet()
             val data=command.operation.value.data
             val sources=data.subjects+data.significantInputs.map { it.source }+data.clauseCases.map { it.clause }
@@ -543,7 +549,7 @@ internal class H1JointReduction {
         }
     }
     private fun withGrants(s: WorkflowSnapshot,grants: List<Grant>)=ApprovalWorkflow.restoreValidated(
-        WorkflowSnapshot(s.revisions,grants,s.proposals,s.requests,s.resolutions,s.approvals,s.continuity,s.assessments,s.manifests,s.heads,s.generations,s.blocked))
+        WorkflowSnapshot(s.revisions,grants,s.proposals,s.requests,s.resolutions,s.approvals,s.continuity,s.assessments,s.manifests,s.heads,s.generations,s.blocked,s.imported))
 }
 internal class H1ObservedFacts(val basis: GitOid,facts: WorkExternalFacts,qualifiedProfiles: Set<WorkReference>,
     val executionAdmission:NativeExecutionAdmission?=null) {

@@ -9,7 +9,8 @@ internal class WorkflowSnapshot(revisions: Collection<DocumentRevision>, grants:
     proposals: Map<RevisionKey, Actor>, requests: Map<UUID, ApprovalRequest>, resolutions: Map<UUID, ApprovalResolution>,
     approvals: Map<KnowledgeReference, ApprovalTrace>, continuity: Map<KnowledgeReference, StoredContinuity>,
     assessments: Map<UUID, RecordedAssessment>, manifests: Map<UUID, InputManifest>, heads: Map<SubjectKey, KnowledgeReference>,
-    generations: Map<SubjectKey, Long>, blocked: Set<KnowledgeReference>) {
+    generations: Map<SubjectKey, Long>, blocked: Set<KnowledgeReference>,
+    imported: Map<KnowledgeReference,ApprovalTrace> = emptyMap()) {
     val revisions = frozenList(revisions)
     val grants = frozenList(grants.map { Grant(it.principalId, it.projectId, frozenSet(it.capabilities)) })
     val proposals = frozenMap(proposals)
@@ -22,4 +23,6 @@ internal class WorkflowSnapshot(revisions: Collection<DocumentRevision>, grants:
     val heads = frozenMap(heads)
     val generations = frozenMap(generations)
     val blocked = frozenSet(blocked)
+    /** Derived from the canonical import namespace, never silently persisted as core approvals. */
+    val imported = frozenMap(imported)
 }

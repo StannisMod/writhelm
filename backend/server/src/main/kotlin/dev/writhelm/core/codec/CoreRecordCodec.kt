@@ -94,7 +94,7 @@ internal fun followup(v:JsonValue):ReviewFollowup {
 internal fun reviewFollowupProjection(packet:ReviewPacket,snapshot:WorkflowSnapshot,
     record:(String,UUID)->JsonValue,material:(KnowledgeReference)->JsonValue):JsonValue? {
     val link=packet.followup ?: return null
-    if(!validReviewFollowup(packet,snapshot.requests,snapshot.resolutions,snapshot.approvals.keys))
+    if(!validReviewFollowup(packet,snapshot.requests,snapshot.resolutions,snapshot.approvals.keys+snapshot.imported.keys))
         refuse(CodecProblem.INVALID_GRAPH)
     val old=snapshot.requests.getValue(link.requestId)
     return obj("link" to followup(link),"request" to record("requests",link.requestId),
@@ -143,8 +143,27 @@ internal fun answer(v: JsonValue): StructuredAnswer {
 }
 internal fun link(v: ContinuityLink): JsonValue = obj("source" to reference(v.source),"target" to reference(v.target))
 internal fun link(v: JsonValue): ContinuityLink { val f=v.fields("source","target"); return ContinuityLink(reference(f.getValue("source")),reference(f.getValue("target"))) }
-internal fun trace(v: ApprovalTrace): JsonValue = obj("origin" to reference(v.origin),"requestId" to uuid(v.requestId),"approvedBy" to uuid(v.approvedBy),"assessmentIds" to array(v.assessmentIds,::uuid))
-internal fun trace(v: JsonValue): ApprovalTrace { val f=v.fields("origin","requestId","approvedBy","assessmentIds"); return ApprovalTrace(reference(f.getValue("origin")),uuid(f.getValue("requestId")),uuid(f.getValue("approvedBy")),f.getValue("assessmentIds").list().map(::uuid)) }
+internal fun trace(v: ApprovalTrace): JsonValue {
+    val source=v.imported ?: return obj("origin" to reference(v.origin),"requestId" to uuid(checkNotNull(v.requestId)),
+        "approvedBy" to uuid(checkNotNull(v.approvedBy)),"assessmentIds" to array(v.assessmentIds,::uuid))
+    return obj("kind" to str("imported"),"origin" to reference(v.origin),
+        "importId" to uuid(source.importId),"sourceId" to uuid(source.sourceId),"sourceDigest" to digest(source.sourceDigest),
+        "start" to num(source.start),"end" to num(source.end),"scopeDecisionId" to uuid(source.scopeDecisionId),
+        "assessmentIds" to array(v.assessmentIds,::uuid))
+}
+internal fun trace(v: JsonValue): ApprovalTrace {
+    if((v as? JObject)?.entries?.containsKey("kind")==true) {
+        val f=v.fields("kind","origin","importId","sourceId","sourceDigest","start","end","scopeDecisionId","assessmentIds")
+        shape(f.getValue("kind").string()=="imported")
+        return ApprovalTrace.inherited(reference(f.getValue("origin")),checked { ImportedAuthorityOrigin(
+            uuid(f.getValue("importId")),uuid(f.getValue("sourceId")),digest(f.getValue("sourceDigest")),
+            f.getValue("start").int(),f.getValue("end").int(),uuid(f.getValue("scopeDecisionId"))) },
+            f.getValue("assessmentIds").list().map(::uuid))
+    }
+    val f=v.fields("origin","requestId","approvedBy","assessmentIds")
+    return ApprovalTrace(reference(f.getValue("origin")),uuid(f.getValue("requestId")),uuid(f.getValue("approvedBy")),
+        f.getValue("assessmentIds").list().map(::uuid))
+}
 internal fun <T> array(v: Collection<T>, encode: (T)->JsonValue): JsonValue {
     JsonConstruction.collection(v.size)
     return JArray(v.map(encode))

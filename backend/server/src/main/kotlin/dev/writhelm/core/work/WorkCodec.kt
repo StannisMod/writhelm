@@ -276,8 +276,16 @@ internal fun validateWorkShape(p: WorkPayload) {
     when(p) {
         is WTaskRevisionsPayload -> p.value.let { v ->
             unique(v.criteria.map { it.id })
+            unique(v.stages.map { it.id })
             v.dependencies.forEach { family(it.selectedResult,WorkFamily.RESULTS) }
             if(v.state=="executable")shape(v.base!=null && v.executionProfile!=null && v.verificationPlan!=null && v.unresolved.isEmpty())
+            if(v.stages.isNotEmpty()) {
+                v.stages.forEach(::encodeWTaskStage)
+                v.base?.code?.forEach { shape(it.commit!=null && it.dirtyContentDigest==null) }
+                v.stages.flatMap { it.inputs }.filterIsInstance<WSourceVariant1Value>().forEach {
+                    shape(it.value.artifact.commit!=null && it.value.artifact.dirtyContentDigest==null)
+                }
+            }
         }
         is WPlansPayload -> { unique(p.value.steps.map { it.id });family(p.value.previousCheckpoint,WorkFamily.CHECKPOINTS) }
         is WVerificationPlansPayload -> { unique(p.value.criteria.map { it.id });unique(p.value.gates.map { it.id }) }
@@ -314,6 +322,15 @@ internal fun validateWorkShape(p: WorkPayload) {
         is WIntegrationsPayload -> { family(p.value.result,WorkFamily.RESULTS);family(p.value.applicability,WorkFamily.EVIDENCE_APPLICABILITY);p.value.evidence.forEach { family(it,WorkFamily.EVIDENCE) } }
         is WSourceCutsPayload -> shape(p.value.nativeMessages.map { it.messageId }.distinct().size==p.value.nativeMessages.size)
         is WControllerContinuationsPayload -> p.value.let { v ->
+            shape(v.continuationVersion in 1L..2L && (v.continuationVersion==2L)==(v.progress!=null))
+            if(v.continuationVersion==1L)shape(v.entries.all { it.tasks.isNotEmpty() })
+            if(v.continuationVersion==2L && v.frontier.isEmpty())
+                shape(v.entries.all { it.tasks.isEmpty() && it.entry.remainingObligationIds.isEmpty() } && v.pending.isEmpty())
+            v.progress?.let { progress ->
+                shape((progress.completedWork+progress.remainingWork).all { it>=0 && it<v.entries.size })
+                shape(progress.completedWork.distinct()==progress.completedWork &&
+                    progress.remainingWork.distinct()==progress.remainingWork)
+            }
             shape(v.frontier.map { it.task }.distinct().size==v.frontier.size)
             unique(v.frontier.flatMap { it.assignments }.map { it.assignmentId })
             shape(v.source.nativeMessages.map { it.messageId }.distinct().size==v.source.nativeMessages.size)

@@ -97,7 +97,7 @@ internal fun evidenceAttribution(authority: Auth2State,r: Receipt): H1EvidenceAt
 /** Verified retained core authority, independent of today's grants/withdrawal eligibility. The core
  * graph binds direct traces to original successful resolutions and continuity to exact sources. */
 internal fun historicalCoreApprovals(snapshot: WorkflowSnapshot,maximum: Int=16384): Set<KnowledgeReference> {
-    val approved=snapshot.approvals.keys.toMutableSet()
+    val approved=(snapshot.approvals.keys+snapshot.imported.keys).toMutableSet()
     val next=snapshot.continuity.entries.groupBy({ it.value.source },{ it.key })
     val queue=ArrayDeque(approved);var edges=0
     while(queue.isNotEmpty())next[queue.removeFirst()].orEmpty().forEach { target ->
@@ -217,8 +217,21 @@ internal class H1BoundState private constructor(val storeId: UUID,val basis: Git
                 if(bytes.size>limits.entryBytes-consumed)fail(StoreProblem.UNAVAILABLE)
                 consumed+=bytes.size;return bytes
             }
+            val importRecords=ArrayList<ImportStoreRecord>()
+            val importPaths=snapshot.entries.keys.filter { it.startsWith("imports/") }.sorted()
+            if(importPaths.isNotEmpty())integrity("imports/format.json" in importPaths)
+            importPaths.forEach { path ->
+                val bytes=read(path)
+                if(path=="imports/format.json")integrity(bytes.contentEquals(StrictJson.encode(obj("formatVersion" to num(1)))))
+                else {
+                    if(importRecords.size>=4096)fail(StoreProblem.UNAVAILABLE)
+                    importRecords.add(ImportStoreRecord.decode(bytes,path))
+                }
+            }
+            integrity(importRecords.map { it.state.projectId }.distinct().size==importRecords.size)
             val core=CoreSnapshotCodec(budget=RestoreBudget(records=limits.coreRecords,depth=limits.depth)).restore(
-                (listOf("core/format.json")+snapshot.entries.keys.filter { it.startsWith("core/") && it!="core/format.json" }.sorted()).asSequence().map { CoreEntry(it,read(it)) })
+                (listOf("core/format.json")+snapshot.entries.keys.filter { it.startsWith("core/") && it!="core/format.json" }.sorted()).asSequence().map { CoreEntry(it,read(it)) },
+                importedAuthorities(importRecords))
             val authCodec=Auth2RecordCodec();authCodec.checkHeader(read("auth/format.json"))
             val auth=ArrayList<Auth2Record>()
             snapshot.entries.keys.filter { it.startsWith("auth/") && it!="auth/format.json" }.sorted().forEach { path ->
@@ -251,6 +264,9 @@ internal class H1BoundState private constructor(val storeId: UUID,val basis: Git
             val projects=enrolledProjects.associateWith { project ->
                 WorkState.restore(project,grouped[project].orEmpty(),bodies.values,WorkGraphBudget(aggregateBytes=limits.entryBytes),
                     approvedPlanChanges=approvals.filter { it.revision.document.projectId==project }.toSet(),modelVersion=expectedWorkModel)
+            }
+            projects.forEach { (project,work) ->
+                ImportedTaskHistory.validateWork(ImportedTaskHistory.derive(importRecords,project),work)
             }
             val valid=checked(store,snapshot.oid,core,auth,projects,limits,expectedWorkModel)
             val evidence=LinkedHashMap<WorkRecordIdentity,H1EvidenceAttribution>();var receipts=0

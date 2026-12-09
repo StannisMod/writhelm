@@ -233,7 +233,13 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
               models:[Model.Info.default(Provider.ID.make('writhelm-scripted'),Model.ID.make('offline'))]}));
         """.trimIndent()
         Files.writeString(workerPlugin.resolve("build/index.js"),"""
-            import primary from ${StrictJson.encode(str(plugin.resolve("build/src/primary-server.js").toUri().toString())).decodeToString()};
+            // Merge seam (import-docs x I3/P2-v3 worker profile): primary-server's default
+            // export became the Effect-shaped nativePrimaryPlugin(promisePrimaryServer,...) on
+            // the import-docs side, while this main-side wrapper was written against the
+            // promise-shaped default. Import the promise plugin by its stable named export,
+            // exactly like the composition probe and the NWPJ controller probe below; calling
+            // .setup on the Effect default would discard this location's provider registration.
+            import {promisePrimaryServer as primary} from ${StrictJson.encode(str(plugin.resolve("build/src/primary-server.js").toUri().toString())).decodeToString()};
             import {Provider,Model} from '@opencode/plugin';
             export default {...primary,async setup(ctx){$providerSetup
               ${if(sourceReconnectProbe)"""
@@ -325,7 +331,7 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         return StrictJson.decode(reply.body())
     }
     fun start():String {
-        assertFalse(Files.exists(workspace.resolve(".git")),"This scenario starts with an empty, non-Git project")
+        assertTrue(Files.isDirectory(workspace.resolve(".git")),"Candidate-check fixture requires its explicitly seeded Git base")
         // Actual launcher preparation primitive, before the first native project discovery.
         prepareAutomaticClientProject(workspace,privateRoot,git,Digest.of(Files.readAllBytes(git)))
         val cliHash=java.security.MessageDigest.getInstance("SHA-256")
@@ -463,15 +469,15 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
             });
         """.trimIndent()
         Files.writeString(plugin.resolve("build/src/composition-probe.js"),"""
-            import primary from './primary-server.js';import fs from 'node:fs/promises';import {AsyncLocalStorage} from 'node:async_hooks';
-            import {Provider,Model} from '@opencode/plugin';
-            import {NativeCredentialRegistry} from './native-credentials.js';import {NativeRuntimeClient} from './native-runtime-client.js';
+             import {promisePrimaryServer as primary,nativePrimaryPlugin} from './primary-server.js';
+             import contextServer,{registerAutomaticControllerContext} from './context-server.js';import {Effect} from 'effect';
+             import fs from 'node:fs/promises';import {AsyncLocalStorage} from 'node:async_hooks';
+             import {Provider,Model} from '@opencode/plugin';            import {NativeCredentialRegistry} from './native-credentials.js';import {NativeRuntimeClient} from './native-runtime-client.js';
             import {nativeRuntimeForSession} from './native-runtime.js';import {contextJSON} from './native-context-codec.js';
             const callScope=new AsyncLocalStorage(),events=[];let instrumented=false;
-            export default {...primary,async setup(ctx){
+             const probe={...primary,async setup(ctx){
               $providerSetup
-              await ctx.session.hook('model.request',async(event)=>{$modelBoundary});
-              const record=(tool,actual,phase,error)=>{if(events.length<4096)events.push({
+              await ctx.session.hook('model.request',async(event)=>{$modelBoundary});              const record=(tool,actual,phase,error)=>{if(events.length<4096)events.push({
                 tool,sessionID:actual.sessionID,id:actual.id,phase,aborted:actual.signal?.aborted===true,status:Number.isInteger(error?.status)?error.status:null,
                 frames:typeof error?.stack==='string'?error.stack.split('\n').filter(s=>/^\s+at /.test(s)&&!s.includes('http')).slice(0,16):[]});};
               const flush=async()=>{const grouped=new Map();for(const event of events.splice(0)){
@@ -549,7 +555,9 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                   last=q.requestId;await fs.writeFile($resultFile,JSON.stringify({id:q.id,requestId:q.requestId,syntheticCallContext:true,knownReadHolds:failures.length+structuredHolds,value}),{mode:0o600});
                 }catch(e){if(q&&e?.code!=='ENOENT'){last=q.requestId;await fs.writeFile($resultFile,JSON.stringify({id:q.id,requestId:q.requestId,held:true,status:Number.isInteger(e?.status)?e.status:null,
                   frames:typeof e?.stack==='string'?e.stack.split('\n').filter(s=>/^\s+at /.test(s)&&!s.includes('http')).slice(0,8):[]}),{mode:0o600});}}
-                finally{busy=false}},100);return async()=>{clearInterval(timer);await close?.()};}};
+                 finally{busy=false}},100);return async()=>{clearInterval(timer);await close?.()};}};
+             export default nativePrimaryPlugin(probe,ctx=>contextServer.effect(ctx),
+               ctx=>registerAutomaticControllerContext(ctx,process.env.WRITHELM_PRIMARY_ROOT).pipe(Effect.orDie));
         """.trimIndent())
         provisionClient()
         bindServiceStack()
