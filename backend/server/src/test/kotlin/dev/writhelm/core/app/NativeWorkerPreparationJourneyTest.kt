@@ -502,28 +502,9 @@ class NativeWorkerPreparationJourneyTest {
         LocalH1SetupTest().runEnrolledComposition(true)
     }
     @Test @Timeout(240) fun automaticReviewerUsesInstalledNativePreparationWithoutModelCalls()=candidateReviewServiceJourney(true)
-    @Test @Timeout(240) fun ordinaryScriptedPromptUsesActualPreparationTool()=installedScriptedPreparationJourney()
-    @Test @Timeout(240) fun ordinaryScriptedPromptLaunchesOnlyAfterSeparateTestOwnerSelection()=installedScriptedPreparationJourney(true)
-    @Test @Timeout(240) fun ordinaryScriptedPromptDeliversFullServiceContextBeforeWorkerStart()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,contextOnly=true)
-    @Test @Timeout(300) fun ordinaryScriptedPromptPublishesActualWorkerResult()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true)
-    @Test @Timeout(420) fun ordinaryScriptedPromptPublishesFinishedWorkerHandoff()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true)
-    @Test @Timeout(420) fun ordinaryScriptedPromptStartsActualCandidateReviewer()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true)
-    @Test @Timeout(480) fun ordinaryScriptedPromptPublishesIndependentCandidateReport()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true)
-    @Test @Timeout(900) fun ordinaryScriptedJourneyAcceptsExactNativeCandidateThroughLineage()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true)
-    @Test @Timeout(5400) fun ordinaryScriptedJourneyJoinsIndependentProducersThroughExactAcceptance()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,replayDelivery=true)
-    @Test @Timeout(2700) fun ordinaryScriptedJourneyRevokedProducerRetainsWorkWithoutEffects()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,revokeProducer=true)
-    @Test @Timeout(5400) fun ordinaryScriptedJourneySurvivesServiceRestartBeforeCandidateActivation()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,restartService=true)
-    @Test @Timeout(5400) fun ordinaryScriptedJourneyRestoresWorkerRuntimeAndAcceptsAfterServiceRestart()=
-        installedScriptedPreparationJourney(launchAfterOwner=true,publishResult=true,handoff=true,candidate=true,reviewReport=true,acceptResult=true,grouped=true,restartService=true,recoverService=true)
+    // Scripted journey methods :505-:526 moved one-to-one into the
+    // NativeScripted*JourneyTest partition classes (H1-TEST-RUNTIME-001 item D,
+    // parallel execution pools balanced by measured journey weights).
     @Test @Timeout(180) fun authenticatedReviewIssuancePacketReportRestartAndRevocationWithoutModelCalls()=candidateReviewServiceJourney()
     @Test @Timeout(180) fun contractCoverageReviewerIncludesTestAdequacyAndRefusesOmittedGate()=
         candidateReviewServiceJourney(verificationProcedure=true)

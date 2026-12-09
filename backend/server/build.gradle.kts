@@ -121,6 +121,11 @@ tasks.test {
     exclude("**/NativeWorkPresentationTest.class")
     exclude("**/NativePrimaryJourneyTest.class")
     exclude("**/NativeWorkerPreparationJourneyTest.class")
+    exclude("**/NativeScriptedPreparationLadderJourneyTest.class")
+    exclude("**/NativeScriptedCandidateJourneyTest.class")
+    exclude("**/NativeScriptedGroupedAcceptanceJourneyTest.class")
+    exclude("**/NativeScriptedServiceInterruptionJourneyTest.class")
+    exclude("**/NativeScriptedServiceRecoveryJourneyTest.class")
 }
 
 tasks.withType<Test>().configureEach {
@@ -197,8 +202,24 @@ tasks.register<Test>("nativeComponentTest") {
     include("**/NativeWorkPresentationTest.class")
     include("**/NativePrimaryJourneyTest.class")
     include("**/NativeWorkerPreparationJourneyTest.class")
+    include("**/NativeScriptedPreparationLadderJourneyTest.class")
+    include("**/NativeScriptedCandidateJourneyTest.class")
+    include("**/NativeScriptedGroupedAcceptanceJourneyTest.class")
+    include("**/NativeScriptedServiceInterruptionJourneyTest.class")
+    include("**/NativeScriptedServiceRecoveryJourneyTest.class")
     useJUnitPlatform()
-    maxParallelForks = 1
+    // Fork count chosen from Gradle's discovery-order round-robin (measured
+    // 2026-12-09, H1-TEST-RUNTIME-001): with 7 forks the 5 scripted poles each
+    // get a fork at t=0 and NWPJ starts ~15s in on the short Primary fork,
+    // removing the lone-tail queueing (5 forks: NWPJ waited 26 min behind the
+    // grouped pole -> 41 min wall; 7 forks measured 26 min). 10 forks was
+    // measured and REJECTED: the recovery-inspection window of the heaviest
+    // green pole desynchronized under ~10-way contention (provider protocol
+    // mismatch, RUNTIME_NOT_READY_DRAIN -> exit 1) -> red set grew.
+    // Requires -Dorg.gradle.workers.max=7 on the command line: the local
+    // gradle.properties caps workers to 1 and silently disables parallel
+    // forks (see H1-TEST-RUNTIME-001 receipts).
+    maxParallelForks = 7
     maxHeapSize = "128m"
     val launcherName = if (System.getProperty("os.name").lowercase().startsWith("windows")) "writhelm-test-client.bat" else "writhelm-test-client"
     environment("WRITHELM_CLIENT_LAUNCHER", layout.buildDirectory.file("install/writhelm-test-client/bin/$launcherName").get().asFile.absolutePath)

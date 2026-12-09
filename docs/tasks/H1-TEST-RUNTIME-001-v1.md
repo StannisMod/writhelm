@@ -1,7 +1,8 @@
 # H1-TEST-RUNTIME-001 — Runtime нативных component-тестов (main)
 
-Status: proposed (рабочая версия v1; пункты A/B/D/E требуют owner-решения —
-это изменения тестовых контрактов main). База: merged main `e819fbcd`
+Status: implemented (v1; применённые пункты B1/D/C верифицированы полными
+прогонами; A/E отклонены измерением; B2/B3 и продуктовый дефект застоя —
+отдельные задачи). База: merged main `e819fbcd`
 (merge-import-docs-001). Создана по решению owner от 2026-12-09:
 «Не должны столько времени задачи выполняться, особенно на тестах без моделей».
 
@@ -40,9 +41,12 @@ component-тестов к приемлемому (ориентир owner: мин
   наблюдаемые окна до 11.6s.
 - Латентность сервисного пути (без моделей): context-delivery gap 10-18s,
   execute 26s, session→context-delivered 17.7s, LaunchAdmission до 4.7s/вызов.
-- Latency-семейство красных (`:506/:507/:509/:511/:517`): исторически зелёный
-  `:506` имел запас 7s (38.1s при дедлайне 45s, c5-era); на merged-дереве цепочка
-  медленнее ~2x → дедлайны срабатывают. Атрибуция:
+- Latency-семейство красных (`:506/:507/:509/:511/:517`): изначально
+  атрибутировано как «дедлайны срабатывают» (запас 7s на c5-era); **опровергнуто
+  измерением 2026-12-09** — в pre-fix receipt все падают с
+  `AssertionFailedError` застоя (не `TimeoutException`), pristine-контроль
+  воспроизводит те же быстрые отказы на текущем дереве без B1. Механизм и
+  эскалация — секция Escalated ниже. Историческая атрибуция:
   `.private/merge-import-docs-001/README.md` (deep-attribution).
 
 ### Deep profile `:525` (2026-12-09, owner: «копай 2»; receipts `.private/h1-test-runtime-001/`)
@@ -73,19 +77,35 @@ epoch-ms). Атрибуция span 1414s:
 
 ## Candidate work items (каждый — отдельное owner-решение)
 
-- **A. Перекалибровка дедлайнов journey-тестов** под фактическую латентность
-  (запас, а не впритык). Изменение тестовых контрактов main — owner approval
-  обязателен. Может позеленить latency-семейство reds.
+- **A. Перекалибровка дедлайнов journey-тестов** — ПРЕМИЯ ОТМЕНЕНА ИЗМЕРЕНИЕМ
+  (2026-12-09): посылка «latency-семейство красных = срабатывание дедлайнов»
+  опровергнута — в pre-fix receipt полного прогона все они падают с
+  `AssertionFailedError` (не TimeoutException), и pristine-контроль на
+  текущем дереве воспроизводит те же быстрые отказы (:506 61.6s / :509
+  104.6s / coldAudit 17.9s — receipts `.private/h1-test-runtime-001/`).
+  Это застой planner-потока после continuation- nudge (провайдер получает
+  ровно один PLANNER_CONTINUATION и не завершается; coldAudit-хендлер
+  пишет held:true+error), а не бюджет таймаута. Перекалибровка дедлайнов
+  НЕ позеленит это семейство; дедлайны остаются как есть. Продуктовый
+  дефект застоя — отдельная задача (см. Escalation).
 - **B. Снижение латентности сервисного пути** (направление owner: «копаем до
   причин в коде»; измерено в deep profile `:525`):
-  - **B1. Poll-машина planner-wait** (`adapters/opencode/src/native-planner-wait.ts:57-91`):
-    интервальный poll 3.0s + на каждую same-scope строку отдельный HTTP-read
-    retired-проверки (`:65`) + SHA-256/parse каждой строки на каждый poll
-    (`:61-63`); retired-строки не удаляются (потолок 512). Измерено: floor 3s
-    на wait-transition (70% интервалов ровно 3s), scan avg 3-4.5s со сбросом
-    до 0.2s на свежем planner-state. Кандидаты: bulk-read retired-статуса,
-    серверный индекс, event-driven retirement. Ожидаемый эффект — снятие
-    floor 3-6s с каждого из ~171 раунда (крупнейший одиночный выигрыш).
+  - **B1. Poll-машина planner-wait** — ПРИМЕНЕНО (2026-12-09, три раунда с
+    контролем; receipts `.private/h1-test-runtime-001/README.md`):
+    применён **только hoist снапшота native-state** — один лениво fetched
+    снапшот на scan вместо per-row `registry.inspect + native.session.get`
+    (2 roundtrip/строка/poll; измерено scan 3-4.5s при ~9 строках → на лёгких
+    джорнях :505 17.3s → 14-15s, ~15-20%). Интервал 3.0s **оставлен**:
+    раунд с 300ms сломал admission (быстрые отказы в 4 harness-семействах);
+    раунд с откатом интервала и pristine-контроль доказали, что (а) каденс —
+    несущий: guard-окно idle/status/retain должно оставаться редкой
+    коллизией для in-flight input (`permitted()` отказывает input, чья
+    execution ушла от anchor — by design, последний recheck; 300ms делает
+    отказ детерминированным — задокументировано в исходнике), (б) hoist
+    невиновен (node-suite 443/399/36/8 побуквенно дважды; pristine
+    воспроизводит те же фейлы без hoist). Кандидаты bulk-read/событийное
+    retirement — остаются открытыми для отдельной задачи (нужен другой
+    механизм, не сжатие каденса).
   - **B2. Per-request стоимость read-пути сервиса**: scan = O(rows) HTTP-reads
     (~9-17 на late-run скан при 4s) → оценка сотни ms на read; требуется
     сервисное инструментирование policy-стека (KnowledgeProtocol/Auth2Policy/
@@ -103,16 +123,64 @@ epoch-ms). Атрибуция span 1414s:
   Продуктовый код — отдельное решение и отдельная верификация по каждому
   подпункту.
 - **C. Fast-gate как канонический гейт** (ПРИНЯТО owner 2026-12-09 как
-  интерим-политика): зафиксировать canonical command + список таргетированных
+  интерим-политика): зафиксирован canonical command + список таргетированных
   методов (швы + представители зелёных семейств) в тестовой документации.
   Пример формы: `./gradlew nativeComponentTest --offline --tests
   "*NativeWorkerPreparationJourneyTest.<методы>*"`.
-- **D. Партиционирование/параллелизация** полного NCT: сейчас один общий
-  `WRITHELM_NATIVE_TEST_ROOT`; проверить изоляцию per-test-root и
-  безопасную параллельность (проверить, не нарушает ли JVM-фикстуры).
-- **E. Переиспользование тёплых фикстур** между тестами (сейчас cold-restart
-  per test by design — реальная стоимость топ-5). Проверить, какие гарантии
-  cold-restart реально проверяет каждым тестом, и где допустим тёплый старт.
+  Каноническая команда fast-gate (измерена, ~12-15 мин суммарно; env-блок NCT как в
+  receipts `.private/h1-test-runtime-001/README.md`):
+  ```
+  ./gradlew test --offline
+  ./gradlew nativeComponentTest --offline \
+    --tests "*NativeWorkerPreparationJourneyTest.unifiedClientLauncherOwnsProvisioningServiceAndNativeRestart" \
+    --tests "*NativeWorkerPreparationJourneyTest.installedNoGitOnboardingRefusalPreservesSourceWithoutModelCalls" \
+    --tests "*NativeWorkerPreparationJourneyTest.installedNoGitImporterReopensDiscoversAndReadsCanonicalStateWithoutModelCalls" \
+    --tests "*NativeScriptedPreparationLadderJourneyTest.ordinaryScriptedPromptUsesActualPreparationTool"
+  ```
+  (scripted-методы после партиционирования D живут в
+  `NativeScripted*JourneyTest`-классах).
+  Каноническая команда ПОЛНОГО nightly-прогона обязана нести
+  `-Dorg.gradle.workers.max=7`: локальный (untracked) `gradle.properties`
+  держит `org.gradle.workers.max=1`, который молча капитирует все worker-
+  процессы, включая Test-форки — без флага `maxParallelForks` игнорируется и
+  полный прогон сериализован (измерено: 1h59m45s, идеально
+  последовательные XML-timestamps; probe с флагом стартовал 3 класса в одну
+  секунду). Полная форма в receipts README.
+- **D. Партиционирование/параллелизация** — ПРИМЕНЕНО И ВЕРИФИЦИРОВАНО
+  (2026-12-09, четыре полных прогона; receipts `.private/h1-test-runtime-001/`):
+  scripted-семейство `:505-:526` (12 однострочных методов
+  `installedScriptedPreparationJourney(...)`) перемещено one-to-one (без
+  изменения тел) в 5 классов-пулов
+  `NativeScripted{PreparationLadder,Candidate,GroupedAcceptance,ServiceInterruption,ServiceRecovery}JourneyTest`
+  с балансом по измеренным XML-весам; в `nativeComponentTest`
+  `maxParallelForks = 7`; оба таска (`test`/`nativeComponentTest`) обновлены
+  на новые include/exclude. Жёсткий гейт (red set не растёт) — PASS на
+  финальной конфигурации: 39 → 35, 0 добавленных. Измеренные rejected-
+  варианты: 10 форков (21m49s, но `:525` десинхронизация recovery-окна →
+  гейт FAIL), 5 форков (41m8s, PASS — медленнее из-за очереди NWPJ).
+  Обязательное условие: canonical команда несёт `-Dorg.gradle.workers.max=7`
+  (локальный untracked `gradle.properties` держит `workers.max=1` и молча
+  отключает форки — первый after-прогон из-за этого сериализовался,
+  1h59m45s). Распределение классов по форкам у Gradle нестабильно между
+  сборками — точная настройка под конкретный порядок не робастна; 7 форков
+  дают каждому scripted-полюсу свой форк в t=0 в наблюдавшихся порядках.
+  Обоснование жизнеспособности (измерено): NWPJ без static-состояния
+  (инстанс-методы; JUnit-инстанс на тест), порты эпемеральные
+  (`ServerSocket(0)`), per-test рутины уникальны
+  (`Files.createTempDirectory(root,…)`), фикстуры read-only. Wiring проверен
+  одиночным тестом из нового класса (`gradle-nct-split-wiring.log` PASS).
+- **E. Переиспользование тёплых фикстур** — ЗАКРЫТО АНАЛИЗОМ (2026-12-09,
+  без изменения кода): кумулятивные флаги вариантов изменяют траекторию джорни
+  с самого первого turn — `InstalledScriptedPreparationJourney.kt:56` печёт
+  `expectActivationHold`/`pauseForRestart`/`inspectRecovery` в скрипт
+  провайдера ДО старта, скрипт ветвится по флагам (:78-:128), длина скрипта
+  зависит от `grouped` (:115). Общего префикса между вариантами не существует:
+  checkpoint-переисользование :521/:523/:525 из состояния :519 воспроизводило
+  бы НЕ ту траекторию (префикс должен исполняться под семантикой флага
+  варианта — hold-окна и restart-готовность меняют поведение провайдера с
+  turn 0). Тёплые фикстуры ослабляли бы per-test cold-start инвариант
+  (каждый вариант сегодня доказывает полный путь cold→своя фаза). Отклонено
+  по constraint «изменения, ослабляющие проверяемые инварианты, запрещены».
 
 Первый шаг исполнения (независимо от выбранных пунктов): **измеренная
 per-test таблица runtime** (из XML test-results, не console) до изменений —
@@ -166,8 +234,73 @@ per-test таблица runtime** (из XML test-results, не console) до и�
 - JVM-фикстуры не позволяют безопасную параллелизацию (D) → эскалация с
   измерением, не форсировать.
 
+## Escalated (2026-12-09) — продуктовый дефект застоя planner-потока
+
+Условие 2 сработало по измерению: latency-семейство красных
+(:506/:508/:510/:512/:518 в pre-fix receipt, :506/:509/:511/:517 + coldAudit
+на текущем дереве, pristine-контроль без B1) падает с `AssertionFailedError`
+застоя, не `TimeoutException`: провайдер scripted-джорни получает ровно один
+`PLANNER_CONTINUATION` nudge и не завершает поток (provider.log — одна
+строка); coldAudit-хендлер записывает `held:true + error` в
+`check-discovery-result.json`; downstream — отсутствие canonical worker
+memory / пакета контекста. Режим отказа pre-existing на merged main
+`e819fbcd`, не регрессия store-reopen фикса и не регрессия B1. Кандидат
+механизма — controller input admission / planner-wait retirement после
+continuation nudge (возможно, связан с import-швом). Требует отдельной
+main-задачи с диагностикой; из H1-TEST-RUNTIME-001 не чинится (правка
+продуктового поведения вне scope). Дедлайны journey-тестов оставлены без
+изменений.
+
 ## Expected output
 
 Versioned task report: measured baseline-таблица, применённые пункты,
 before/after receipts, canonical fast-gate command, обновлённая тестовая
 документация; решение owner по судьбе полного NCT (быстрый/ночной/цель).
+
+## Result (2026-12-09, всё измерено; receipts `.private/h1-test-runtime-001/`)
+
+**Полный NCT: 1h52m40s → 38m45s (2.9x), red set 39 → 35, 0 добавленных
+(жёсткий гейт PASS).** 87 = 47 pass / 35 fail / 5 skip (skip — desktop-gated
+by design, без изменений).
+
+### Before/after (полный прогон, одна машина, offline, без моделей)
+
+| Конфигурация | Wall | pass/fail/skip | Red set vs baseline | Гейт |
+|---|---|---|---|---|
+| Baseline (main `e819fbcd`+`08ea1d98`, сериализовано) | 1h52m40s | 43/39/5 | — | — |
+| After, D+B1, форки молча отключены (`workers.max=1`) | 1h59m45s | 47/35/5 | 0 added, 4 removed | PASS |
+| After, D+B1, 5 форков | 41m08s | 46/36/5 | 0 added, 3 removed | PASS |
+| After, D+B1, **7 форков (финал)** | **38m45s** | **47/35/5** | **0 added, 4 removed** | **PASS** |
+| After, D+B1, 10 форков | 21m49s | 45/37/5 | **1 added** (`:525` desync) | **FAIL — отклонено** |
+
+Per-test XML-таблицы: `{serialized,parallel5,forks10,forks7}-xml-table-after.md`
++ `redset-before.txt` + скрипт `make-before-after.py` (receipts).
+
+### Применено
+
+- **B1** — hoist снапшота native-state на scan в
+  `adapters/opencode/src/native-planner-wait.ts` (interval 3000ms не тронут:
+  несущий каденс кооперативного admission; 300ms отвергнут измерением).
+- **D** — split 12 scripted-джорни в 5 классов-пулов + `maxParallelForks = 7`
+  + обязательный `-Dorg.gradle.workers.max=7` в canonical команде полного
+  прогона (локальный `gradle.properties` с `workers.max=1` молча отключает
+  форки — измеренный урок).
+
+### Не применено / отклонено (по измерениям)
+
+- **A** — отменён: latency-красные — застой (AssertionFailedError), не
+  дедлайны; перекалибровка их не позеленит.
+- **E** — отклонён анализом: общего префикса у вариантов джорни нет.
+- **10 форков** — отклонён гейтом (десинхронизация recovery-окна `:525`).
+- **B2/B3** — отдельные задачи (сервисное инструментирование / store-контракт).
+
+### Терминальное состояние по runtime
+
+Полный NCT ≤15 мин **структурно недостижим** конфигурацией прогона: два
+тяжелейших зелёных полюса сами по себе ~24 мин каждый (grouped 1444s,
+recovery 1446s в финальном прогоне). Дальнейшая редукция требует продуктовых
+изменений latency journey-рантайма (см. Escalated). Принятая политика
+остаётся: **fast-gate — канонический девелоперский гейт** (пункт C,
+~12-15 мин), **полный NCT — nightly** (38m45s, canonical команда в пункте C).
+Platform scope of evidence: Linux (offline, одна машина, 16 ядер); кросс-
+платформенная квалификация полных прогонов — отдельная задача.

@@ -56,6 +56,13 @@ export class NativePlannerWait {
   private async scan(){
     const rows=await this.store.scan("planner-wait")
     if(rows.length>512)nativeUnavailable()
+    // One lazily fetched native state snapshot per scan: every row is evaluated
+    // against the same observation, and the last-moment admission recheck
+    // (permitted) still reads fresh state. Per-row native queries multiplied
+    // each poll by the row count (registry.inspect + native.session.get per
+    // row per poll; measured 2-4.5s scans with ~9 rows pre-hoist).
+    let snapshot:PlannerNativeState|undefined
+    const currentState=async():Promise<PlannerNativeState>=>snapshot??(snapshot=await this.nativeState())
     for(const row of rows){
       if(this.closed)return
       const anchor=parse(row.raw)
@@ -69,7 +76,7 @@ export class NativePlannerWait {
         !s.archived&&!s.reverted&&s.binding===anchor.binding&&s.busy===busy
       const allowed=(s:PlannerNativeState)=>matching(s)&&s.outcome==="succeeded"&&
         typeof s.idle==="number"&&s.idle>=busy
-      const state=await this.nativeState()
+      const state=await currentState()
       if(!matching(state)||["failed","interrupted"].includes(state.outcome??"")){
         await this.store.retain("planner-wait-retired",row.keyDigest,"native-wait-held-or-obsolete");continue
       }
@@ -88,6 +95,13 @@ export class NativePlannerWait {
   }
   start(){
     if(this.closed||this.timer)nativeUnavailable()
+    // Cooperative admission cadence (3s, unchanged): the guard window during
+    // the idle/status/retain sequence must remain a rare collision for
+    // in-flight native inputs — permitted() refuses an input whose execution
+    // advanced past the waited anchor by design. A 300ms interval made that
+    // refusal deterministic and stalled journeys (measured 2026-12-09).
+    // The per-scan snapshot above removes the per-row native query cost
+    // without touching this cadence.
     this.timer=setInterval(()=>void this.poll(),3000);this.timer.unref()
     void this.poll()
   }
