@@ -131,7 +131,15 @@ object AutomaticTestClient {
                     check(!Files.exists(profile.root.resolve(name),LinkOption.NOFOLLOW_LINKS)){"Stop the managed installation before offline audit"}
                 val instance=profile.root.resolve("private/instance")
                 check(Files.isDirectory(instance.resolve("store/data.git"),LinkOption.NOFOLLOW_LINKS)){"Audit cannot initialize a store"}
-                LinuxTestClientInstance.open(instance,SharedH1ControllerFacts().options()).use {it.app.auditHistory()}
+                // The offline audit must open the store with the writer's full namespace
+                // surface (imports namespace + retained stage-boundary originals root),
+                // exactly like the running application builds its facts; a bare
+                // SharedH1ControllerFacts() open refuses any store holding imports
+                // records (GitCommandStore validatePhysicalPath -> StoreFault UNSUPPORTED).
+                val auditPrivateRoot=profile.root.resolve("private")
+                LinuxTestClientInstance.open(instance,SharedH1ControllerFacts(
+                    InstalledImportRuntime(auditPrivateRoot.resolve("imports")),auditPrivateRoot.resolve("controllers"))
+                    .options()).use {it.app.auditHistory()}
                 println("Historical audit passed; no canonical changes or semantic assessment published")
                 return
             }

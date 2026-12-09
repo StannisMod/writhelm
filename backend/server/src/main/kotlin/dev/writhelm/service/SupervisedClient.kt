@@ -54,7 +54,15 @@ internal object LinuxSupervisedClient {
         }
         // Actual store resource ownership + full published-state audit, not a copied-store result.
         // The original control socket remains exclusively held for this entire recovery.
-        LinuxTestClientInstance.open(profile.root.resolve("private/instance"),SharedH1ControllerFacts().options()).use {}
+        // The audit must open the store with the writer's full namespace surface: the
+        // application registers the imports namespace (InstalledImportRuntime) and the
+        // retained stage-boundary originals root, so a bare SharedH1ControllerFacts()
+        // open refuses any real store holding imports records (GitCommandStore
+        // validatePhysicalPath -> StoreFault UNSUPPORTED) and the stop/restart
+        // reconciliation could never reach CLOSED.
+        val auditPrivateRoot=profile.root.resolve("private")
+        LinuxTestClientInstance.open(auditPrivateRoot.resolve("instance"),SharedH1ControllerFacts(
+            InstalledImportRuntime(auditPrivateRoot.resolve("imports")),auditPrivateRoot.resolve("controllers")).options()).use {}
     }
 
     fun run(profile:LinuxAutomaticClientProfile,recoverStartup:Boolean){
