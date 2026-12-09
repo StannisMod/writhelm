@@ -86,6 +86,7 @@
 !/docs/tasks/STORE-002.md
 !/docs/tasks/APP-001.md
 !/docs/tasks/DESIGN-009.md
+!/docs/tasks/H1-TEST-RUNTIME-001-v1.md
 
 # P18: exact reviewed portable H1 source paths. No runtime/evidence/cache export.
 !/adapters/
