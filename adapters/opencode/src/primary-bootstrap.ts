@@ -9,7 +9,7 @@ import { prepareNativePeerProofs } from "./native-bootstrap-secrets.js"
 import { NativeRuntimeClient, nativeUnavailable, uuidPattern, closedObject } from "./native-runtime-client.js"
 import { exactJSON } from "./strict-json.js"
 import { exactLoopback } from "./strict-json.js"
-import { installFreshPrimaryPolicy, requirePrimaryPolicyFile, primaryPermissionRules, primaryPolicyStatements } from "./primary-policy.js"
+import { installFreshPrimaryPolicy, requirePrimaryPolicyFile, primaryPermissionRules, primaryPolicyStatements, plannerAgentConfig, plannerAgentId } from "./primary-policy.js"
 import { decodeNativeExecutionDeployment } from "./native-initial.js"
 import { decodeNativeContextPolicy } from "./native-context-policy.js"
 import { pathToFileURL } from "node:url"
@@ -151,6 +151,11 @@ export async function provisionAutomaticPrimary(config:Readonly<{root:string;for
   const profile=new LinuxNativeCustody(path.dirname(config.clientPolicyFile),config.forbiddenAreas);await profile.initialize()
   try{
     await fs.writeFile(config.clientPolicyFile,JSON.stringify({plugins:[config.plugin],permissions:primaryPermissionRules,policies:primaryPolicyStatements,
+      // The planner agent is part of the same trusted installation-owned config: the role comes
+      // from its system prompt (never AGENTS.md), its permissions are the identical pre-start
+      // deny set, and no provider/model is pinned by the product. Existing policy files are never
+      // rewritten; the runtime treats a missing agent as absent, not as permission to weaken.
+      agent:{[plannerAgentId]:plannerAgentConfig},
       // Union of the 2.2.5 (experimental.background_compaction) and 2.4.2
       // (compaction.background) foreground-compaction declarations: each native
       // version normalizes away the key it does not know and keeps its own.

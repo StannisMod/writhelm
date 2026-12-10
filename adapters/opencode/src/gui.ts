@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Command, LinkHandler, Panel, Plugin, Store, type PanelTab } from "@opencode/plugin/gui"
+import { Command, LinkHandler, Panel, Plugin, Server, Store, type PanelTab } from "@opencode/plugin/gui"
 import { Schema } from "effect"
 import { createEffect, createSignal, onCleanup } from "solid-js"
-import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, type Session } from "./contracts.js"
+import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerSession, type Session } from "./contracts.js"
 import { ownerOrderPanel } from "./owner-order-panel.js"
 import { nativePanel } from "./panel.js"
 import { workPanel } from "./work-panel.js"
 import { approvalReference, exactLink, ownsReviewReference, type ExactLink } from "./link.js"
 import { main } from "./main.js"
+// The desktop app's main process runs the bundle's `main` export (its windows run the default
+// export below). Without this re-export the whole main half — governed entry, import and approval
+// IPC — silently never ran in any desktop: the window clients would wait forever.
+export { main } from "./main.js"
 import {PlannerIncident} from "./contracts.js"
 import type {IncidentStage} from "./planner-incidents.js"
 import {ImportPresentation} from "./contracts.js"
@@ -205,6 +209,47 @@ export default Plugin.define({ main, stores:{
     projectRoot:props.session.project?.worktree??props.session.directory }),observed(ctx.main(Review),props.session,"review-operation")) })
   ctx.add(Command,()=>({ id:"work",title:"Writhelm tasks and governed workflow",enabled:!!ctx.sessions.current(),
     run:()=>{const s=ctx.sessions.current();if(s)ctx.layout.open(`${ctx.id}:work`,s)} }))
+  // Desktop governed-planner entry (the TUI equivalent overrides session.new): one command
+  // invocation is one original creation intent; the native-main boundary intersects the window's
+  // directory preference with the enrollment-custody governed set and performs the single
+  // governed create. This side issues no grants and never claims worker admission.
+  // The installation's registered native serve is contributed to the app's server list: governed
+  // chats live on the serve the service's enrollment observes, never on the app's own satellite
+  // serve. The window never names a URL or credential; native-main surfaces the installation's
+  // own registration, and until it answers there is simply nothing to list.
+  const [nativeServe,setNativeServe]=createSignal<{url:string;password:string}|undefined>(undefined)
+  void ctx.main(PlannerSession).nativeServer({}).then(result=>{
+    if(!result.ok||!result.pageJSON)return
+    const view=JSON.parse(result.pageJSON)
+    if(typeof view.url==="string"&&typeof view.password==="string"&&view.url.length>0)setNativeServe(view)
+  }).catch(()=>{/* an unconfigured installation lists no native serve */})
+  ctx.add(Server,()=>{const endpoint=nativeServe()
+    return {ready:true,entries:endpoint?[{id:"native",name:"Writhelm",state:"ready" as const,
+      http:{url:endpoint.url,password:endpoint.password}}]:[]}})
+  let plannerSessionPending=false
+  ctx.add(Command,()=>({id:"planner-session",title:"Новая сессия планировщика · Writhelm",
+    run:async()=>{
+      if(plannerSessionPending)return
+      plannerSessionPending=true
+      try{
+        const prefer=[...new Set([ctx.sessions.current()?.directory,
+          ...ctx.tabs.list().flatMap(tab=>tab.session?.location?[tab.session.location.directory]:[])])]
+          .filter((directory):directory is string=>typeof directory==="string").slice(0,8)
+        const result=await ctx.main(PlannerSession).create({directories:prefer})
+        if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
+        const view=JSON.parse(result.pageJSON)
+        if(typeof view.sessionID!=="string")throw Error("UNAVAILABLE")
+        ctx.tabs.open({server:`${ctx.id}:native`,id:view.sessionID},{focus:true})
+      }catch(error){
+        const detail=String((error as {message?:unknown})?.message??"")
+        ctx.toast.show({variant:"error",title:"Сессия планировщика не создана",
+          description:detail.includes("no-enrolled-governed-project")?
+            "В этой установке ещё нет завершённого enrolled governed-проекта Writhelm.":
+            detail.includes("open-the-governed-project")?
+            "Несколько governed-проектов: откройте чат нужного проекта и повторите команду.":
+            "Управляемый вход недоступен ("+(detail.split(":")[0]||"UNAVAILABLE")+"). Повторять создание не нужно."})
+      }finally{plannerSessionPending=false}
+    }}))
   ctx.add(LinkHandler, { priority: 50, match: link => ownsReviewReference(link.href), exists: link => !!exactLink(link.href) && !!link.session && link.session.key === ctx.sessions.current()?.key, open: link => {
     const target = exactLink(link.href), session = link.session
     if (!target || !session || session.key !== ctx.sessions.current()?.key) {

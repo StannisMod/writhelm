@@ -26,10 +26,11 @@ import { NativeContextSources } from "./native-context-source.js"
 import { contextJSON } from "./native-context-codec.js"
 import { AutomaticEnrollmentClient, provisionExecutionDeployment } from "./primary-bootstrap.js"
 import { exactJSON } from "./strict-json.js"
+import { isLosslessNumber } from "lossless-json"
 import { nativeContextAdmission } from "./native-context-reference.js"
 import { ClientAdmission } from "./primary-rpc.js"
 import { NativeSessionCreation, userSessionID } from "./native-session-creation.js"
-import { primaryPermissionRules } from "./primary-policy.js"
+import { primaryPermissionRules, plannerAgentId } from "./primary-policy.js"
 import { ApprovalDelivery } from "./approval-delivery.js"
 import { NativePlannerActivity } from "./native-planner-progress.js"
 import {selectedContractSchemas} from "./contract-release.js"
@@ -42,11 +43,46 @@ import contextServer,{registerAutomaticControllerContext} from "./context-server
 /** Both SDK APIs share one host-owned plugin scope and module graph. Only the
  * SDK's own adapter bridges Promise registrations; generation stays foreground
  * in the Effect continuation pipeline. Neither part owns a second runtime. */
+/** Satellite-serve detection for the automatic installation. A desktop machine runs the desktop
+ * app's own managed serve beside the installation's registered native serve, both reading the
+ * same WRITHELM_PRIMARY_ROOT. The governed automatic runtime belongs ONLY on the serve the
+ * trusted bootstrap's registration names; the version-gated discovery used to make every other
+ * serve fail its whole plugin load (and with it the app's own GUI bundle delivery through that
+ * serve). A satellite keeps exactly what it had when its load failed — none of the governed
+ * runtime — but loads cleanly. The native serve itself is untouched, and a missing, malformed
+ * or inconsistent registration is NOT a satellite: the dispatcher's own version, origin and
+ * custody checks still refuse it fail-closed. */
+async function automaticSatelliteServe(directory:string):Promise<boolean>{
+  const root=process.env.WRITHELM_PRIMARY_ROOT
+  if(root===undefined||process.env.WRITHELM_WORKER_ROOT!==undefined||!path.isAbsolute(root))return false
+  try{
+    const workRoot=await fs.realpath(directory)
+    const bootstrap=new LinuxNativeCustody(path.join(root,"bootstrap"),[workRoot])
+    await bootstrap.initialize()
+    const raw=await bootstrap.read("automatic-bootstrap","current")
+    if(raw===undefined)return false // manual or worker deployments keep their own dispatch below
+    const cfg=closedObject(exactJSON(raw,nativeUnavailable),["formatVersion","storeId","serviceOrigin","nativeOrigin",
+      "nativeRegistrationFile","enrollmentProof","clientPolicyFile","schemas"])
+    if(typeof cfg.nativeRegistrationFile!=="string"||!path.isAbsolute(cfg.nativeRegistrationFile)||
+      typeof cfg.nativeOrigin!=="string")return false
+    const registration=closedObject(exactJSON(await fs.readFile(cfg.nativeRegistrationFile,"utf8"),nativeUnavailable),
+      ["id","version","url","pid","password"])
+    // exactJSON is the byte-preserving custody parser: JSON numbers come back as LosslessNumber,
+    // so the registered pid is read through its exact decimal text, never a lossy coercion.
+    const pid=registration.pid
+    if(typeof registration.url!=="string"||registration.url!==cfg.nativeOrigin||
+      !isLosslessNumber(pid)||!/^[1-9][0-9]{0,9}$/.test(pid.value))return false
+    return Number(pid.value)!==process.pid
+  }catch{return false}
+}
+
 export function nativePrimaryPlugin(primary:Plugin.Plugin,
   continuation:(ctx:EffectPlugin.Context)=>Effect.Effect<void,never,Scope.Scope>,
   beforePrimary?:(ctx:EffectPlugin.Context)=>Effect.Effect<void,never,Scope.Scope>){
   const adapted=fromPromise(primary)
   return EffectPlugin.define({id:primary.id,effect:ctx=>Effect.gen(function*(){
+    if(yield* Effect.tryPromise({try:()=>automaticSatelliteServe(ctx.location.directory),
+      catch:()=>new Error("native serve identity unavailable")}).pipe(Effect.orDie))return
     if(beforePrimary)yield* beforePrimary(ctx)
     yield* adapted.effect(ctx)
     yield* continuation(ctx)
@@ -248,6 +284,31 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
   const displayStorage=new LinuxNativeCustody(path.join(root,"review-display"),[ctx.location.directory])
   await displayStorage.initialize()
   const reviewDisplay={storeId:cfg.storeId as string,custody:new ReviewDisplayCustody(displayStorage)}
+  // Desktop advertisement fence for a governed automatic location. Skills are host/global
+  // configuration; without this their system-prompt advertisement reaches the planner even though
+  // the context hook already filters skill execution out of the model-visible tool list. Removal
+  // is presentation only: it grants nothing and its absence (older host without a skill domain)
+  // never weakens the policy, journal or permission checks below.
+  const domainTransforms:Array<{dispose():Promise<void>}>=[]
+  type SkillRemovalEditor={list():readonly {id:string}[];remove(id:string):void}
+  try{
+    const skills=(ctx as unknown as {skill?:{transform?:(callback:(editor:SkillRemovalEditor)=>void)=>Promise<{dispose():Promise<void>}>}}).skill
+    if(skills?.transform)domainTransforms.push(await skills.transform(editor=>{
+      for(const skill of editor.list())editor.remove(skill.id)
+    }))
+  }catch{/* advertisement stays; execution is still policy/hook filtered */}
+  // The planner agent is delivered by the trusted installation config (provisionAutomaticBootstrap
+  // writes it into the client policy file). Verify it is actually resolvable in this location and
+  // pin governed creations to it; a missing agent (pre-existing installation) degrades to the
+  // context-hook role delivery, never to an unrestricted session.
+  let plannerAgent:string|undefined
+  try{
+    const agents=(ctx as unknown as {agent?:{transform?:(callback:(editor:{get?(id:string):{mode?:unknown;system?:unknown}|undefined})=>void)=>Promise<{dispose():Promise<void>}>}}).agent
+    if(agents?.transform)domainTransforms.push(await agents.transform(editor=>{
+      const info=editor.get?.(plannerAgentId)
+      if(info&&info.mode==="primary"&&typeof info.system==="string"&&info.system.length)plannerAgent=plannerAgentId
+    }))
+  }catch{/* agent config absent: create without agent, hook still delivers the role */}
   const governor=await registerAutomaticPrimaryGovernor(ctx,bootstrap,enrollment,async binding=>{
     // Diagnostics are not authority or immutable recovery intent. Keep one bounded cursor per
     // session OUTSIDE bootstrap inventory, and never make progress logging a condition of admission.
@@ -367,7 +428,10 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
         // Session.NotFoundError; treating arbitrary exceptions as absence would be unsafe.
         try{return await native.session.get({sessionID})}
         catch(error){if(isSessionNotFoundError(error)&&error.sessionID===sessionID)return undefined;throw error}
-      },create:(sessionID,permissions)=>ctx.session.create({id:sessionID,location:{directory:ctx.location.directory},permissions}),
+      },create:(sessionID,permissions)=>ctx.session.create({id:sessionID,location:{directory:ctx.location.directory},permissions,
+        // Pre-start agent selection only: the governed permission set above is unchanged and stays
+        // the journal-verified create-time policy; the agent adds role/pinning, never rights.
+        ...(plannerAgent?{agent:plannerAgent}:{})}),
     },primaryPermissionRules)
     await creation.initialize()
     const sessionInput=(input:unknown)=>{
@@ -400,8 +464,10 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
     // only exact retained chat requests, never arbitrary native history or a last-used directory.
     const recovering=creation.recover().then(sessions=>Promise.allSettled(sessions.map(session=>governor.ensure(session.id))))
     void recovering.catch(()=>{/* actual admission remains guarded by exact native/current checks */})
-    return async()=>{await admission.dispose();await creation.close();await recovering.catch(()=>{});await governor.close();await closeWorkerTools();await workerLocations.close();tools.close()}
-  }catch(error){await governor.close();await closeWorkerTools();await workerLocations.close();tools.close();throw error}
+    return async()=>{await admission.dispose();await creation.close();await recovering.catch(()=>{});await governor.close();await closeWorkerTools();await workerLocations.close();tools.close();
+      for(const registration of domainTransforms.reverse())await registration.dispose().catch(()=>{})}
+  }catch(error){await governor.close();await closeWorkerTools();await workerLocations.close();tools.close();
+    for(const registration of domainTransforms.reverse())await registration.dispose().catch(()=>{});throw error}
 }
 
 /** Real server entrypoint. Enabling the package without a trusted protected bootstrap refuses;

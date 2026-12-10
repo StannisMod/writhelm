@@ -104,6 +104,21 @@ export const OwnerOrderPresentation=Ipc.define({id:"writhelm-opencode.owner-orde
   view:{input:OwnerOrderInputs.view,output:Reply},
   select:{input:OwnerOrderInputs.select,output:Reply},
 }})
+/** Desktop governed-planner entry. The window only passes its current view's preferred
+ * directories; native-main intersects them with the enrollment-custody governed set and performs
+ * the one original governed creation. No window input can name a session id, grant, folder
+ * outside the governed set or a second native effect. nativeServer takes no input at all: it
+ * surfaces the installation's own registered native serve for the app's server list, because
+ * governed chats must live on the serve the service's enrollment actually observes (the
+ * desktop app's own managed serve is a satellite and cannot host them). */
+export const PlannerSessionInputs={
+  create:closed(Schema.Struct({directories:Schema.Array(text(4096)).check(Schema.isMaxLength(8))})),
+  nativeServer:closed(Schema.Struct({})),
+}
+export const PlannerSession=Ipc.define({id:"writhelm-opencode.planner-session",methods:{
+  create:{input:PlannerSessionInputs.create,output:Reply},
+  nativeServer:{input:PlannerSessionInputs.nativeServer,output:Reply},
+}})
 export type Input<K extends keyof typeof Inputs> = (typeof Inputs)[K]["Type"]
 export const reply = (code: Code = "OK", fields: Partial<Reply> = {}): Reply => ({ ok: code === "OK", code, handle: "", bundleJSON: "", pageJSON: "", resultJSON: "", pending: false, ...fields })
 export class Fault extends Error { constructor(readonly code: Code) { super(code) } }
