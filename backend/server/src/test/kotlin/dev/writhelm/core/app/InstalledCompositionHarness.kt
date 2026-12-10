@@ -66,7 +66,10 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
         "OPENCODE_DB" to root.resolve("data/native.db").toString(),"WRITHELM_PRIMARY_ROOT" to privateRoot.toString())+
         // Optional non-secret work-channel attempt diagnostics, forwarded only when the outer
         // qualification run explicitly selects a capture file.
-        System.getenv("WRITHELM_WORK_CHANNEL_DIAGNOSTICS")?.let { mapOf("WRITHELM_WORK_CHANNEL_DIAGNOSTICS" to it) }.orEmpty()
+        System.getenv("WRITHELM_WORK_CHANNEL_DIAGNOSTICS")?.let { mapOf("WRITHELM_WORK_CHANNEL_DIAGNOSTICS" to it) }.orEmpty()+
+        // Optional native-client request trace (H1-OWNER-GATE-LATENCY-001 L2): forwarded the
+        // same way; the emitted patch is inert without it.
+        System.getenv("WRITHELM_NATIVE_CLIENT_TRACE")?.let { mapOf("WRITHELM_NATIVE_CLIENT_TRACE" to it) }.orEmpty()
     private val http=java.net.http.HttpClient.newHttpClient()
     private fun newBroker()=LinuxTestClientEnrollment(instance.app,privateRoot.resolve("enrollment"),instance.storeId,instance.anchorProjectId,
         instance.ownerToken,LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git)))) {session->
@@ -418,6 +421,29 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                 }
             """.trimIndent(),StandardOpenOption.APPEND)
         }
+        // Optional deep trace of the direct native client path (/internal/native/v1 —
+        // controller-planning-admission, planner-task-progress, candidate reads...).
+        // Gated by WRITHELM_NATIVE_CLIENT_TRACE: without the env this appends a single
+        // module-load if and changes nothing (read-path latency decomposition,
+        // H1-OWNER-GATE-LATENCY-001 L2; the work-channel trace already exists as
+        // WRITHELM_WORK_CHANNEL_DIAGNOSTICS in product code).
+        Files.writeString(plugin.resolve("build/src/native-runtime-client.js"),"""
+
+            if(process.env.WRITHELM_NATIVE_CLIENT_TRACE){
+              const original=NativeRuntimeClient.prototype.request;
+              if(original){
+                NativeRuntimeClient.prototype.request=async function(...args){
+                  const fs=await import('node:fs/promises'),began=Date.now();
+                  const operation=(args[1]&&typeof args[1]==='object'&&typeof args[1].operation==='string')?args[1].operation:'?';
+                  const record=phase=>fs.appendFile(${StrictJson.encode(str(root.resolve("native-client-trace.jsonl").toString())).decodeToString()},
+                    JSON.stringify({boundary:'NativeRuntimeClient.request',operation,phase,time:Date.now(),elapsedMillis:Date.now()-began})+'\n',{mode:0o600});
+                  await record('entered');
+                  try{const value=await original.apply(this,args);await record('returned');return value}
+                  catch(error){await record('error:'+String(error&&error.message||error).slice(0,120));throw error}
+                };
+              }
+            }
+        """.trimIndent(),StandardOpenOption.APPEND)
         Files.writeString(plugin.resolve("package.json"),"""{"name":"writhelm-composition-test","type":"module","exports":{".":"./build/src/composition-probe.js","./tui":"./build/src/primary-tui.js","./bootstrap":"./build/src/primary-bootstrap.js"}}""")
         val requestFile=StrictJson.encode(str(root.resolve("tool-request.json").toString())).decodeToString()
         val resultFile=StrictJson.encode(str(root.resolve("tool-result.json").toString())).decodeToString()
