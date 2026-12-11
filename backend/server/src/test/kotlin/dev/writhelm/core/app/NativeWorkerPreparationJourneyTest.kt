@@ -2045,8 +2045,22 @@ class NativeWorkerPreparationJourneyTest {
                       if(!recovered.residual.includes('Inspected fixture note')||!recovered.residual.includes('Prepare the next owner answer')||
                         residual.progress.completedWork.length!==1||residual.progress.remainingWork.length!==1||
                         'originalFrontier' in residual||residual.currentPlans.length)throw Error('No-task restoration lost progress or invented task-bound state');
-                      await fs.writeFile(root+'/controller-restored-'+q.phase+'.json',JSON.stringify({reference:recovered.reference,
-                        residual:recovered.residual,packet:recovered.packet}),{mode:0o600,flag:'wx'});last=q.phase;
+                      const record=JSON.stringify({reference:recovered.reference,residual:recovered.residual,packet:recovered.packet});
+                      try{await fs.writeFile(root+'/controller-restored-'+q.phase+'.json',record,{mode:0o600,flag:'wx'})}
+                      catch(e){
+                        if(e.code!=='EEXIST')throw e;
+                        // A service restart re-incarnates this probe with forgotten phase memory while
+                        // the restoration record for the still-current phase survives on disk from the
+                        // previous incarnation. Accept the surviving record only when it satisfies the
+                        // same restoration contract verified above; anything else keeps failing closed.
+                        const prior=JSON.parse(await fs.readFile(root+'/controller-restored-'+q.phase+'.json','utf8'));
+                        const priorResidual=JSON.parse(prior.residual);
+                        if(typeof prior.reference!=='object'||prior.reference===null||typeof prior.packet!=='string'||
+                          !prior.residual.includes('Inspected fixture note')||!prior.residual.includes('Prepare the next owner answer')||
+                          priorResidual.progress?.completedWork?.length!==1||priorResidual.progress?.remainingWork?.length!==1||
+                          'originalFrontier' in priorResidual||priorResidual.currentPlans?.length)throw e;
+                      }
+                      last=q.phase;
                     }catch(e){if(e.code!=='ENOENT')await fs.writeFile(root+'/controller-probe-failure.json',JSON.stringify({error:String(e.stack??e)}),{mode:0o600})}
                     finally{busy=false}
                   },100);timer.unref();
