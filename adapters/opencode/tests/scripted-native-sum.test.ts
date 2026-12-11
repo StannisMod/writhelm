@@ -52,21 +52,21 @@ test("embedded service ticket wrapper is decoded only from actually received nat
   assert.ok(!nativeRequestObjects("No ticket delivered").some(row=>row.reviewId))
 })
 
-test("known read admission retries exact governed tool input, not unknown errors or shell effects",()=>{
+test("known read admission retries exact governed tool input, not unknown errors or shell effects",async()=>{
   let turns=0
   const original={tool:"writhelm_work_command",input:{operation:"MOCK",requestKey:"original-key",payload:{}},callId:"call_original"}
   const turn=withNativeReadAdmissionRetry(()=>{turns++;return original})
   const request=(value:unknown)=>({model:"offline",messages:[{role:"tool",content:JSON.stringify(value)}]})
-  turn(request(null))
-  const retry=turn(request({error:{message:"native runtime read held (429)"}})) as any
+  await turn(request(null))
+  const retry=await turn(request({error:{message:"native runtime read held (429)"}})) as any
   assert.equal(turns,1);assert.deepEqual(retry.input,original.input);assert.notEqual(retry.callId,original.callId)
-  turn(request({error:{message:"Unknown effect"}}));assert.equal(turns,2)
+  await turn(request({error:{message:"Unknown effect"}}));assert.equal(turns,2)
   let shells=0
   const shell=withNativeReadAdmissionRetry(()=>{
     if(shells++===0)return {tool:"shell",input:{command:"MOCK"},callId:"call_shell"}
     return {text:"Held; do not repeat the shell effect"}
   })
-  shell(request(null));const held=shell(request({error:{message:"native runtime read held (429)"}}))
+  await shell(request(null));const held=await shell(request({error:{message:"native runtime read held (429)"}}))
   assert.equal(shells,2);assert.ok("text" in held,"Wrapper must not repeat its prior shell effect")
 })
 

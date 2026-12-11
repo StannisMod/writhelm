@@ -69,15 +69,22 @@ const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'"
  * request/operation ID. Native tool-call IDs remain unique in the actual message ledger. Never
  * repeat shell effects or any already canonical command. A FORBIDDEN tool response is retried only
  * as the same original command; it is not treated as evidence of a completed or unknown effect. */
+/** Paced 429 retry. The service's bounded HTTP admission (fixed per-second message window plus a
+ * single stateful lane) makes an immediate re-send self-sustaining under burst load, so a held
+ * read is re-sent only after a growing delay. Retry bounds, exact-bytes discipline and every
+ * finite-wait contract are unchanged; this is standard rate-limit client behavior, not a
+ * relaxation. Immediate re-send was a fixture defect surfaced when read-path latency work
+ * (H1-OWNER-GATE-LATENCY-001 S1) removed the accidental per-request pacing floor. */
 export function withNativeReadAdmissionRetry(turn:(request:ScriptedRequest)=>ScriptedReply){
   let original:ScriptedReply|undefined,retries=0
-  return (request:ScriptedRequest):ScriptedReply=>{
+  return async (request:ScriptedRequest):Promise<ScriptedReply>=>{
     const rows=nativeRequestObjects(request.messages.filter(message=>message.role==="tool").at(-1))
     const held=rows.some(row=>row.error?.message==="native runtime read held (429)"||
       ["native-tool-admission-held","candidate-delivery-held","native-service-read-held"].includes(row.phase)&&row.httpStatus===429||
       row.kind==="error"&&row.code==="RATE_LIMIT")
     if(held&&original&&"tool" in original&&original.tool.startsWith("writhelm_")){
       assert.ok(++retries<=4,"Finite original-operation read-admission retry bound exhausted")
+      await new Promise(resolve=>setTimeout(resolve,250*Math.min(retries,4)))
       return {...original,callId:original.callId+"_ingress_"+retries}
     }
     const unavailable=rows.some(row=>row.kind==="error"&&row.code==="WORK_UNAVAILABLE_OR_FORBIDDEN")
