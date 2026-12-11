@@ -152,6 +152,11 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
             const registry=await createNativeCredentialRegistry({app:{version:'2.2.5'},session:native.session},
               native,endpoint.url,custody,service,origin,requests);
             const deadline=Date.now()+30000;let found;
+            // A fixed 100ms poll makes each observer a constant ~10 req/s load on the same fixed
+            // service admission window the delivery turn itself needs; parallel observers then
+            // starve the very turn they are waiting for. Grow the poll interval instead. The 30s
+            // finite deadline and every observation condition are unchanged.
+            let pace=100;
             while(Date.now()<deadline){
               const mapped=await registry.inspect(sid);
               if(mapped?.scope==='assignment'){
@@ -161,7 +166,7 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                   .filter(e=>e.key.startsWith('writhelm-')).sort((a,b)=>a.key.localeCompare(b.key));
                 if(JSON.stringify(actual)===JSON.stringify(expected)){
                   const receiptRaw=await custody.read('worker-context-delivered',JSON.stringify([mapped.assignmentId,mapped.executionGeneration]));
-                  if(!receiptRaw){await new Promise(resolve=>setTimeout(resolve,100));continue;}
+                  if(!receiptRaw){await new Promise(resolve=>setTimeout(resolve,pace));pace=Math.min(Math.ceil(pace*1.5),1000);continue;}
                   const receipt=JSON.parse(receiptRaw);
                   assert.equal(receipt.sessionID,sid);assert.equal(receipt.bindingJSON,frame.bindingJSON);
                   assert.equal(receipt.packetDigest,crypto.createHash('sha256').update(frame.packet).digest('hex'));
@@ -181,7 +186,7 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
                   break;
                 }
               }
-              await new Promise(resolve=>setTimeout(resolve,100));
+              await new Promise(resolve=>setTimeout(resolve,pace));pace=Math.min(Math.ceil(pace*1.5),1000);
             }
             assert.ok(found,'Full service packet did not arrive at the exact passive native receiver');
             console.log(JSON.stringify(found));
