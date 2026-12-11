@@ -276,6 +276,29 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
             "XDG_RUNTIME_DIR" to runtime.resolve("runtime").toString(),"OPENCODE_DB" to runtime.resolve("data/native.db").toString(),
             "WRITHELM_WORKER_ROOT" to area.toString())+
             System.getenv("WRITHELM_WORK_CHANNEL_DIAGNOSTICS")?.let { mapOf("WRITHELM_WORK_CHANNEL_DIAGNOSTICS" to it) }.orEmpty()
+        /** The service start command returning does not prove the spawned serve finished initializing:
+         * a serve that hangs mid-init stays silent indefinitely while worker recovery holds forever.
+         * Probe the actual HTTP listener with a finite bound so a failed restart fails immediately
+         * and diagnosably instead of stalling silently; any HTTP response, including an unauthorized
+         * one, proves the server is serving. */
+        fun awaitWorkerServeReady(){
+            val registrationFile=runtime.resolve("state/opencode/service.json")
+            val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(120)
+            while(true){
+                val registration=try {StrictJson.decode(Files.readAllBytes(registrationFile)) as JObject}catch(_:java.io.IOException){null}
+                val origin=registration?.entries?.get("url")?.string()
+                if(origin!=null){
+                    try {
+                        http.send(java.net.http.HttpRequest.newBuilder(java.net.URI(origin))
+                            .timeout(java.time.Duration.ofSeconds(2)).GET().build(),
+                            java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+                        break
+                    }catch(_:java.io.IOException){} // refused or timed out: not serving yet
+                }
+                assertTrue(System.nanoTime()<deadline,"Worker native serve did not become ready within 120s after service start; inspect ${area.resolve("native-cli.log")}")
+                Thread.sleep(500)
+            }
+        }
         fun workerCli(vararg args:String){
             require(args.firstOrNull()=="service"){"Headless fixture may only invoke native service commands"}
             val child=ProcessBuilder(cli.toString(),*args).directory(runtime.resolve("home").toFile())
@@ -285,6 +308,7 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
             lifecycle.measure("worker-cli-${args.take(2).joinToString("-")}-join"){
                 assertTrue(child.waitFor(35,TimeUnit.SECONDS));assertEquals(0,child.exitValue(),"Isolated worker CLI held; inspect $area")
             }
+            if(args.toList()==listOf("service","start"))awaitWorkerServeReady()
         }
         val listener=port();workerCli("service","set","port",listener.toString())
         val stopNeeded=java.util.concurrent.atomic.AtomicBoolean(true)
