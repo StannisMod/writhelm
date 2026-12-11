@@ -452,6 +452,12 @@ class NativeBridgeJourneyTest {
                             val reference=identityCodec.decodeReference(StrictJson.encode(checkpoint.getValue("checkpoint")))
                             assertEquals(reference,f.state().assignment(f.consumerId).checkpoint)
                             assertEquals(JBoolean(true),checkpoint.getValue("nativeResultStillUnset")) // canonical persistence alone does not install native context
+                            // The checkpoint publication wakes the engine. Its asynchronous transition
+                            // landing inside the peer's render->validate window changes the packet the
+                            // service re-renders and digests at record_source_cut validation, which
+                            // refuses the cut INCOMPLETE_HANDOFF by construction. Drain the reaction
+                            // first: this is the quiet-machine interleaving made deterministic.
+                            f.engine!!.awaitIdle()
                             val compacted=peer.compact(false)
                             assertEquals(JBoolean(false),compacted.getValue("failed"))
                             assertEquals(JBoolean(true),compacted.getValue("nativeResultSet"))
@@ -508,6 +514,10 @@ class NativeBridgeJourneyTest {
                              }
                             if(finishHandoff) {
                                 f.finishConsumerHandoff()
+                                // Same render->validate window as the compaction above: the handoff
+                                // publications wake the engine and a mid-window transition refuses the
+                                // source cut. Drain first.
+                                f.engine!!.awaitIdle()
                                 val retired=peer.compact(false)
                                 assertEquals(JBoolean(false),retired.getValue("failed"))
                                 assertEquals(JBoolean(true),retired.getValue("nativeResultSet"))
