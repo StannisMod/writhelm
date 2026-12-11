@@ -67,10 +67,15 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
     private fun header(): JsonValue=obj("formatVersion" to num(1),"storeId" to uuid(storeId),"gitObjectFormat" to str("sha1"),"namespaces" to JObject(expectedNamespaces))
 
     @Synchronized fun <T> read(projectId: UUID,access: ReadAccess,resolve: (StoreSnapshot)->T): T {
-        usable(); val snapshot=capture().snapshot
+        usable(); val snapshot=readHead().snapshot
         if(!access.authorize(snapshot,projectId))fail(StoreProblem.DENIED)
         return resolve(snapshot)
     }
+    /** Read path serves the exact immutable H this process already validated. A fresh capture with
+     * ancestry check and full audit still happens on every command and at open, so any external head
+     * movement is detected before any effect or read-after-restart; reads never re-derive what this
+     * process already proved. (H1-OWNER-GATE-LATENCY-001 S1: remove the per-read git subprocess.) */
+    private fun readHead(): ValidatedHead=validated ?: capture()
     @Synchronized fun execute(command: StoreCommand,access: CommandAccess,evaluator: CommandEvaluator): CommandResult {
         var publicationStarted=false
         git.deadlineNanos=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(bounds.commandMillis)
