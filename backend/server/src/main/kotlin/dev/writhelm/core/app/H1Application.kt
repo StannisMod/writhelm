@@ -81,13 +81,16 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         override fun toString()="H1Request(redacted)"
     }
     private var active: Request?=null
-    private val publishedObservers=linkedSetOf<()->Unit>()
-    private val nativeObservers=linkedSetOf<()->Unit>()
+    private val publishedObservers=java.util.concurrent.CopyOnWriteArraySet<()->Unit>()
+    private val nativeObservers=java.util.concurrent.CopyOnWriteArraySet<()->Unit>()
     @Synchronized internal fun onNativeObservation(observer: ()->Unit): AutoCloseable {
         nativeObservers.add(observer)
         return AutoCloseable { synchronized(this) { nativeObservers.remove(observer) } }
     }
-    @Synchronized internal fun nativeObserved(token: String,project: UUID,controller: UUID,host: UUID,
+    /** Lock-free hint read (H1-OWNER-GATE-LATENCY-001 S2): the adapter's fixed-quantum planner wait
+     * polls this; it must never queue behind an in-flight command. Observers are copy-on-write, so
+     * registration stays safe concurrently. A wake hint only; never advances canonical state. */
+    internal fun nativeObserved(token: String,project: UUID,controller: UUID,host: UUID,
         subject: WAssignmentSubject,binding: WorkReference): JsonValue=capture(token) { state,key ->
         val status=NativeRuntimeAccess(controller,host).status(state,key,project,subject,binding,null) as JObject
         if(status.entries.getValue("bindingJSON")===JNull)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
@@ -406,7 +409,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             return outcome
         }
     }
-    @Synchronized internal fun readImport(token:String,project:UUID,operation:UUID):JsonValue {
+    internal fun readImport(token:String,project:UUID,operation:UUID):JsonValue {
         val importer=imports ?: throw H1ReadFault("UNSUPPORTED")
         val parsed=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         return parsed.use { key ->
@@ -550,7 +553,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
     }
     /** Project-scoped planning data only. Assignment credentials cannot read the historical backlog.
      * Source recovery bytes remain behind readImport's owner/import-controller boundary. */
-    @Synchronized internal fun readImportedTasks(token:String,project:UUID):JsonValue {
+    internal fun readImportedTasks(token:String,project:UUID):JsonValue {
         val importer=imports ?: throw H1ReadFault("UNSUPPORTED")
         val parsed=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         return parsed.use { key ->
@@ -569,6 +572,12 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             }
         }
     }
+    /** Shared lock-free read primitive (H1-OWNER-GATE-LATENCY-001 S2). Serves the last completed
+     * publication through the store's volatile validated head; never waits for an in-flight command.
+     * A read started after a command's receipt was returned observes that command (execute swaps the
+     * volatile before returning); a read concurrent with an in-flight command observes the previous
+     * validated head and the caller re-polls. Command admission never trusts read results: execute
+     * re-captures, re-authorizes and re-evaluates against the current head under the store monitor. */
     private fun <T> capture(token: String,allowImportStatus:Boolean=false,block: (H1BoundState,PresentedCredential)->T): T {
         val key=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         return key.use { presentation ->
@@ -584,11 +593,11 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             }) { h -> val state=checkNotNull(captured);integrity(state.basis==h.oid);block(state,presentation) }
         }
     }
-    @Synchronized internal fun nativeControllerPlanningAdmission(token:String,project:UUID,controller:UUID,host:UUID):JsonValue=
+    internal fun nativeControllerPlanningAdmission(token:String,project:UUID,controller:UUID,host:UUID):JsonValue=
         capture(token) {state,key->NativeRuntimeAccess(controller,host).controllerPlanningAdmission(state,key,project)}
-    @Synchronized internal fun nativePlannerTaskProgress(token:String,project:UUID,controller:UUID,host:UUID,ref:WorkReference):JsonValue=
+    internal fun nativePlannerTaskProgress(token:String,project:UUID,controller:UUID,host:UUID,ref:WorkReference):JsonValue=
         capture(token) {state,key->NativeRuntimeAccess(controller,host).plannerTaskProgress(state,key,project,ref)}
-    @Synchronized fun inspectAccess(token: String): AppAccessView=capture(token,allowImportStatus=true) { state,key ->
+    fun inspectAccess(token: String): AppAccessView=capture(token,allowImportStatus=true) { state,key ->
         val target=state.authority.credentials[key.credentialId] ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         val c=state.authority.authenticate(key,target.credential.projectId) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         if(Auth2Policy(state.authority,state.projection).sessionBinding(key,c.credential.projectId)==null)throw AppAccessFault(AppAccessProblem.FORBIDDEN)
@@ -606,7 +615,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
                 (row.payload as? WAssignmentBindingsPayload)?.value?.execution?.nativeSessionId==sessionId
         } })throw AppAccessFault(AppAccessProblem.FORBIDDEN)
     }
-    @Synchronized fun read2(token: String,bytes: ByteArray): JsonValue=capture(token) { state,key ->
+    fun read2(token: String,bytes: ByteArray): JsonValue=capture(token) { state,key ->
         val f=StrictJson.decode(bytes,JsonLimits(bytes=16384)).fields("formatVersion","projectId","operation","subject")
         val operation=f.getValue("operation").string()
         val data=if(operation in Auth2ReadOperation.entries.map { it.tag }) {
@@ -646,16 +655,16 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         }
         obj("formatVersion" to num(2),"kind" to str("read"),"basis" to state.basis.json(),"operation" to str(operation),"data" to data)
     }
-    @Synchronized fun read1(token: String,bytes: ByteArray): JsonValue=capture(token) { state,key ->
+    fun read1(token: String,bytes: ByteArray): JsonValue=capture(token) { state,key ->
         var text=0L
         JsonConstruction.bounded(JsonLimits(bytes=4*1024*1024,stringBytes=4*1024*1024,depth=128,collection=8192,tokens=200000),{ _,n ->
             if(n>4L*1024*1024-text)refuse(CodecProblem.RESOURCE_UNAVAILABLE);text+=n
         }) { legacyReads.read(state,key,bytes) }.also { StrictJson.encode(it,4*1024*1024,true) }
     }
-    @Synchronized fun readClause(token: String,ref: ClauseReference): ClauseRead=capture(token) { state,key -> protected.readClause(state,key,ref) }
+    fun readClause(token: String,ref: ClauseReference): ClauseRead=capture(token) { state,key -> protected.readClause(state,key,ref) }
     /** Trusted controller implementation seam, NOT a transport/model raw-store read route. Every
      * use authenticates the same bounded controller and current READ/TASK_DISPATCH at captured H. */
-    @Synchronized internal fun coordinationCapture(token: String,project: UUID): CoordinationCapture=capture(token) { state,key ->
+    internal fun coordinationCapture(token: String,project: UUID): CoordinationCapture=capture(token) { state,key ->
         val c=state.authority.authenticate(key,project) ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
         val controller=(c.scope as? CredentialScope.Controller)?.controllerId ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
         if(!state.authority.workAllows(c,project,WorkPermission.TASK_DISPATCH) || !state.authority.allows(c,project,Capability.READ))
@@ -665,7 +674,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
     /** Inspect only the original canonical reservation receipt at the captured current H. Missing,
      * success, non-retryable rejection or fingerprint mismatch holds. This does not mint an attempt,
      * authorize new terms, remove claims, or treat an unknown external outcome as absent. */
-    @Synchronized internal fun reservationRetryEligibility(token:String,project:UUID,controller:UUID,original:ByteArray):ReservationRetryEligibility {
+    internal fun reservationRetryEligibility(token:String,project:UUID,controller:UUID,original:ByteArray):ReservationRetryEligibility {
         val key=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         return key.use { presented ->
             val codec=WorkCodec();val command=codec.decodeCommand(original)
@@ -687,7 +696,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
     }
     /** MISSING is an observation at this published head, only under current evaluate admission.
      * It is NOT a new-effect permit or proof that an unknown external effect was absent. */
-    @Synchronized internal fun originalResultReceipt(token:String,project:UUID,controller:UUID,host:UUID,original:ByteArray):OriginalResultReceipt {
+    internal fun originalResultReceipt(token:String,project:UUID,controller:UUID,host:UUID,original:ByteArray):OriginalResultReceipt {
         val key=CredentialVerifier.parse(token) ?: throw AppAccessFault(AppAccessProblem.UNAUTHENTICATED)
         return key.use { presented ->
             val codec=WorkCodec();val command=codec.decodeCommand(original)
@@ -718,7 +727,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             }
         }
     }
-    @Synchronized internal fun continuationPermit(token: String,project: UUID,subject: WAssignmentSubject,binding: WorkReference): Unit=capture(token) { state,key ->
+    internal fun continuationPermit(token: String,project: UUID,subject: WAssignmentSubject,binding: WorkReference): Unit=capture(token) { state,key ->
         val c=state.authority.authenticate(key,project) ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
         if((c.scope as? CredentialScope.Controller)?.controllerId!=state.work.getValue(project).assignment(subject.assignmentId).intendedExecution.controllerId ||
             !state.authority.workAllows(c,project,WorkPermission.TASK_DISPATCH) || !state.authority.allows(c,project,Capability.READ))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
@@ -967,7 +976,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
     @Synchronized override fun close()=store.close()
     /** Only installed on the separately authenticated private native transport, never a work tool
      * or generic raw-state read. Capture and actor policy are shared with ordinary service requests. */
-    @Synchronized internal fun nativeRuntimeRead(token: String,project: UUID,controller: UUID,host: UUID,
+    internal fun nativeRuntimeRead(token: String,project: UUID,controller: UUID,host: UUID,
         subject: WAssignmentSubject?,binding: WorkReference?,continuation: UUID?,packet: Boolean=false,sourceIdentity: Boolean=false): JsonValue=capture(token,allowImportStatus=subject==null) { state,key ->
         val access=NativeRuntimeAccess(controller,host)
         if(subject==null) {
@@ -976,9 +985,9 @@ internal class H1Application private constructor(private val storeId: UUID,priva
         } else if(packet)access.packet(state,key,project,subject,requireNotNull(binding),requireNotNull(continuation),options.candidateReviewTickets(controller))
         else access.status(state,key,project,subject,requireNotNull(binding),continuation,options.nativeSafety)
     }
-    @Synchronized internal fun nativeWorkerContext(token: String,project: UUID,controller: UUID,host: UUID): JsonValue=
+    internal fun nativeWorkerContext(token: String,project: UUID,controller: UUID,host: UUID): JsonValue=
         capture(token) { state,key -> NativeWorkerContext.read(state,key,project,controller,host,options.nativeSafety,options.candidateReviewTickets(controller)) }
-    @Synchronized internal fun nativeStageContext(token:String,project:UUID,controller:UUID,host:UUID):JsonValue=
+    internal fun nativeStageContext(token:String,project:UUID,controller:UUID,host:UUID):JsonValue=
         capture(token){state,key->NativeRuntimeAccess(controller,host).stageContext(state,key,project)}
     @Synchronized internal fun nativeRetentionPermit(token:String,project:UUID,controller:UUID,host:UUID,
         subject:WAssignmentSubject,execution:UUID,result:WSnapshot):JsonValue=
@@ -987,7 +996,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
             if(!options.retentionEffectQualification.qualified(state,project,subject,execution,result))throw AppAccessFault(AppAccessProblem.FORBIDDEN)
             permit
         }
-    @Synchronized internal fun nativeControllerContext(token: String,project: UUID,controller: UUID,profile: WorkKey.Profile): JsonValue=
+    internal fun nativeControllerContext(token: String,project: UUID,controller: UUID,profile: WorkKey.Profile): JsonValue=
         capture(token) { state,key -> NativeControllerContext.read(state,key,project,controller,profile,options.controllerSafety) }
     /** A same-head proposal only: these commands are not published, and their later submission
      * must not be mistaken for a same-head validation of future-result uniqueness or closure. */
@@ -1013,7 +1022,7 @@ internal class H1Application private constructor(private val storeId: UUID,priva
     }
     /** Controller-only current-H projection for one exact immutable dispatch plan. It supplies
      * inputs, not readiness, authority to start, capacity, or permission to retry a new attempt. */
-    @Synchronized internal fun nativeDispatchContext(token:String,project:UUID,controller:UUID,host:UUID,planId:UUID):JsonValue=
+    internal fun nativeDispatchContext(token:String,project:UUID,controller:UUID,host:UUID,planId:UUID):JsonValue=
         capture(token) { state,key ->
             val c=state.authority.authenticate(key,project) ?: throw AppAccessFault(AppAccessProblem.FORBIDDEN)
             if(c.scope!=CredentialScope.Controller(controller) || !state.authority.allows(c,project,Capability.READ) ||
@@ -1055,11 +1064,11 @@ internal class H1Application private constructor(private val storeId: UUID,priva
                 "entries" to JArray(entries),"activeAssignments" to JArray(active.map { str(codec.encodeRecord(it,true).decodeToString()) }),
                 "attemptsJSON" to JArray(attempts.map { str(codec.encodeRecord(it,true).decodeToString()) }))
         }
-    @Synchronized internal fun nativePreparationContext(token:String,project:UUID,controller:UUID,host:UUID,subject:WAssignmentSubject):JsonValue=
+    internal fun nativePreparationContext(token:String,project:UUID,controller:UUID,host:UUID,subject:WAssignmentSubject):JsonValue=
         capture(token) { state,key -> NativePreparationContext.read(state,key,project,controller,host,subject,options.nativeSafety) }
-    @Synchronized internal fun nativeInitialContext(token:String,project:UUID,controller:UUID,host:UUID,subject:WAssignmentSubject,binding:WorkReference,intent:UUID):JsonValue=
+    internal fun nativeInitialContext(token:String,project:UUID,controller:UUID,host:UUID,subject:WAssignmentSubject,binding:WorkReference,intent:UUID):JsonValue=
         capture(token) { state,key -> NativeInitialContext.read(state,key,project,controller,host,subject,binding,intent,options.nativeSafety,options.candidateReviewTickets(controller)) }
-    @Synchronized internal fun nativeAssignmentContext(token:String,project:UUID,controller:UUID,host:UUID):JsonValue=
+    internal fun nativeAssignmentContext(token:String,project:UUID,controller:UUID,host:UUID):JsonValue=
         capture(token) { state,key -> NativeAssignmentPacket.read(state,key,project,controller,host,options.candidateReviewTickets(controller)) }
     companion object {
         internal fun reconcileReadOnlyStartup(directory:Path,storeId:UUID,options:H1Options,expectedHead:GitOid,

@@ -18,7 +18,14 @@ internal data class ProcessBounds(val inputBytes: Int=8*1024*1024,val outputByte
 internal class GitReply(val exit: Int,val output: ByteArray,val stderr: ByteArray) {
     fun checked(): ByteArray { if(exit!=0 || stderr.isNotEmpty())fail(StoreProblem.UNAVAILABLE); return output }
 }
-internal data class GitVerificationStatistics(var invocations:Int=0,var blobLoads:Int=0,var blobBytes:Long=0,var cacheHits:Int=0)
+/** Diagnostic counters. Lock-free reads (H1-OWNER-GATE-LATENCY-001 S2) mutate these from reader
+ * threads concurrently with the command thread; mutations and snapshots are mutually exclusive. */
+internal data class GitVerificationStatistics(var invocations:Int=0,var blobLoads:Int=0,var blobBytes:Long=0,var cacheHits:Int=0) {
+    @Synchronized internal fun invocationRecorded(){invocations++}
+    @Synchronized internal fun cacheHitRecorded(){cacheHits++}
+    @Synchronized internal fun blobLoadRecorded(size:Int){blobLoads++;blobBytes+=size}
+    @Synchronized internal fun snapshot(): GitVerificationStatistics=copy()
+}
 /** Marker has no business information. Any uncertain child blocks reuse, including after close/restart.
  * No automatic marker/lock removal or child termination. Operator reconciliation is a held gate. */
 internal class RuntimeOwner private constructor(val directory: Path,private val channel: FileChannel,private val lock: FileLock,
@@ -100,7 +107,14 @@ internal class NativeGit(private val owner: RuntimeOwner,private val bounds: Pro
     private val executable=LinuxSystemGit.defaultExecutable()
     private val base=listOf(executable.toString(),"--no-replace-objects","-c","core.hooksPath=/dev/null","-c","core.fsync=committed,reference","-c","core.fsyncMethod=fsync","-c","gc.auto=0","-c","maintenance.auto=false","-c","protocol.allow=never")
     private val environment=mapOf("PATH" to "/usr/bin:/bin","LANG" to "C","LC_ALL" to "C","HOME" to owner.directory.toString(),"GIT_CONFIG_NOSYSTEM" to "1","GIT_CONFIG_GLOBAL" to "/dev/null","GIT_NO_REPLACE_OBJECTS" to "1","GIT_TERMINAL_PROMPT" to "0","GIT_AUTHOR_NAME" to "Writhelm","GIT_AUTHOR_EMAIL" to "store@invalid","GIT_COMMITTER_NAME" to "Writhelm","GIT_COMMITTER_EMAIL" to "store@invalid","GIT_AUTHOR_DATE" to "2000-01-01T00:00:00Z","GIT_COMMITTER_DATE" to "2000-01-01T00:00:00Z")
-    var deadlineNanos: Long=Long.MAX_VALUE
+    /** Per-thread command/audit deadline (H1-OWNER-GATE-LATENCY-001 S2). The command thread bounds its
+     * aggregate git budget through this thread-local; reader threads never set it, so lock-free
+     * readBlob/cat-file calls keep their own per-call bounds and cannot inherit or truncate a
+     * command budget. The property syntax is preserved for the publication-fault test drivers. */
+    private val commandDeadline=ThreadLocal.withInitial { Long.MAX_VALUE }
+    var deadlineNanos: Long
+        get()=commandDeadline.get()!!
+        set(value){commandDeadline.set(value)}
     fun call(args: List<String>,input: ByteArray=byteArrayOf(),inRepository: Boolean=true,outputLimit: Int=bounds.outputBytes): GitReply {
         owner.requireUsable(readOnlyArguments(args,inRepository))
         LinuxSystemGit.observe(executable,LinuxSystemGit.Profile.STORE)
@@ -111,7 +125,7 @@ internal class NativeGit(private val owner: RuntimeOwner,private val bounds: Pro
         val builder=ProcessBuilder(argv).directory(owner.directory.toFile())
         builder.environment().clear(); builder.environment().putAll(environment)
         val process=try { builder.start() } catch(_: Exception) { fail(StoreProblem.UNAVAILABLE) }
-        statistics.invocations++
+        statistics.invocationRecorded()
         val executor=Executors.newFixedThreadPool(3) { r -> Thread(r,"bounded-git-io").also { it.isDaemon=true } }
         val overflow=AtomicBoolean(false)
         fun drain(stream: InputStream,max: Int): ByteArray {
@@ -210,9 +224,13 @@ internal class NativeGit(private val owner: RuntimeOwner,private val bounds: Pro
     }
     fun blob(bytes: ByteArray)=oid(call(listOf("hash-object","-w","--stdin"),bytes).checked())
     fun readBlob(oid: GitOid,maximum: Int=8*1024*1024): ByteArray {
-        blobs[oid]?.let {
+        // Access-ordered LRU: even a hit reorders the map, so every cache touch is exclusive
+        // (H1-OWNER-GATE-LATENCY-001 S2: readers run concurrently with the command thread).
+        // Miss subprocesses stay outside the monitor; a duplicate concurrent load of the same
+        // immutable oid is benign and hash-verified.
+        synchronized(blobs) { blobs[oid] }?.let {
             if(it.size>minOf(maximum,bounds.outputBytes))fail(StoreProblem.UNAVAILABLE)
-            statistics.cacheHits++
+            statistics.cacheHitRecorded()
             return it.copyOf()
         }
         val size=call(listOf("cat-file","-s",oid.hex),outputLimit=minOf(128,bounds.outputBytes)).checked().toString(Charsets.US_ASCII).trim().toLongOrNull() ?: fail(StoreProblem.INTEGRITY)
@@ -222,13 +240,17 @@ internal class NativeGit(private val owner: RuntimeOwner,private val bounds: Pro
             val hash=MessageDigest.getInstance("SHA-1")
             hash.update("blob ${bytes.size}\u0000".toByteArray(Charsets.US_ASCII)); hash.update(bytes)
             integrity(hash.digest().joinToString("") { "%02x".format(it) }==oid.hex)
-            statistics.blobLoads++;statistics.blobBytes+=bytes.size
-            while(cachedBytes+bytes.size>cacheLimit && blobs.isNotEmpty()){
-                val entry=blobs.entries.iterator().next()
-                cachedBytes-=entry.value.size
-                blobs.remove(entry.key)
+            statistics.blobLoadRecorded(bytes.size)
+            synchronized(blobs) {
+                while(cachedBytes+bytes.size>cacheLimit && blobs.isNotEmpty()){
+                    val entry=blobs.entries.iterator().next()
+                    cachedBytes-=entry.value.size
+                    blobs.remove(entry.key)
+                }
+                // A concurrent load of the same oid may have inserted the identical bytes already;
+                // never double-count them.
+                if(bytes.size<=cacheLimit && blobs[oid]==null){blobs[oid]=bytes.copyOf();cachedBytes+=bytes.size}
             }
-            if(bytes.size<=cacheLimit){blobs[oid]=bytes.copyOf();cachedBytes+=bytes.size}
         }
     }
     fun commit(tree: GitOid,parent: GitOid?): GitOid=oid(call(listOf("commit-tree",tree.hex)+(parent?.let { listOf("-p",it.hex) } ?: emptyList()),"state\n".toByteArray()).checked())

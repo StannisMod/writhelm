@@ -27,10 +27,13 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
     private class ValidatedHead(val snapshot: StoreSnapshot,val publishedCommitCount: Int) {
         init { integrity(publishedCommitCount>0) }
     }
-    private var validated: ValidatedHead?=null
-    private var closed=false
-    private var diagnosticIntegrityFailure=false
-    internal val verificationStatistics get()=git.statistics.copy()
+    /** Last head this process fully validated and published. Swapped only inside execute/audit
+     * (store monitor); served to lock-free readers via volatile read (H1-OWNER-GATE-LATENCY-001 S2:
+     * snapshot isolation over the last completed publication). */
+    @Volatile private var validated: ValidatedHead?=null
+    @Volatile private var closed=false
+    @Volatile private var diagnosticIntegrityFailure=false
+    internal val verificationStatistics get()=git.statistics.snapshot()
     /** Explicit diagnostic, not an admission shortcut or a canonical assessment. */
     @Synchronized fun auditHistory() {
         usable()
@@ -66,7 +69,13 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
     }
     private fun header(): JsonValue=obj("formatVersion" to num(1),"storeId" to uuid(storeId),"gitObjectFormat" to str("sha1"),"namespaces" to JObject(expectedNamespaces))
 
-    @Synchronized fun <T> read(projectId: UUID,access: ReadAccess,resolve: (StoreSnapshot)->T): T {
+    /** Lock-free read path (H1-OWNER-GATE-LATENCY-001 S2). Serves the exact immutable H this process
+     * already validated; never waits for an in-flight command's publication, capture or audit. A read
+     * that starts after a command's receipt was returned observes that command's head (execute swaps
+     * this volatile before returning); a read concurrent with an in-flight command observes the
+     * previous validated head. Mutations are unaffected: execute re-captures, re-authorizes and
+     * re-evaluates against the current head under the store monitor. */
+    fun <T> read(projectId: UUID,access: ReadAccess,resolve: (StoreSnapshot)->T): T {
         usable(); val snapshot=readHead().snapshot
         if(!access.authorize(snapshot,projectId))fail(StoreProblem.DENIED)
         return resolve(snapshot)
@@ -75,7 +84,10 @@ internal class GitCommandStore private constructor(private val owner: RuntimeOwn
      * ancestry check and full audit still happens on every command and at open, so any external head
      * movement is detected before any effect or read-after-restart; reads never re-derive what this
      * process already proved. (H1-OWNER-GATE-LATENCY-001 S1: remove the per-read git subprocess.) */
-    private fun readHead(): ValidatedHead=validated ?: capture()
+    private fun readHead(): ValidatedHead=validated ?: ensureValidated()
+    /** Post-open dead path (open() always audits); kept fail-closed so a capture can never race a
+     * lock-free reader. */
+    @Synchronized private fun ensureValidated(): ValidatedHead=validated ?: capture()
     @Synchronized fun execute(command: StoreCommand,access: CommandAccess,evaluator: CommandEvaluator): CommandResult {
         var publicationStarted=false
         git.deadlineNanos=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(bounds.commandMillis)

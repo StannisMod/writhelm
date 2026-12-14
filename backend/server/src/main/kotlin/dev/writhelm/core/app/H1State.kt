@@ -287,11 +287,22 @@ internal class H1BoundState private constructor(val storeId: UUID,val basis: Git
  * arbitrary OID label; cache membership is neither publication proof nor request authorization. */
 internal class H1SnapshotCache(private val store: UUID,private val limits: AppLimits=AppLimits(),private val modelVersion:Int=2) {
     private val states=LinkedHashMap<GitOid,H1BoundState>(4,0.75f,true)
-    fun load(snapshot: StoreSnapshot): H1BoundState = states[snapshot.oid] ?: H1BoundState.restore(store,snapshot,limits,modelVersion).also { remember(it) }
+    /** Lock-free readers and the command thread load concurrently (H1-OWNER-GATE-LATENCY-001 S2).
+     * The LRU is access-ordered, so every touch (including hits) is exclusive. Restoration runs
+     * outside the monitor; H1BoundState is immutable, so a duplicate concurrent restore of the same
+     * basis is wasted work at worst, and the first remembered instance wins. */
+    fun load(snapshot: StoreSnapshot): H1BoundState {
+        synchronized(states) { states[snapshot.oid] }?.let { return it }
+        val restored=H1BoundState.restore(store,snapshot,limits,modelVersion)
+        remember(restored)
+        return synchronized(states) { states[snapshot.oid] } ?: restored
+    }
     internal fun remember(state: H1BoundState) {
         integrity(state.storeId==store)
-        states[state.basis]=state
-        while(states.size>limits.cachedStates)states.remove(states.keys.first())
+        synchronized(states) {
+            states[state.basis]=state
+            while(states.size>limits.cachedStates)states.remove(states.keys.first())
+        }
     }
     internal fun candidate(candidate: H1JointCandidate,basis: GitOid,bytes: Long,receipt: Receipt)=
         H1BoundState.validatedCandidate(candidate,basis,bytes,limits,receipt)
