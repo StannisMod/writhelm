@@ -368,6 +368,11 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                 stage("enrollment-preparation")
                 val broker=LinuxTestClientEnrollment(instance.app,privateRoot.resolve("enrollment"),instance.storeId,instance.anchorProjectId,instance.ownerToken,
                     LinuxTestClientRepository(profile.git,profile.gitDigest,privateRoot.resolve("repository-preparation")),serviceOrigin,observer)
+                // Human-interface planner registration (H1-PLANNER-REGISTRATION-001): same broker
+                // and custody as enrollment, but the session is observed on the caller's own
+                // serve with the credentials supplied by the interface command, never discovered.
+                val plannerServeReader=TestClientPlannerServeReader()
+                val plannerRegistration=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,plannerServeReader::observe)
                 val passive=AutomaticPassiveDeployment(profile.root.resolve("worktrees"),privateRoot,profile.git,profile.gitDigest)
                  val projectChecks=AutomaticProjectCheckDeployment(profile.root.resolve("installation"))
                  val importCleanup=PackagedImportCleanup(profile.root.resolve("installation"))
@@ -392,9 +397,10 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                         access.scope==CredentialScope.Project && dev.writhelm.core.workflow.Capability.MANAGE in access.capabilities)
                     instance.storeId
                 }}finally{proof.fill(0)}
-                val http=HttpAdapter(WrithelmService(instance.app),HttpProfile(serviceOrigin),enrollmentEndpoint=endpoint,nativeEndpoints=router)
+                val http=HttpAdapter(WrithelmService(instance.app),HttpProfile(serviceOrigin),enrollmentEndpoint=endpoint,
+                    registrationEndpoint=plannerRegistration,nativeEndpoints=router)
                 val server=embeddedServer(CIO,host="127.0.0.1",port=java.net.URI(serviceOrigin).port){http.install(this)}
-                closeRuntime={endpoint.close();manager.close();server.stop(0,5000);runBlocking{http.mcp.close()}}
+                closeRuntime={endpoint.close();plannerRegistration.close();plannerServeReader.close();manager.close();server.stop(0,5000);runBlocking{http.mcp.close()}}
                 stage("application-http-start")
                 server.start(wait=false)
                 cli("service","set","port",java.net.URI(nativeOrigin).port.toString())

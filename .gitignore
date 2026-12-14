@@ -315,3 +315,7 @@
 # H1-OWNER-GATE-LATENCY-001 desktop-entry product fixes: shared governed reader and satellite fence source.
 !/adapters/opencode/src/governed-directories.ts
 !/adapters/opencode/src/satellite-fence.ts
+# H1-PLANNER-REGISTRATION-001 human-interface planner registration: RPC contract, serve-agnostic server handler and its tests.
+!/adapters/opencode/src/planner-registration.ts
+!/adapters/opencode/src/planner-registration-server.ts
+!/adapters/opencode/tests/planner-registration.test.ts

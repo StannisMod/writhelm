@@ -31,6 +31,7 @@ internal class HttpAdapter(private val service: WrithelmService,val profile: Htt
     private val admission: HttpAdmission=HttpAdmission(),
     private val nativeEndpoint: NativeRuntimeEndpoint?=null,
     private val enrollmentEndpoint:TestClientEnrollmentEndpoint?=null,
+    private val registrationEndpoint:PlannerRegistrationEndpoint?=null,
     private val nativeEndpoints:NativeRuntimeEndpointRouter?=null) {
     init {require(nativeEndpoint==null || nativeEndpoints==null)}
     val mcp=McpAdapter(service)
@@ -105,6 +106,18 @@ internal class HttpAdapter(private val service: WrithelmService,val profile: Htt
                 if(method==HttpMethod.Get)return freeze(wire(service.guarded({endpoint.status()},{it})),lease,65536)
                 val bytes=body(call,4096,lease)
                 mayPublish=true // broker may have published before a transport/adapter exception
+                val reply=service.guarded({endpoint.read(bytes)},{it})
+                return freeze(wire(reply),lease,65536)
+            }
+            if(path=="/internal/register/v1") {
+                boundary(call,false)
+                val endpoint=registrationEndpoint ?: stop("NOT_FOUND",404)
+                if(method!=HttpMethod.Post)stop("INVALID_INPUT",405)
+                if(call.request.headers.contains(HttpHeaders.Authorization))stop("FORBIDDEN",403)
+                val proof=call.request.headers.getAll("X-Writhelm-Register-Proof")
+                if(proof==null || proof.size!=1 || !endpoint.accepts(proof.single()))stop("FORBIDDEN",403)
+                val bytes=body(call,8192,lease)
+                mayPublish=true // registration may have published before a transport/adapter exception
                 val reply=service.guarded({endpoint.read(bytes)},{it})
                 return freeze(wire(reply),lease,65536)
             }

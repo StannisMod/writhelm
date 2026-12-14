@@ -10,6 +10,7 @@ import { LinuxWorkRequestCustody } from "./connected-tools.js"
 import { NativeRuntimeClient, closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
 import { createNativeCredentialRegistry } from "./native-host-identity.js"
 import {startUnassignedWorkerHost} from "./native-worker-host.js"
+import { registerPlannerRegistrationRpc } from "./planner-registration-server.js"
 import { registerPrimaryGovernor, registerAutomaticPrimaryGovernor, type AutomaticSessionRuntime } from "./native-primary.js"
 import { registerSatelliteGovernedFence } from "./satellite-fence.js"
 import { startProtectedNativeRuntime, nativeRuntimeReference, nativeRuntimeForSession, NativeSessionToolRouter, loadCandidateDeliveryBootstrap, resultSubmissionPreflight,type NativeContextRuntime } from "./native-runtime.js"
@@ -82,6 +83,11 @@ export function nativePrimaryPlugin(primary:Plugin.Plugin,
   beforePrimary?:(ctx:EffectPlugin.Context)=>Effect.Effect<void,never,Scope.Scope>){
   const adapted=fromPromise(primary)
   return EffectPlugin.define({id:primary.id,effect:ctx=>Effect.gen(function*(){
+    // Human-interface planner registration (H1-PLANNER-REGISTRATION-001): the register RPC
+    // must exist on every non-worker serve carrying this plugin — the desktop satellite and
+    // TUI serves included — because the interface surfaces call it on their own serve. Its
+    // absence degrades to an unavailable interface, never to a failed plugin load.
+    yield* registerPlannerRegistrationRpc(ctx)
     if(yield* Effect.tryPromise({try:()=>automaticSatelliteServe(ctx.location.directory),
       catch:()=>new Error("native serve identity unavailable")}).pipe(Effect.orDie)){
       // A satellite hosts no governed runtime, but ordinary chats created on it inside enrolled

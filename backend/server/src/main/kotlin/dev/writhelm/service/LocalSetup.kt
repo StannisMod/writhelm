@@ -168,26 +168,35 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
     internal class Project internal constructor(val directory:Path,val projectId:UUID,internal val ownerToken:String)
     internal class Controller internal constructor(val workRoot:Path,val projectId:UUID,val controllerId:UUID,val principalId:UUID,
         val credentialId:UUID,internal val token:String,val nativeSessionId:String?=null)
-    /** Provided by trusted native-client adapter, not a request-body owner/role assertion. */
-    internal data class ObservedTestClientSession(val id:String,val directory:Path,val parentSessionId:String?,val forked:Boolean=false,val reverted:Boolean=false)
+    /** Provided by trusted native-client adapter, not a request-body owner/role assertion. The
+     * agent name is read-only observation input for the planner-registration primary check. */
+    internal data class ObservedTestClientSession(val id:String,val directory:Path,val parentSessionId:String?,
+        val forked:Boolean=false,val reverted:Boolean=false,val agent:String?=null)
     fun session(nativeSessionId:String):Controller {
         require(nativeSessionId.matches(Regex("ses_[A-Za-z0-9_-]{1,240}")))
         val observed=observeSession(nativeSessionId)
-        require(observed.id==nativeSessionId && observed.parentSessionId==null && !observed.forked && !observed.reverted)
-        app.requireUnassignedEnrollmentSession(anchorOwnerToken,anchorProject,nativeSessionId)
+        require(observed.id==nativeSessionId)
+        return enrollObservedSession(observed)
+    }
+    /** Shared enrollment core for the paired-serve observer path and the human-interface planner
+     * registration path (H1-PLANNER-REGISTRATION-001): identical project discovery, controller
+     * binding and approval-client custody; the only difference is who observed the session. */
+    internal fun enrollObservedSession(observed:ObservedTestClientSession):Controller {
+        require(observed.parentSessionId==null && !observed.forked && !observed.reverted)
+        app.requireUnassignedEnrollmentSession(anchorOwnerToken,anchorProject,observed.id)
         val project=project(observed.directory)
         locked {
-            val id=UUID.nameUUIDFromBytes(("writhelm.test-client.session.v1\u0000$storeId\u0000$nativeSessionId").toByteArray(Charsets.UTF_8))
-            val pin=pending(id) {obj("formatVersion" to num(1),"kind" to str("session"),"sessionId" to str(nativeSessionId),
+            val id=UUID.nameUUIDFromBytes(("writhelm.test-client.session.v1\u0000$storeId\u0000${observed.id}").toByteArray(Charsets.UTF_8))
+            val pin=pending(id) {obj("formatVersion" to num(1),"kind" to str("session"),"sessionId" to str(observed.id),
                 "projectId" to uuid(project.projectId),"directory" to str(project.directory.toString()))}
             require(pin.keys==setOf("formatVersion","kind","sessionId","projectId","directory") && pin.getValue("formatVersion").long()==1L &&
-                pin.getValue("kind").string()=="session" && pin.getValue("sessionId").string()==nativeSessionId &&
+                pin.getValue("kind").string()=="session" && pin.getValue("sessionId").string()==observed.id &&
                 uuid(pin.getValue("projectId"))==project.projectId && pin.getValue("directory").string()==project.directory.toString()) {
                 "Session location changed; explicit controller rebind/recovery required"
             }
         }
-        val controller=controller(project,nativeSessionId)
-        approvalOrigin?.let { prepareApprovalClient(nativeSessionId,observed.directory,project,controller,it) }
+        val controller=controller(project,observed.id)
+        approvalOrigin?.let { prepareApprovalClient(observed.id,observed.directory,project,controller,it) }
         return controller
     }
     /** Service-owned onboarding, after trusted native root enrollment. No source
@@ -431,6 +440,6 @@ internal class TestClientNativeSessions(origin:String,private val authorization:
         val directory=Path.of(location.getValue("directory").string());require(directory.isAbsolute)
         return LinuxTestClientEnrollment.ObservedTestClientSession(sessionId,directory,
             fields["parentID"]?.takeIf {it!==JNull}?.string(),fields["fork"]?.let {it!==JNull} ?: false,
-            fields["revert"]?.let {it!==JNull} ?: false)
+            fields["revert"]?.let {it!==JNull} ?: false,fields["agent"]?.takeIf {it!==JNull}?.string())
     }
 }

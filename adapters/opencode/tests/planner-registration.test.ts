@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Server-side planner registration handler (H1-PLANNER-REGISTRATION-001): trusted-bootstrap
+// proof channel, bounded input validation, honest refusal mapping and credential secrecy.
+// The service side is a fixture HTTP endpoint; no model is called, no real credentials exist.
+import test from "node:test"
+import assert from "node:assert/strict"
+import * as fs from "node:fs/promises"
+import path from "node:path"
+import * as http from "node:http"
+import { randomBytes } from "node:crypto"
+import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import { plannerRegistrationInput, registerPlannerSession } from "../src/planner-registration-server.js"
+
+const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+
+interface ServiceCall {url:string;proof:string|undefined;authorization:string|undefined;body:unknown}
+
+const firstHeader=(value:string|string[]|undefined):string|undefined=>Array.isArray(value)?value[0]:value
+
+const startService=(respond:(call:ServiceCall)=>{status:number;body:unknown})=>{
+  const seen:ServiceCall[]=[]
+  const server=http.createServer((request,response)=>{
+    const chunks:Buffer[]=[]
+    request.on("data",(chunk:Buffer)=>chunks.push(chunk))
+    request.on("end",()=>{
+      const text=Buffer.concat(chunks).toString("utf8")
+      let parsed:unknown
+      try{parsed=JSON.parse(text)}catch{parsed=undefined}
+      const call:ServiceCall={url:request.url??"",proof:firstHeader(request.headers["x-writhelm-register-proof"]),
+        authorization:firstHeader(request.headers["authorization"]),body:parsed}
+      seen.push(call)
+      const reply=respond(call)
+      response.writeHead(reply.status,{"Content-Type":"application/json"})
+      response.end(JSON.stringify(reply.body))
+    })
+  })
+  return new Promise<{server:http.Server;origin:string;seen:ServiceCall[]}>(resolve=>{
+    server.listen(0,"127.0.0.1",()=>{
+      const address=server.address()
+      assert.ok(address&&typeof address==="object")
+      resolve({server,origin:`http://127.0.0.1:${address.port}`,seen})
+    })
+  })
+}
+
+const proofOf=()=>randomBytes(32).toString("base64url")
+
+const prepare=async(prefix:string,serviceOrigin:string,record?:(proof:string)=>unknown|null)=>{
+  const area=await fs.mkdtemp(path.join(base,prefix+"-"))
+  const serveDirectory=path.join(area,"serve")
+  await fs.mkdir(serveDirectory,{mode:0o700})
+  const root=path.join(area,"primary")
+  await fs.mkdir(root,{mode:0o700})
+  const proof=proofOf()
+  const custody=new LinuxNativeCustody(path.join(root,"bootstrap"),[await fs.realpath(serveDirectory)])
+  await custody.initialize()
+  const value=record===undefined?{
+    formatVersion:1,storeId:"00000000-0000-4000-a000-000000000001",
+    serviceOrigin,nativeOrigin:"http://127.0.0.1:18672",
+    nativeRegistrationFile:path.join(area,"registration.json"),
+    enrollmentProof:proof,clientPolicyFile:path.join(area,"profile/opencode.json"),
+    schemas:{"work-command3":"explicit synthetic schema"}}:record(proof)
+  if(value!==null)await custody.retain("automatic-bootstrap","current",JSON.stringify(value))
+  return {root,serveDirectory:await fs.realpath(serveDirectory),proof}
+}
+
+const call=(serveUrl:string,password="pw-123",sessionId="ses_register_unit",directory:string)=>({
+  serve:{url:serveUrl,password},session:{id:sessionId,directory}})
+
+const refusal=async(promise:Promise<unknown>,detail:string)=>{
+  await assert.rejects(promise,(error:unknown)=>{
+    assert.ok(error instanceof Error,"rejection carries an Error")
+    assert.match(error.message,/Регистрация не выполнена/)
+    assert.match(error.message,new RegExp(detail))
+    assert.ok(!error.message.includes("pw-123"),"refusal message must not carry credential material")
+    return true
+  })
+}
+
+test("planner registration forwards serve credentials over the bootstrap proof channel and returns the binding",async()=>{
+  const {server,origin,seen}=await startService(()=>({status:200,body:{
+    kind:"planner-registered",sessionID:"ses_register_unit",
+    projectId:"00000000-0000-4000-a000-000000000002",directory:"/prepared/project"}}))
+  try{
+    const fixture=await prepare("register-channel",origin)
+    const result=await registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_register_unit",fixture.serveDirectory))
+    assert.equal(result.kind,"planner-registered")
+    assert.equal(result.sessionID,"ses_register_unit")
+    assert.equal(result.projectId,"00000000-0000-4000-a000-000000000002")
+    assert.equal(result.directory,"/prepared/project")
+    assert.equal(seen.length,1)
+    assert.equal(seen[0].url,"/internal/register/v1")
+    assert.equal(seen[0].proof,fixture.proof)
+    assert.equal(seen[0].authorization,undefined)
+    assert.deepEqual(seen[0].body,{formatVersion:1,
+      serve:{url:origin,password:"pw-123"},
+      session:{id:"ses_register_unit",directory:fixture.serveDirectory}})
+  }finally{server.close()}
+})
+
+test("planner registration refuses malformed inputs before any service call",async()=>{
+  const {server,origin,seen}=await startService(()=>({status:200,body:{kind:"planner-registered"}}))
+  try{
+    const fixture=await prepare("register-invalid",origin)
+    const attempts:unknown[]=[
+      null,"text",{},
+      {serve:{url:origin,password:"pw-123"},session:{id:"not_a_session",directory:fixture.serveDirectory}},
+      {serve:{url:"http://10.0.0.5:1",password:"pw-123"},session:{id:"ses_register_unit",directory:fixture.serveDirectory}},
+      {serve:{url:origin,password:"pw\n123"},session:{id:"ses_register_unit",directory:fixture.serveDirectory}},
+      {serve:{url:origin,password:""},session:{id:"ses_register_unit",directory:fixture.serveDirectory}},
+      {serve:{url:origin},session:{id:"ses_register_unit",directory:fixture.serveDirectory}},
+      {serve:{url:origin,password:"pw-123"},session:{id:"ses_register_unit",directory:"relative/path"}},
+      {serve:{url:origin,password:"pw-123"},session:{id:"ses_register_unit",directory:fixture.serveDirectory+"\0"}}]
+    for(const attempt of attempts)
+      await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,attempt),"некорректный запрос")
+    assert.deepEqual(plannerRegistrationInput(call(origin,"pw-456","ses_other",fixture.serveDirectory)),
+      {serve:{url:origin,password:"pw-456"},session:{id:"ses_other",directory:fixture.serveDirectory}})
+    assert.equal(seen.length,0)
+  }finally{server.close()}
+})
+
+test("planner registration maps service rejections to honest refusals without credential leaks",async()=>{
+  const cases:Array<{reply:{status:number;body:unknown};detail:string}>= [
+    {reply:{status:400,body:{formatVersion:1,kind:"error",code:"SESSION_UNCONFIRMED"}},detail:"сессия не подтверждена"},
+    {reply:{status:400,body:{formatVersion:1,kind:"error",code:"UNSUPPORTED"}},detail:"версия вашего serve не поддерживается"},
+    {reply:{status:400,body:{formatVersion:1,kind:"error",code:"INVALID_INPUT"}},detail:"сессия не подходит"},
+    {reply:{status:403,body:{formatVersion:1,kind:"error",code:"FORBIDDEN"}},detail:"канал регистрации отвергнут"},
+    {reply:{status:503,body:{formatVersion:1,kind:"error",code:"UNAVAILABLE"}},detail:"сервис Writhelm недоступен"},
+    {reply:{status:503,body:"gateway noise"},detail:"сервис Writhelm недоступен"}]
+  let index=0
+  const {server,origin}=await startService(()=>index<cases.length?cases[index++].reply:{status:200,body:{kind:"other"}})
+  try{
+    const fixture=await prepare("register-refusals",origin)
+    for(const item of cases)
+      await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
+        call(origin,"pw-123","ses_register_unit",fixture.serveDirectory)),item.detail)
+    await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_register_unit",fixture.serveDirectory)),"некорректный ответ сервиса")
+  }finally{server.close()}
+})
+
+test("planner registration refuses without a trusted bootstrap channel",async()=>{
+  const {server,origin}=await startService(()=>({status:200,body:{kind:"planner-registered"}}))
+  try{
+    const empty=await prepare("register-nobootstrap",origin,()=>null)
+    await refusal(registerPlannerSession(empty.root,empty.serveDirectory,
+      call(origin,"pw-123","ses_register_unit",empty.serveDirectory)),"сервисный bootstrap недоступен")
+    const malformed=await prepare("register-badbootstrap",origin,proof=>({
+      formatVersion:1,serviceOrigin:origin,enrollmentProof:proof}))
+    await refusal(registerPlannerSession(malformed.root,malformed.serveDirectory,
+      call(origin,"pw-123","ses_register_unit",malformed.serveDirectory)),"канал сервиса недоступен")
+    const unproven=await prepare("register-badproof",origin,proof=>({
+      formatVersion:1,storeId:"00000000-0000-4000-a000-000000000001",serviceOrigin:origin,
+      nativeOrigin:"http://127.0.0.1:18672",nativeRegistrationFile:"/x/registration.json",
+      enrollmentProof:proof.slice(0,10),clientPolicyFile:"/x/opencode.json",schemas:{}}))
+    await refusal(registerPlannerSession(unproven.root,unproven.serveDirectory,
+      call(origin,"pw-123","ses_register_unit",unproven.serveDirectory)),"канал сервиса недоступен")
+  }finally{server.close()}
+})
