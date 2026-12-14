@@ -10,4 +10,4 @@ const output={type:"object",additionalProperties:false,required:["kind","role","
 export const ClientAdmission=Rpc.define({id:"writhelm-client-admission",methods:{admitController:{
   // Native 2.2.5 disables JSON-Schema patterns. The handler applies the exact bounded ID regex.
   input,output,
-},createController:{input,output}},events:{}})
+}},events:{}})

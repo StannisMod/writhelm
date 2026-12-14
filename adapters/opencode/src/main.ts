@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { dialog } from "electron"
-import { OpenCode } from "@opencode/client"
 import path from "node:path"
 import * as fs from "node:fs/promises"
 import { randomUUID, createHash } from "node:crypto"
 import { Schema } from "effect"
 import type { Plugin } from "@opencode/plugin/gui"
-import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerSession, PlannerSessionInputs, PlannerRegistrationIpc, PlannerRegistrationInput, NATIVE_SERVER_ID, Inputs, reply, Fault, requireThat, type Session, type Reply, type Input } from "./contracts.js"
+import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, Inputs, reply, Fault, requireThat, type Session, type Reply, type Input } from "./contracts.js"
 import { Controller } from "./controller.js"
 import { openProtected } from "./protected.js"
 import { prepareSetup, PublicSetupRunner, type JavaRuntime } from "./helper.js"
@@ -26,34 +25,24 @@ import {ImportPresentation,ImportInputs} from "./contracts.js"
 import {ClientAdmission} from "./primary-rpc.js"
 import {PlannerRegistration} from "./planner-registration.js"
 import {closedObject} from "./native-runtime-client.js"
-import {governedEnrollmentDirectories} from "./governed-directories.js"
 
 export const main: Plugin.MainSetup = async ctx => {
   requireThat(ctx.app.platform === "desktop" && ["2.2.5","2.4.2"].includes(ctx.app.version), "UNAVAILABLE")
   const verify = async (s: Session, window: number) => {
-    requireThat(ctx.windows.get(window) && (s.server === "sidecar" || s.server === NATIVE_SERVER_ID), "FORBIDDEN")
-    if (s.server === NATIVE_SERVER_ID) {
-      // Governed planner chats live on the installation's registered native serve, so their
-      // identity resolves there, never through this process's own sidecar client: the serve
-      // itself must host the session in the claimed directory, and an admitted chat must also
-      // match its enrollment-custody binding (an ordinary chat on that serve carries no binding
-      // and stays refused by the deeper binding checks in the approval clients).
-      requireThat(automaticRoot, "UNCONFIGURED")
-      const endpoint = await nativeServe()
-      if (!endpoint) throw new Fault("UNCONFIGURED")
-      const native = OpenCode.make({baseUrl:endpoint.url,
-        headers:{Authorization:"Basic "+Buffer.from("opencode:"+endpoint.password).toString("base64")}})
-      const actual = await native.session.get({ sessionID: s.id },
-        {headers:{"x-opencode-directory":encodeURIComponent(s.directory)}})
-      requireThat(actual.id === s.id && actual.location.directory === s.directory && s.key === `${s.server}\n${s.id}`, "STALE_VIEW")
-      const binding = await nativeSessionBindingRecord(s.id)
-      if (binding) requireThat(binding.directory === s.directory && binding.projectRoot === s.projectRoot, "STALE_VIEW")
-      return
-    }
+    requireThat(ctx.windows.get(window) && s.server === "sidecar", "FORBIDDEN")
     const actual = await ctx.client.session.get({ sessionID: s.id })
     requireThat(actual.id === s.id && actual.location.directory === s.directory && s.key === `${s.server}\n${s.id}`, "STALE_VIEW")
     const projects = await ctx.client.project.list()
     requireThat(projects.some(p => p.canonical === s.projectRoot || p.sandboxes.includes(s.projectRoot)), "FORBIDDEN")
+    // A registered planning chat carries its enrollment-custody binding for the exact session id
+    // (registration writes the same records admission did, H1-PLANNER-REGISTRATION-001): when one
+    // exists it must still match this chat's directory and project root — a diverged or moved
+    // chat is a stale view, never a panel target. A chat without a binding is ordinary user
+    // space here; the deeper approval-client checks refuse it for actual owner actions.
+    if (automaticRoot !== undefined) {
+      const binding = await nativeSessionBindingRecord(s.id)
+      if (binding) requireThat(binding.directory === s.directory && binding.projectRoot === s.projectRoot, "STALE_VIEW")
+    }
   }
   const projects = async (s: Session) => [...new Set([s.directory, s.projectRoot, ...(await ctx.client.project.list()).flatMap(p => [p.canonical, ...p.sandboxes])])]
   const controller = new Controller({ verify })
@@ -180,17 +169,10 @@ export const main: Plugin.MainSetup = async ctx => {
       return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window)).activate(i.version))})
     }),
   })
-  /** Governed set actually enrolled with this installation's service: the directories of chats
-   * that completed enrollment. Read-only custody evidence; a directory outside this set can never
-   * be named as a creation target by any window input. Malformed/foreign records are skipped, not
-   * merged: a shrunken set only refuses creation, it never redirects it. */
-  const governedDirectories=async():Promise<Set<string>>=>{
-    requireThat(automaticRoot,"UNCONFIGURED")
-    return governedEnrollmentDirectories(automaticRoot)
-  }
   /** The enrollment-custody binding for an exact session id, when one exists: the trusted record
-   * of which directory and project that chat was created in. Admitted planner chats carry it;
-   * ordinary chats never do. */
+   * of which directory and project that chat was created in. Registered planner chats carry it
+   * (registration writes the same approval-client records the paired-serve admission did);
+   * ordinary chats never do. No tokens cross this boundary — only the directory/project match. */
   const nativeSessionBindingRecord=async(sessionID:string):
       Promise<{sessionId:string;directory:string;projectRoot:string}|undefined>=>{
     requireThat(automaticRoot,"UNCONFIGURED")
@@ -206,113 +188,6 @@ export const main: Plugin.MainSetup = async ctx => {
       typeof value.projectRoot==="string"&&path.isAbsolute(value.projectRoot),"STALE_VIEW")
     return {sessionId:value.sessionId as string,directory:value.directory as string,projectRoot:value.projectRoot as string}
   }
-  /** The installation's registered native serve, read from the protected automatic bootstrap and
-   * its registration file. Governed chats must be created THERE: the service's enrollment broker
-   * observes sessions only on that serve, and the desktop app's own managed serve (a satellite,
-   * where the automatic runtime correctly skips) can never host them. This surfaces the
-   * installation's own endpoint for the app's server list and for the governed creation client;
-   * a window input can never name a URL, credential or folder through this boundary. */
-  const nativeServe=async():Promise<{url:string;password:string}|undefined>=>{
-    requireThat(automaticRoot,"UNCONFIGURED")
-    const governed=await governedDirectories()
-    const bootstrap=new LinuxNativeCustody(path.join(automaticRoot,"bootstrap"),[...governed])
-    await bootstrap.initialize()
-    const raw=await bootstrap.read("automatic-bootstrap","current")
-    if(raw===undefined)return undefined
-    const cfg=closedObject(exactJSON(raw,()=>{throw new Fault("INTEGRITY")}),
-      ["formatVersion","storeId","serviceOrigin","nativeOrigin","nativeRegistrationFile","enrollmentProof","clientPolicyFile","schemas"])
-    requireThat(typeof cfg.nativeRegistrationFile==="string"&&path.isAbsolute(cfg.nativeRegistrationFile)&&
-      typeof cfg.nativeOrigin==="string"&&cfg.nativeOrigin.length>0,"UNAVAILABLE")
-    const registration=closedObject(exactJSON(await fs.readFile(cfg.nativeRegistrationFile,"utf8"),()=>{throw new Fault("INTEGRITY")}),
-      ["id","version","url","pid","password"])
-    requireThat(typeof registration.url==="string"&&registration.url===cfg.nativeOrigin&&
-      typeof registration.password==="string"&&registration.password.length>0,"UNAVAILABLE")
-    return {url:registration.url,password:registration.password}
-  }
-  /** The one governed creation path shared by every desktop entry (palette command, window
-   * landing at open, ordinary-chat replacement). One original intent per invocation: the session
-   * id is minted here and reused by every retry, so a lost reply is never a second native
-   * effect; a new invocation is a new intent. The creation goes to the registered native serve
-   * (location-routed), never to the desktop app's own satellite serve: only sessions the
-   * service can observe can enroll. Location routing mirrors the SDK's own clients: plain
-   * endpoints (session.get) scope through the x-opencode-directory header, the admission RPC
-   * passes per-call location. */
-  const createGoverned=async(target:string,window:number):Promise<{sessionID:string;directory:string}>=>{
-    requireThat(ctx.windows.get(window),"FORBIDDEN")
-    const endpoint=await nativeServe()
-    if(!endpoint)throw new Fault("UNAVAILABLE")
-    const native=OpenCode.make({baseUrl:endpoint.url,
-      headers:{Authorization:"Basic "+Buffer.from("opencode:"+endpoint.password).toString("base64"),
-        "x-opencode-directory":encodeURIComponent(target)}})
-    const sessionID=`ses_${randomUUID().replaceAll("-","")}`
-    const deadline=Date.now()+30000
-    let admitted:ReturnType<typeof closedObject>
-    for(;;){
-      try{
-        admitted=closedObject(await native.rpc(ClientAdmission).createController({sessionID},
-          {location:{directory:target},signal:AbortSignal.timeout(30000)}),["kind","role","sessionID","projectId"])
-        break
-      }catch(error){
-        // The native serve can serve the first location-scoped request before that location's
-        // server plugin registered its admission RPC; retry the identical call until the
-        // settled host registers it or the bounded deadline refuses.
-        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
-        await new Promise(resolve=>setTimeout(resolve,250))
-      }
-    }
-    requireThat(admitted.kind==="governed-planning"&&admitted.role==="controller"&&
-      admitted.sessionID===sessionID&&typeof admitted.projectId==="string","UNAVAILABLE")
-    // Plain client endpoints take no per-call location: the serve resolves the directory from
-    // the client's x-opencode-directory header (without it the read lands in the serve's own
-    // boot location and the governed session is not visible).
-    const actual=await native.session.get({sessionID},
-      {headers:{"x-opencode-directory":encodeURIComponent(target)}})
-    requireThat(actual.id===sessionID&&actual.location.directory===target,"STALE_VIEW")
-    return {sessionID,directory:target}
-  }
-  ctx.provide(PlannerSession,{
-    nativeServer:(i,c)=>safe(async()=>{
-      Schema.decodeUnknownSync(PlannerSessionInputs.nativeServer)(i)
-      requireThat(automatic&&automaticRoot,"UNCONFIGURED")
-      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
-      const endpoint=await nativeServe()
-      if(!endpoint)return reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-server-unavailable",
-        reason:"no-automatic-installation"})})
-      return reply("OK",{pageJSON:contextJSON(endpoint)})
-    }),
-    create:(i,c)=>safe(async()=>{
-      Schema.decodeUnknownSync(PlannerSessionInputs.create)(i)
-      requireThat(automatic&&automaticRoot,"UNCONFIGURED")
-      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
-      const governed=await governedDirectories()
-      // The window's preference (current chat/tab directories) only orders governed candidates;
-      // it cannot introduce one. Without a preference exactly one governed project is required.
-      const prefer=[...new Set(i.directories)].filter(directory=>governed.has(directory))
-      const target=prefer[0]??(governed.size===1?[...governed][0]:undefined)
-      if(!target)return reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-session-unavailable",
-        governedCount:governed.size,reason:governed.size>1?"open-the-governed-project":"no-enrolled-governed-project"})})
-      const created=await createGoverned(target,c.window)
-      return reply("OK",{pageJSON:contextJSON(created)})
-    }),
-    landing:(i,c)=>safe(async()=>{
-      Schema.decodeUnknownSync(PlannerSessionInputs.landing)(i)
-      await verify(i.session,c.window)
-      requireThat(automatic&&automaticRoot,"UNCONFIGURED")
-      // An admitted planner chat carries a custody binding for its exact session id: it is never
-      // a landing target. A chat outside the enrolled governed set is ordinary user space.
-      if(await nativeSessionBindingRecord(i.session.id)!==undefined)
-        return reply("OK",{pageJSON:JSON.stringify({kind:"planner-session"})})
-      const governed=await governedDirectories()
-      if(!governed.has(i.session.directory))
-        return reply("OK",{pageJSON:JSON.stringify({kind:"ordinary-session"})})
-      // The user landed in an ordinary chat inside an enrolled governed project. The desktop
-      // app's own new-session command cannot create planner chats, so the window is moved to
-      // the planner chat of that exact project — the desktop equivalent of the TUI, where
-      // every new session is the planner.
-      const created=await createGoverned(i.session.directory,c.window)
-      return reply("OK",{pageJSON:contextJSON({kind:"planner-landing",sessionID:created.sessionID,directory:created.directory})})
-    }),
-  })
   /** This app's own serve (the desktop sidecar) as the registration target: the endpoint the
    * windows use, with its Basic password read out of the authorization header the SDK documents
    * as already carrying it (ServerEndpoint.password is undefined for the app's own server). The
@@ -323,7 +198,10 @@ export const main: Plugin.MainSetup = async ctx => {
     if(!endpoint)return undefined
     let password=endpoint.password
     if(password===undefined){
-      const authorization=endpoint.headers["authorization"]??endpoint.headers["Authorization"]
+      // An endpoint without a headers map (or without Basic material in it) simply has no
+      // fillable credentials: availability reports not-available and register refuses; never a
+      // crash-to-error for what is an ordinary absence.
+      const authorization=endpoint.headers?.["authorization"]??endpoint.headers?.["Authorization"]
       if(typeof authorization==="string"){
         const basic=/^Basic +([A-Za-z0-9+/=]+)$/.exec(authorization)
         if(basic){
@@ -335,6 +213,16 @@ export const main: Plugin.MainSetup = async ctx => {
     return typeof password==="string"&&password.length>0?{url:endpoint.url,password}:undefined
   }
   ctx.provide(PlannerRegistrationIpc,{
+    availability:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(PlannerRegistrationAvailability)(i)
+      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
+      // One-shot context probe for the new-chat offer: this installation can register the app's
+      // own serve only when the trusted automatic root exists AND this process can fill that
+      // serve's Basic credentials itself. No serve URL, credential or session crosses to the
+      // window — only the resulting yes/no, so the offer stays honest without leaking anything.
+      const available=automaticRoot!==undefined&&sidecarRegistrationServe()!==undefined
+      return reply("OK",{pageJSON:contextJSON({kind:"planner-registration-availability",available})})
+    }),
     register:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(PlannerRegistrationInput)(i)
       requireThat(ctx.windows.get(c.window),"FORBIDDEN")

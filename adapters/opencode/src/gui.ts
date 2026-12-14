@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Command, LinkHandler, Panel, Plugin, Server, Store, type PanelTab } from "@opencode/plugin/gui"
+import { Command, LinkHandler, Panel, Plugin, Store, type PanelTab } from "@opencode/plugin/gui"
 import { Schema } from "effect"
 import { createEffect, createSignal, onCleanup } from "solid-js"
-import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerSession, PlannerRegistrationIpc, NATIVE_SERVER_ID, type Session } from "./contracts.js"
+import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerRegistrationIpc, type Session } from "./contracts.js"
 import { ownerOrderPanel } from "./owner-order-panel.js"
 import { nativePanel } from "./panel.js"
 import { workPanel } from "./work-panel.js"
@@ -209,108 +209,6 @@ export default Plugin.define({ main, stores:{
     projectRoot:props.session.project?.worktree??props.session.directory }),observed(ctx.main(Review),props.session,"review-operation")) })
   ctx.add(Command,()=>({ id:"work",title:"Writhelm tasks and governed workflow",enabled:!!ctx.sessions.current(),
     run:()=>{const s=ctx.sessions.current();if(s)ctx.layout.open(`${ctx.id}:work`,s)} }))
-  // Desktop governed-planner entry (the TUI equivalent overrides session.new): one command
-  // invocation is one original creation intent; the native-main boundary intersects the window's
-  // directory preference with the enrollment-custody governed set and performs the single
-  // governed create. This side issues no grants and never claims worker admission.
-  // The installation's registered native serve is contributed to the app's server list: governed
-  // chats live on the serve the service's enrollment observes, never on the app's own satellite
-  // serve. The window never names a URL or credential; native-main surfaces the installation's
-  // own registration, and until it answers there is simply nothing to list.
-  const [nativeServe,setNativeServe]=createSignal<{url:string;password:string}|undefined>(undefined)
-  void ctx.main(PlannerSession).nativeServer({}).then(result=>{
-    if(!result.ok||!result.pageJSON)return
-    const view=JSON.parse(result.pageJSON)
-    if(typeof view.url==="string"&&typeof view.password==="string"&&view.url.length>0)setNativeServe(view)
-  }).catch(()=>{/* an unconfigured installation lists no native serve */})
-  ctx.add(Server,()=>{const endpoint=nativeServe()
-    return {ready:true,entries:endpoint?[{id:"native",name:"Writhelm",state:"ready" as const,
-      http:{url:endpoint.url,password:endpoint.password}}]:[]}})
-  const plannerEntryError=(error:unknown)=>{
-    const detail=String((error as {message?:unknown})?.message??"")
-    ctx.toast.show({variant:"error",title:"Сессия планировщика не создана",
-      description:detail.includes("no-enrolled-governed-project")?
-        "В этой установке ещё нет завершённого enrolled governed-проекта Writhelm.":
-        detail.includes("open-the-governed-project")?
-        "Несколько governed-проектов: откройте чат нужного проекта и повторите команду.":
-        "Управляемый вход недоступен ("+(detail.split(":")[0]||"UNAVAILABLE")+"). Повторять создание не нужно."})
-  }
-  // Desktop ordinary entry (incident 2026-12-14): the TUI creates the planner chat at launch and
-  // overrides its new-session command; the desktop app's own command is not overridable, so the
-  // window itself must land in the planner. One automatic creation per window: when the
-  // contributed native serve is known and no planner tab is open, create the governed chat for
-  // the app's open projects (they only order the enrolled governed candidates) and focus it.
-  let autoEntryStarted=false
-  createEffect(()=>{
-    if(autoEntryStarted||!nativeServe())return
-    autoEntryStarted=true
-    void (async()=>{
-      try{
-        const mounted=Date.now()+15000
-        while(!ctx.layout.ready()&&Date.now()<mounted)await new Promise(resolve=>setTimeout(resolve,250))
-        if(ctx.tabs.list().some(tab=>tab.session&&tab.session.server.id===NATIVE_SERVER_ID))return
-        let prefer:string[]=[]
-        try{
-          const projects=await ctx.servers.get("sidecar")?.client.project.list()
-          if(projects)prefer=[...new Set(projects.map(project=>project.canonical))].slice(0,8)
-        }catch{/* no readable open projects: the main boundary's single-governed fallback applies */}
-        const result=await ctx.main(PlannerSession).create({directories:prefer})
-        if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
-        const view=JSON.parse(result.pageJSON)
-        if(typeof view.sessionID!=="string")throw Error("UNAVAILABLE")
-        const listed=Date.now()+10000
-        while(!ctx.servers.list().includes(NATIVE_SERVER_ID)&&Date.now()<listed)
-          await new Promise(resolve=>setTimeout(resolve,250))
-        ctx.tabs.open({server:NATIVE_SERVER_ID,id:view.sessionID},{focus:true})
-      }catch(error){plannerEntryError(error)}
-    })()
-  })
-  let plannerSessionPending=false
-  ctx.add(Command,()=>({id:"planner-session",title:"Новая сессия планировщика · Writhelm",
-    run:async()=>{
-      if(plannerSessionPending)return
-      plannerSessionPending=true
-      try{
-        const prefer=[...new Set([ctx.sessions.current()?.directory,
-          ...ctx.tabs.list().flatMap(tab=>tab.session?.location?[tab.session.location.directory]:[])])]
-          .filter((directory):directory is string=>typeof directory==="string").slice(0,8)
-        const result=await ctx.main(PlannerSession).create({directories:prefer})
-        if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
-        const view=JSON.parse(result.pageJSON)
-        if(typeof view.sessionID!=="string")throw Error("UNAVAILABLE")
-        ctx.tabs.open({server:NATIVE_SERVER_ID,id:view.sessionID},{focus:true})
-      }catch(error){plannerEntryError(error)}finally{plannerSessionPending=false}
-    }}))
-  // Every landing in an ordinary chat inside an enrolled governed project moves the window to
-  // that project's planner chat: the desktop app's own new-session command cannot create planner
-  // chats, so this is the desktop equivalent of the TUI, where every new session is the planner.
-  // Admitted planner chats and chats outside the governed set never trigger it; a satellite
-  // fence holds the ordinary chat itself to planner guidance meanwhile.
-  const landingDone=new Set<string>()
-  createEffect(()=>{
-    const current=ctx.sessions.current()
-    if(!current||current.pending)return
-    if(current.server.id!=="sidecar"&&current.server.id!==NATIVE_SERVER_ID)return
-    if(landingDone.has(current.key))return
-    let closed=false
-    const poll=async()=>{
-      if(closed||ctx.sessions.current()?.key!==current.key)return
-      if(landingDone.size>=128)landingDone.clear()
-      landingDone.add(current.key)
-      try{
-        const session:Session={key:current.key,id:current.id,server:current.server.id,
-          directory:current.directory,projectRoot:current.project?.worktree??current.directory}
-        const result=await ctx.main(PlannerSession).landing({session})
-        if(closed||ctx.sessions.current()?.key!==current.key)return
-        if(!result.ok||!result.pageJSON)return
-        const view=JSON.parse(result.pageJSON)
-        if(view.kind!=="planner-landing"||typeof view.sessionID!=="string")return
-        ctx.tabs.open({server:NATIVE_SERVER_ID,id:view.sessionID},{focus:true})
-      }catch{/* landing delivery failure keeps the palette command available; never a second effect */}
-    }
-    void poll()
-    onCleanup(()=>{closed=true})
-  })
   // Human planner registration on the user's own serve (H1-PLANNER-REGISTRATION-001): the slash
   // command and the new-chat offer name only the current chat's session id and directory. The
   // main boundary fills this app's own serve credentials itself and the service re-reads that
@@ -348,13 +246,20 @@ export default Plugin.define({ main, stores:{
         void registerPlanner({id:current.id,directory:current.directory})}}})
   // A NEW chat created while this window runs is offered registration once, as the owner required:
   // the offer is a real notification with a choice (the SDK toast carries action buttons), shown
-  // only while the installation context is known (the nativeServer boundary answered), at most
-  // once per session key (bounded set, the landing pattern), and only for chats on the app's own
-  // serve. Restored tabs predate this window's start and are not offered — the palette/slash
-  // command remains their honest path. A chat whose freshness cannot be read is never offered.
+  // only while the installation context is known (the one-shot availability boundary answered that
+  // this app's own serve can actually be registered), at most once per session key (bounded set,
+  // the landing pattern), and only for chats on the app's own serve. Restored tabs predate this
+  // window's start and are not offered — the palette/slash command remains their honest path. A
+  // chat whose freshness cannot be read is never offered.
+  const [registrationAvailable,setRegistrationAvailable]=createSignal(false)
+  void ctx.main(PlannerRegistrationIpc).availability({}).then(result=>{
+    if(!result.ok||!result.pageJSON)return
+    const view=JSON.parse(result.pageJSON)
+    if(view?.kind==="planner-registration-availability"&&view.available===true)setRegistrationAvailable(true)
+  }).catch(()=>{/* an unanswered installation context never offers registration */})
   const registrationOffered=new Set<string>(),registrationBaseline=Date.now()
   createEffect(()=>{
-    if(!nativeServe())return
+    if(!registrationAvailable())return
     let closed=false,busy=false
     const scan=async()=>{
       if(closed||busy)return

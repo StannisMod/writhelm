@@ -8,7 +8,7 @@ import { planningKnowledgeCommands, planningKnowledgeReads } from "./connected-t
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
 import { nativeUnavailable, uuidPattern, closedObject } from "./native-runtime-client.js"
-import { primaryPermissionRules, requirePrimaryPolicy, requirePrimaryPolicyFile } from "./primary-policy.js"
+import { requirePrimaryPolicy, requirePrimaryPolicyFile } from "./primary-policy.js"
 import type { NativeContextAdmission } from "./native-context-reference.js"
 import type { AutomaticEnrollmentClient, AutomaticSessionEnrollment } from "./primary-bootstrap.js"
 import type { ApprovalDelivery } from "./approval-delivery.js"
@@ -118,18 +118,10 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
     if(kind==="assignment")return "assignment" as const // existing exact assignment bridge owns admission
     if(info.location.directory!==workRoot||info.revert)nativeUnavailable()
     let raw=await custody.read("primary-controller",config.controllerId)
-    if(enroll){
-      // Session permission invariant (enrollment gate, BEFORE any durable selection): the
-      // governed deny rules must already be part of the session's pre-start set (W3 creation
-      // passes them; the governed config defines the same rules). The adapter never appends or
-      // repairs permissions after start — a session without them is an ungoverned start and its
-      // enrollment is refused, exactly like existing unmanaged history. Later selections never
-      // touch permissions: an owner restriction persists and ordinary enforcement stays with the
-      // unchanged permission:evaluate/config policy layers.
-      const governed=await ctx.session.get({sessionID})
-      if(JSON.stringify(governed.permissions?.slice(-primaryPermissionRules.length))!==JSON.stringify(primaryPermissionRules))
-        throw new Error("Session lacks the governed pre-start permission policy; start a fresh governed session")
-    }
+    // Goodwill model (H1-PLANNER-REGISTRATION-001, owner decision 3): a session's own rights are
+    // never a condition of enrollment and are never mutated here — the governed planner surface
+    // is supplied per request by the context hook below (tool list + instructions), while actual
+    // permission enforcement stays with the unchanged host policy layers.
     if(raw===undefined){
       if(!enroll||info.parentID)nativeUnavailable()
       if((await ctx.session.context({sessionID})).length)throw new Error("Existing unmanaged history cannot silently become an authorized primary; start a fresh governed session")
@@ -445,10 +437,10 @@ export async function registerAutomaticPrimaryGovernor(ctx:Plugin.Context,custod
         if(closed||runtime.role!=="controller"||runtime.sessionID!==sessionID||runtime.projectId!==binding.projectId||runtime.workRoot!==binding.workRoot)nativeUnavailable()
         const latest=await ctx.session.get({sessionID})
         if(latest.location.directory!==ctx.location.directory||latest.parentID||latest.fork||latest.revert)nativeUnavailable()
-        // Session permission invariant: no post-start permission append. The governed creation
-        // path (W3) defines the deny rules before start; any other session is held, not repaired.
-        if(JSON.stringify((latest.permissions??[]).slice(-primaryPermissionRules.length))!==JSON.stringify(primaryPermissionRules))
-          throw new Error("Session lacks the governed pre-start permission policy; start a fresh governed session")
+        // Goodwill model (owner decision 3): no pre-start permission condition and no post-start
+        // permission write — the session keeps exactly the rights it was born with, and the
+        // planner surface stays per-request (context hook) while enforcement stays with the
+        // unchanged host permission policy layers.
         await runtime.current()
         return runtime
       })()

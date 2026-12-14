@@ -32,7 +32,6 @@ import { isLosslessNumber } from "lossless-json"
 import { nativeContextAdmission } from "./native-context-reference.js"
 import { ClientAdmission } from "./primary-rpc.js"
 import { NativeSessionCreation, userSessionID } from "./native-session-creation.js"
-import { primaryPermissionRules, plannerAgentId } from "./primary-policy.js"
 import { ApprovalDelivery } from "./approval-delivery.js"
 import { NativePlannerActivity } from "./native-planner-progress.js"
 import {selectedContractSchemas} from "./contract-release.js"
@@ -315,22 +314,12 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
       for(const skill of editor.list())editor.remove(skill.id)
     }))
   }catch{/* advertisement stays; execution is still policy/hook filtered */}
-  // The planner agent is delivered by the trusted installation config (provisionAutomaticBootstrap
-  // writes it into the client policy file). Verify it is actually resolvable in this location and
-  // pin governed creations to it; a missing agent (pre-existing installation) degrades to the
-  // context-hook role delivery, never to an unrestricted session.
-  let plannerAgent:string|undefined
-  try{
-    const agents=(ctx as unknown as {agent?:{transform?:(callback:(editor:{get?(id:string):{mode?:unknown;system?:unknown}|undefined})=>void)=>Promise<{dispose():Promise<void>}>}}).agent
-    if(agents?.transform)domainTransforms.push(await agents.transform(editor=>{
-      const info=editor.get?.(plannerAgentId)
-      if(info&&info.mode==="primary"&&typeof info.system==="string"&&info.system.length)plannerAgent=plannerAgentId
-    }))
-  }catch{/* agent config absent: create without agent, hook still delivers the role */}
   // Client-issued creations (the UI's own session.create, H1-PLANNER-REGISTRATION-001) have no
   // server-side reconcile; the journal below is constructed before the governor can activate a
-  // binding, and observed() writes the watched governed birth read-only — it never adopts a
-  // foreign or ungoverned chat, and its loss never blocks admission.
+  // binding, and observed() writes the watched birth read-only — it never adopts a foreign or
+  // derived chat, and its loss never blocks admission. The chat's own rights are not a journal
+  // concern (goodwill, owner decision 3): the planner surface is supplied per request by the
+  // governor's context hook, never by a creation-time deny set or agent pin.
   let creation:NativeSessionCreation|undefined
   const governor=await registerAutomaticPrimaryGovernor(ctx,bootstrap,enrollment,async binding=>{
     // Diagnostics are not authority or immutable recovery intent. Keep one bounded cursor per
@@ -347,10 +336,9 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
       }catch{/* diagnostic loss neither grants nor revokes canonical/runtime authority */}
     }
     // Client-issued creations (the UI's own session.create, H1-PLANNER-REGISTRATION-001) have no
-    // server-side reconcile; journal the watched governed birth before activation runs, so the
-    // exact original intent stays observable exactly like the server-issued path. Observation is
-    // read-only and self-filtering: it never adopts a foreign or ungoverned chat, and its loss
-    // never blocks admission.
+    // server-side reconcile; journal the watched birth before activation runs, so the exact
+    // original intent stays observable. Observation is read-only and self-filtering: it never
+    // adopts a foreign or derived chat, and its loss never blocks admission.
     await creation?.observed(binding.sessionID)
     await stage("activation-requested")
     const selected=await enrollment.activateSession(binding)
@@ -457,11 +445,7 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
         // Session.NotFoundError; treating arbitrary exceptions as absence would be unsafe.
         try{return await native.session.get({sessionID})}
         catch(error){if(isSessionNotFoundError(error)&&error.sessionID===sessionID)return undefined;throw error}
-      },create:(sessionID,permissions)=>ctx.session.create({id:sessionID,location:{directory:ctx.location.directory},permissions,
-        // Pre-start agent selection only: the governed permission set above is unchanged and stays
-        // the journal-verified create-time policy; the agent adds role/pinning, never rights.
-        ...(plannerAgent?{agent:plannerAgent}:{})}),
-    },primaryPermissionRules)
+      }})
     await creation!.initialize()
     const sessionInput=(input:unknown)=>{
       if(!input||typeof input!=="object"||Object.keys(input).join(",")!=="sessionID")nativeUnavailable()
@@ -483,11 +467,6 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
     }
     const admission=await ctx.rpc.register(ClientAdmission,{
       admitController:async(input:unknown)=>admit(sessionInput(input)),
-      createController:async(input:unknown)=>{
-        const sessionID=sessionInput(input)
-        await creation!.create(sessionID)
-        return admit(sessionID)
-      },
     })
     // A native session may have been created before the original UI saw its reply/event. Restore
     // only exact retained chat requests, never arbitrary native history or a last-used directory.

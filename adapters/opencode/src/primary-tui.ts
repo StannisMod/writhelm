@@ -3,7 +3,6 @@ import { Plugin } from "@opencode/plugin/tui"
 import { Service } from "@opencode/client/service"
 import { createHash } from "node:crypto"
 import { PlannerRegistration } from "./planner-registration.js"
-import { primaryPermissionRules, plannerAgentId } from "./primary-policy.js"
 
 /** Native New session is normally a lazy draft. Persist the ordinary user session before routing
  * to it, then register it as the project's Writhelm planner through the serve-side registration
@@ -85,13 +84,12 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
       lastStage="own-session"
       // The creation goes to this TUI's own serve under the retained chat ID; only the service's
       // registration can bind the planner afterwards. An uncertain create reply is observed
-      // through that exact ID, never repeated as a second native effect. The chat is born with
-      // the same governed pre-start policy the server-side creation passes: the enrollment gate
-      // refuses a session that started without it, and the agent pins the planner role (never
-      // rights) so the control plane observes a genuine primary chat.
+      // through that exact ID, never repeated as a second native effect. The chat is born an
+      // ORDINARY session with the user's own rights (goodwill, owner decision 3): no pre-start
+      // deny set and no agent pin are passed — the planner surface is supplied per request by
+      // the registration-bound runtime, and registration itself never mutates the chat's rights.
       let session:Awaited<ReturnType<typeof ctx.client.session.create>>|undefined
-      try{session=await ctx.client.session.create({id:intent.sessionID,location,
-        permissions:primaryPermissionRules,agent:plannerAgentId})}
+      try{session=await ctx.client.session.create({id:intent.sessionID,location})}
       catch(error){
         try{session=await ctx.client.session.get({sessionID:intent.sessionID})}
         catch{throw error}

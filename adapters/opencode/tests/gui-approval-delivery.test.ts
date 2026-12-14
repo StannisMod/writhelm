@@ -48,6 +48,11 @@ function fixture(delayed=false,journal?:ApprovalDelivery,retained=new Map<string
     reconcile:async()=>reply(),rotate:async()=>reply(),setup:async()=>reply(),connect:async()=>reply(),
     load:async()=>reply("OK",{pageJSON:JSON.stringify({digest:"",comments:[],reason:""})}),
     save:async()=>reply("OK",{pageJSON:JSON.stringify({digest:"a".repeat(64)})}),
+    // H1-PLANNER-REGISTRATION-001 A4: setup now makes a one-shot PlannerRegistrationIpc
+    // .availability probe (the interim PlannerSession.nativeServer signal is demolished). This
+    // fixture exercises approval delivery, not the registration offer, so the boundary answers
+    // not-available and the offer effect stays dormant (no sessions.list/servers are mocked).
+    availability:async()=>reply("OK",{pageJSON:JSON.stringify({kind:"planner-registration-availability",available:false})}),
   }
   // No process global: renderer evaluation must not initialize Node custody imported by main.
   const sandbox:any={console,Buffer,URL,TextDecoder,TextEncoder,document,window,setTimeout,clearTimeout,

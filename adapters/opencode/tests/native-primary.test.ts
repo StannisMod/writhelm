@@ -198,13 +198,12 @@ test("native UI persists ordinary sessions and recovers an uncertain creation wi
         registers.push(input)
         return {kind:"planner-registered",sessionID:input.session.id,projectId:id,directory:input.session.directory}
       }}),session:{create:async(input:any)=>{
-        // The chat must be BORN governed (measured: a bare create passed java registration but
-        // the enrollment gate later refused the session). Exact pre-start deny-set and planner
-        // agent, no more, no less.
-        assert.ok(loaded);assert.deepEqual(Object.keys(input).sort(),["agent","id","location","permissions"])
-        assert.equal(input.agent,"writhelm-planner")
-        assert.deepEqual(input.permissions,["shell","edit","subagent","execute","external_directory"]
-          .map(action=>({action,resource:"*",effect:"deny"})))
+        // The chat is born an ORDINARY session (goodwill, owner decision 3): create passes only
+        // the retained id and location — no permissions, no agent pin. Registration binds the
+        // planner role per request; it never mutates the chat's rights, so there is nothing to
+        // assert here beyond the exact create arguments.
+        assert.ok(loaded);assert.deepEqual(Object.keys(input).sort(),["id","location"])
+        assert.deepEqual(input.location,{directory:"/synthetic/ui-project"})
         created.push(input.id);const session={id:input.id,location:input.location};sessions.set(input.id,session)
         if(lost)throw Error("MOCK lost reply after native creation")
         return session
@@ -742,8 +741,11 @@ test("automatic lifecycle enrolls distinct sessions before context and coalesces
   const hooks=new Map<string,(event:any)=>Promise<void>>(),queue:any[]=[]
   let wake:(()=>void)|undefined
   const emit=(sessionID:string)=>{queue.push({data:{sessionID}});wake?.()}
-  const sessions=new Map<string,any>(["ses_first","ses_second","ses_failed"].map(sessionID=>[sessionID,{id:sessionID,location:{directory:work},permissions:primaryPermissionRules.map(rule=>({...rule}))}]))
-  sessions.set("ses_reserved",{id:"ses_reserved",location:{directory:work},permissions:primaryPermissionRules.map(rule=>({...rule})),
+  // Goodwill (owner decision 3): every chat here is born ORDINARY — no governed pre-start deny
+  // set. The activation path below must enroll and activate them exactly as before (the former
+  // pre-start permission condition is removed), while never writing to session.permissions.
+  const sessions=new Map<string,any>(["ses_first","ses_second","ses_failed"].map(sessionID=>[sessionID,{id:sessionID,location:{directory:work},permissions:[]}]))
+  sessions.set("ses_reserved",{id:"ses_reserved",location:{directory:work},permissions:[],
     metadata:{writhelm:{kind:"passive-preparation-v1"}}})
   const hook=(domain:string)=>(name:string,callback:(event:any)=>Promise<void>)=>{
     hooks.set(domain+":"+name,callback);return Promise.resolve({dispose:async()=>{hooks.delete(domain+":"+name)}})
@@ -794,6 +796,9 @@ test("automatic lifecycle enrolls distinct sessions before context and coalesces
     assert.equal(enrollments.filter(session=>session==="ses_first").length,1)
     release();await first;await governor.ensure("ses_first")
     assert.equal(activations.filter(session=>session==="ses_first").length,1)
+    // An ordinary-born chat activates through registration/enrollment with its rights untouched:
+    // no deny-set injection, no normalization write — the exact empty set it was born with.
+    assert.deepEqual(sessions.get("ses_first").permissions,[])
     await assert.rejects(hooks.get("tool:execute.before")!({sessionID:"ses_second",tool:"shell"}))
     await hooks.get("tool:execute.before")!({sessionID:"ses_second",tool:"read"})
     assert.deepEqual(toolAdmissions,[{sessionID:"ses_second",toolName:"read"}],"Actual tool identity must reach the scoped runtime guard")
@@ -854,10 +859,11 @@ async function fixture(withApproval=false,strictDisplay=false) {
   let role:"planner"|"importer"|"awaiting-consent"|"held"="planner"
   const bound=new Set<string>()
   for(const sessionID of ["ses_primary","ses_competitor","ses_child"])
-    // Session permission invariant: governed sessions are created WITH the pre-start deny set
-    // (the W3 creation path passes it); the adapter never appends it after start.
+    // Goodwill (owner decision 3): governor sessions are born ORDINARY — no governed pre-start
+    // deny set (the former enrollment condition is removed); the adapter never touches their
+    // rights, and the planner surface is per-request context supply only.
     sessions.set(sessionID,{id:sessionID,location:{directory:work},parentID:sessionID==="ses_child"?"ses_primary":undefined,
-      permissions:primaryPermissionRules.map(rule=>({...rule}))})
+      permissions:[]})
   const hook=(domain:string)=>(name:string,callback:(event:any)=>Promise<void>)=>{
     hooks.set(domain+":"+name,callback);return Promise.resolve({dispose:async()=>{hooks.delete(domain+":"+name)}})
   }
@@ -1094,7 +1100,9 @@ test("ordinary broad primary prompt binds once, preserves owner input and cannot
     assert.ok(primaryInstructions.includes("Clarify consequential missing requirements"))
     assert.ok(primaryInstructions.includes("deterministic non-LLM operation"))
     assert.ok(primaryInstructions.includes("you cannot supply their independent review"))
-    assert.deepEqual(f.sessions.get("ses_primary").permissions,primaryPermissionRules)
+    // Re-taught pin (goodwill, owner decision 3): an ordinary chat enrolls as the controller with
+    // its born rights untouched — no governed deny-set is required, injected or normalized.
+    assert.deepEqual(f.sessions.get("ses_primary").permissions,[])
     for(const tool of ["shell","patch","subagent","newly_registered_mutator"])
       await assert.rejects(f.invoke("tool:execute.before",{sessionID:"ses_primary",tool}))
     await f.invoke("tool:execute.before",{sessionID:"ses_primary",tool:"question"})
@@ -1169,13 +1177,14 @@ test("concurrent root selection has one durable winner; unknown direct model/too
     assert.equal(f.binds(),1)
     const winner=replies[0]!.status==="fulfilled"?"ses_primary":"ses_competitor"
     await assert.rejects(f.invoke("session:compaction",{sessionID:winner}))
-    // Session permission invariant: the adapter never rewrites permissions post-start, so a stale
-    // permissive rule pushed after enrollment is NOT normalized away — it persists in session
-    // state while actual enforcement stays with the unchanged permission:evaluate policy layer.
+    // Re-taught pin (goodwill): the adapter never rewrites permissions — there is no governed
+    // set to normalize toward anymore — so a permissive rule pushed after enrollment persists
+    // in session state exactly as born-plus-owner-choice, while actual enforcement stays with
+    // the unchanged permission:evaluate policy layer below.
     f.sessions.get(winner).permissions.push({action:"shell",resource:"*",effect:"allow"})
     await f.invoke("session:model.request",{sessionID:winner,kind:"primary"})
-    assert.ok(f.sessions.get(winner).permissions.some((r:unknown)=>JSON.stringify(r)===JSON.stringify({action:"shell",resource:"*",effect:"allow"})),
-      "No post-start normalization write may occur")
+    assert.deepEqual(f.sessions.get(winner).permissions,[{action:"shell",resource:"*",effect:"allow"}],
+      "No post-start permission write may occur")
     const stale={sessionID:winner,action:"shell",effect:"allow",resources:["*"]}
     await f.invoke("permission:evaluate",stale);assert.equal(stale.effect,"deny","The policy layer still denies the stale allow")
     const unrelated="ses_unrelated"

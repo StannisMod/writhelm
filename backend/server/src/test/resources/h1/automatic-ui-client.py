@@ -143,8 +143,12 @@ try:
     # source Git. A pre-existing repository must likewise remain present.
     assert (work / ".git").exists() == source_git_existed
     assert all(histories.get(s["id"], -1) == 0 for s in sessions)
-    assert all({"edit", "shell", "subagent", "execute", "external_directory"} <=
-               {r["action"] for r in s.get("permissions", []) if r.get("effect") == "deny"} for s in sessions)
+    # Goodwill (H1-PLANNER-REGISTRATION-001 A4, owner decision 3): TUI-created chats are born
+    # ordinary — the TUI create passes only the retained id and location, and neither the
+    # adapter nor registration appends a governed deny set afterwards. The planner surface is
+    # per-request context supply; these chats keep exactly the rights they were born with.
+    assert all(not [r for r in s.get("permissions", []) if r.get("effect") == "deny"]
+               for s in sessions)
     passed = True
 finally:
     if child.poll() is None:

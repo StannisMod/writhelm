@@ -1260,12 +1260,11 @@ class NativeWorkerPreparationJourneyTest {
                 .GET().build(),java.net.http.HttpResponse.BodyHandlers.ofString())
             assertEquals(403,refused.statusCode(),"Readiness discovery must not bypass private admission")
             assertEquals(200,request(client,"GET","/api/agent").statusCode())
-            // Session permission invariant: the governed deny rules are part of the creation
-            // request (pre-start); the adapter's enrollment refuses sessions without them.
-            val governedPermissions=JArray(listOf("shell","edit","subagent","execute","external_directory").map{action->
-                obj("action" to str(action),"resource" to str("*"),"effect" to str("deny"))})
+            // Goodwill (H1-PLANNER-REGISTRATION-001 A4, owner decision 3): the chat is born an
+            // ORDINARY client-side create — only the location and the model-free pin, no pre-start
+            // deny set and no agent pin. Enrollment is registration-bound: the paired-serve broker
+            // activates the chat without any permission condition, and nobody mutates its rights.
             val created=request(client,"POST","/api/session",obj("location" to obj("directory" to str(projectRoot.toString())),
-                "permissions" to governedPermissions,
                 "model" to obj("providerID" to str("no-provider"),"id" to str("no-preparation-call"))))
             assertEquals(200,created.statusCode())
             session=(StrictJson.decode(created.body().toByteArray()).fields("data").getValue("data") as JObject).entries.getValue("id").string()
@@ -2164,14 +2163,13 @@ class NativeWorkerPreparationJourneyTest {
                         .filter {it[3]=="0A" && it[9] in sockets && it[1].substringAfter(':')==portHex}.map {it[1]}
                 }
                 assertEquals(listOf("0100007F:$portHex"),listeners,"Native listener must bind only IPv4 loopback, not wildcard/external interfaces")
-                // Session permission invariant: automatic client sessions are created WITH the
-                // governed deny set; the adapter's activation gate refuses sessions without it.
-                val governedPermissions=JArray(listOf("shell","edit","subagent","execute","external_directory").map{action->
-                    obj("action" to str(action),"resource" to str("*"),"effect" to str("deny"))})
+                // Goodwill (H1-PLANNER-REGISTRATION-001 A4, owner decision 3): automatic client
+                // chats are born ORDINARY — plain client-side create, no pre-start deny set. The
+                // activation gate is gone; enrollment is registration-bound through the in-test
+                // broker and never conditions on (or mutates) the chat's own rights.
                 val sessions=listOf(firstProject,secondProject).map { folder ->
                     assertEquals(200,request("GET","/api/agent",location=folder).statusCode(),"Native location/plugin activation failed")
-                    val response=request("POST","/api/session",obj("location" to obj("directory" to str(folder.toString())),
-                        "permissions" to governedPermissions),folder)
+                    val response=request("POST","/api/session",obj("location" to obj("directory" to str(folder.toString()))),folder)
                     assertEquals(200,response.statusCode(),"Native session creation failed; inspect private test log")
                     (StrictJson.decode(response.body().toByteArray()).fields("data").getValue("data") as JObject).entries.getValue("id").string()
                 }
@@ -2182,8 +2180,7 @@ class NativeWorkerPreparationJourneyTest {
                     app.coordinationCapture(enrolled.token,enrolled.projectId)
                 }
                 assertEquals(2,facts.connectedControllers().size,"Automatic native session activation did not complete; inspect private test logs at $root")
-                val thirdResponse=request("POST","/api/session",obj("location" to obj("directory" to str(firstProject.toString())),
-                    "permissions" to governedPermissions),firstProject)
+                val thirdResponse=request("POST","/api/session",obj("location" to obj("directory" to str(firstProject.toString()))),firstProject)
                 assertEquals(200,thirdResponse.statusCode())
                 val third=(StrictJson.decode(thirdResponse.body().toByteArray()).fields("data").getValue("data") as JObject).entries.getValue("id").string()
                 val thirdDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(40)
