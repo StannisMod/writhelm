@@ -78,17 +78,23 @@ const refusal=async(promise:Promise<unknown>,detail:string)=>{
 }
 
 test("planner registration forwards serve credentials over the bootstrap proof channel and returns the binding",async()=>{
+  // The fixture replies in the real endpoint's closed convention: formatVersion plus the
+  // registration fields, with the directory echoing the canonical directory the endpoint
+  // requires the session to live at (measured: an invented shape here initially hid the
+  // endpoint's formatVersion key from this suite).
+  let replyDirectory=""
   const {server,origin,seen}=await startService(()=>({status:200,body:{
-    kind:"planner-registered",sessionID:"ses_register_unit",
-    projectId:"00000000-0000-4000-a000-000000000002",directory:"/prepared/project"}}))
+    formatVersion:1,kind:"planner-registered",sessionID:"ses_register_unit",
+    projectId:"00000000-0000-4000-a000-000000000002",directory:replyDirectory}}))
   try{
     const fixture=await prepare("register-channel",origin)
+    replyDirectory=fixture.serveDirectory
     const result=await registerPlannerSession(fixture.root,fixture.serveDirectory,
       call(origin,"pw-123","ses_register_unit",fixture.serveDirectory))
     assert.equal(result.kind,"planner-registered")
     assert.equal(result.sessionID,"ses_register_unit")
     assert.equal(result.projectId,"00000000-0000-4000-a000-000000000002")
-    assert.equal(result.directory,"/prepared/project")
+    assert.equal(result.directory,fixture.serveDirectory)
     assert.equal(seen.length,1)
     assert.equal(seen[0].url,"/internal/register/v1")
     assert.equal(seen[0].proof,fixture.proof)
@@ -156,5 +162,59 @@ test("planner registration refuses without a trusted bootstrap channel",async()=
       enrollmentProof:proof.slice(0,10),clientPolicyFile:"/x/opencode.json",schemas:{}}))
     await refusal(registerPlannerSession(unproven.root,unproven.serveDirectory,
       call(origin,"pw-123","ses_register_unit",unproven.serveDirectory)),"канал сервиса недоступен")
+  }finally{server.close()}
+})
+test("planner registration accepts only the service's exact closed reply convention",async()=>{
+  let index=0,goodDirectory=""
+  const {server,origin}=await startService(()=>{
+    const good={formatVersion:1,kind:"planner-registered",sessionID:"ses_register_unit",
+      projectId:"00000000-0000-4000-a000-000000000002",directory:goodDirectory}
+    const drift:Array<{status:number;body:unknown}>=[
+      {status:200,body:{...good,formatVersion:2}},
+      {status:200,body:{...good,extra:"field"}},
+      {status:200,body:{kind:good.kind,sessionID:good.sessionID,projectId:good.projectId,directory:good.directory}},
+      {status:200,body:{formatVersion:1,kind:"other",sessionID:good.sessionID,projectId:good.projectId,directory:good.directory}},
+      {status:200,body:{formatVersion:1,kind:"planner-registered",sessionID:"ses_other",
+        projectId:good.projectId,directory:good.directory}}]
+    return index<drift.length?drift[index++]:{status:200,body:good}
+  })
+  try{
+    const fixture=await prepare("register-reply-shape",origin)
+    goodDirectory=fixture.serveDirectory
+    for(let attempt=0;attempt<5;attempt++)
+      await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
+        call(origin,"pw-123","ses_register_unit",fixture.serveDirectory)),"некорректный ответ сервиса")
+    const result=await registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_register_unit",fixture.serveDirectory))
+    assert.deepEqual(result,{kind:"planner-registered",sessionID:"ses_register_unit",
+      projectId:"00000000-0000-4000-a000-000000000002",directory:fixture.serveDirectory})
+  }finally{server.close()}
+})
+test("planner registration retries a rate-limited admission lane idempotently before succeeding",async()=>{
+  // The service's stateful admission lane is serial; enrollment traffic can momentrily hold it.
+  // The handler must retry the identical call (same proof, same body) and succeed, never mint
+  // a second registration effect.
+  let calls=0,successDirectory=""
+  const {server,origin,seen}=await startService(()=>(++calls<3)
+    ?{status:429,body:{formatVersion:1,kind:"error",code:"RATE_LIMIT"}}
+    :{status:200,body:{formatVersion:1,kind:"planner-registered",sessionID:"ses_register_unit",
+      projectId:"00000000-0000-4000-a000-000000000002",directory:successDirectory}})
+  try{
+    const fixture=await prepare("register-rate-retry",origin)
+    successDirectory=fixture.serveDirectory
+    const started=Date.now()
+    const result=await registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_register_unit",fixture.serveDirectory))
+    assert.equal(result.kind,"planner-registered")
+    assert.equal(result.directory,fixture.serveDirectory)
+    assert.equal(seen.length,3)
+    for(const observed of seen){
+      assert.equal(observed.url,"/internal/register/v1")
+      assert.equal(observed.proof,fixture.proof)
+      assert.deepEqual(observed.body,{formatVersion:1,
+        serve:{url:origin,password:"pw-123"},
+        session:{id:"ses_register_unit",directory:fixture.serveDirectory}})
+    }
+    assert.ok(Date.now()-started<10000,"bounded backoff stays fast")
   }finally{server.close()}
 })

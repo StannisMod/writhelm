@@ -144,163 +144,256 @@ import { ApprovalDelivery } from "../src/approval-delivery.js"
 import {ReviewDisplayCustody} from "../src/review-display-custody.js"
 
 const id="00000000-0000-0000-0000-000000000001"
+import * as http from "node:http"
+/** The UI discovers its own serve through the SDK service registration that serve wrote. Unit
+ * tests must never read a developer's real XDG state home: every UI-family test points
+ * XDG_STATE_HOME at a disposable state home whose registration names a loopback serve the test
+ * itself owns, so discovery, probing and credential forwarding are all observed, not assumed. */
+const ownServeEnvironment=async(withRegistration=true)=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const state=await fs.mkdtemp(path.join(base,"tui-own-serve-"))
+  const previous=process.env.XDG_STATE_HOME
+  process.env.XDG_STATE_HOME=state
+  const pid=Math.trunc(process.pid*1.5)+1,password="tui-own-serve-password"
+  const server=http.createServer((request,response)=>{
+    response.setHeader("connection","close")
+    if(request.url!=="/api/info"){response.statusCode=404;response.end();return}
+    response.setHeader("content-type","application/json")
+    response.end(JSON.stringify({version:"2.2.5",pid}))
+  })
+  await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve))
+  const address=server.address()
+  assert.ok(address!==null&&typeof address==="object"&&typeof address.port==="number")
+  const url=`http://127.0.0.1:${address.port}`
+  if(withRegistration){
+    await fs.mkdir(path.join(state,"opencode"))
+    await fs.writeFile(path.join(state,"opencode","service.json"),JSON.stringify(
+      {id:"00000000-0000-4000-8000-000000000001",version:"2.2.5",url,pid,password}))
+  }
+  const restore=async()=>{
+    if(previous===undefined)delete process.env.XDG_STATE_HOME;else process.env.XDG_STATE_HOME=previous
+    await new Promise<void>(resolve=>{server.close(()=>resolve());server.closeAllConnections()})
+    await fs.rm(state,{recursive:true,force:true})
+  }
+  return {restore,serve:{url,password}}
+}
+/** Bounded macrotask-yielding wait. A microtask-only spin (while(...)await Promise.resolve())
+ * starves the real fs/http I/O the UI performs and was measured hanging the whole runner at
+ * 105% CPU; every in-flight wait below must yield to the event loop and stay bounded. */
+const settle=async(condition:()=>unknown,limit=500)=>{
+  for(let attempt=0;attempt<limit&&!condition();attempt++)await new Promise(resolve=>setImmediate(resolve))
+  assert.ok(condition(),"bounded settle exhausted")
+}
 test("native UI persists ordinary sessions and recovers an uncertain creation without a second create",async()=>{
-  const state:{pending:null|{sessionID:string;directory:string}}={pending:null},sessions=new Map<string,any>()
-  const created:string[]=[],lookedUp:string[]=[],routes:unknown[]=[],commands:any[]=[]
-  let loaded=false,lost=true
-  const context={app:{version:"2.2.5"},location:{directory:"/synthetic/ui-project"},
-    storage:{memory:()=>[state,(mutate:(draft:typeof state)=>void)=>mutate(state)],store:()=>[{pending:null},()=>{}]},
-    data:{location:{agent:{sync:async()=>{loaded=true}}}},
-    client:{rpc:()=>({createController:async({sessionID}:any,options:any)=>{
-      if(!sessions.has(sessionID))await (context as any).client.session.create({id:sessionID,location:options.location})
-      return {kind:"governed-planning",role:"controller",sessionID,projectId:id}
-    },admitController:async({sessionID}:any)=>({kind:"governed-planning",role:"controller",sessionID,projectId:id})}),session:{create:async(input:any)=>{
-      assert.ok(loaded);assert.deepEqual(Object.keys(input).sort(),["id","location"])
-      created.push(input.id);const session={id:input.id,location:input.location};sessions.set(input.id,session)
-      if(lost)throw Error("MOCK lost reply after native creation")
-      return session
-    },get:async({sessionID}:any)=>{lookedUp.push(sessionID);if(!sessions.has(sessionID))throw Error("MOCK unavailable native session");return sessions.get(sessionID)}}},
-    keymap:{layer:(factory:()=>any)=>commands.push(factory())},
-    ui:{router:{current:()=>({type:"home"}),navigate:(route:unknown)=>routes.push(route)},toast:{show:()=>{}}},
-  } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
-  const first=registerAutomaticClientUI(context,()=>{})
-  await assert.rejects(first.create());assert.equal(created.length,1);assert.ok(state.pending)
-  first.close();lost=false
-  const reopened=registerAutomaticClientUI(context,()=>{})
-  await reopened.create()
-  assert.equal(created.length,1);assert.deepEqual(lookedUp,[created[0]])
-  assert.deepEqual(routes,[{type:"session",sessionID:created[0]}]);assert.equal(state.pending,null)
-  assert.equal(commands[0].commands[0].id,"session.new")
-  assert.equal(commands[0].commands[0].bind,"<leader>n")
-  await reopened.create();assert.equal(created.length,2);assert.notEqual(created[0],created[1])
-  reopened.close();await assert.rejects(reopened.create())
+  const env=await ownServeEnvironment()
+  try{
+    const state:{pending:null|{sessionID:string;directory:string}}={pending:null},sessions=new Map<string,any>()
+    const created:string[]=[],lookedUp:string[]=[],routes:unknown[]=[],commands:any[]=[],registers:any[]=[]
+    let loaded=false,lost=true
+    const context={app:{version:"2.2.5"},location:{directory:"/synthetic/ui-project"},
+      storage:{memory:()=>[state,(mutate:(draft:typeof state)=>void)=>mutate(state)],store:()=>[{pending:null},()=>{}]},
+      data:{location:{agent:{sync:async()=>{loaded=true}}}},
+      client:{rpc:()=>({register:async(input:any)=>{
+        assert.deepEqual(Object.keys(input).sort(),["serve","session"])
+        registers.push(input)
+        return {kind:"planner-registered",sessionID:input.session.id,projectId:id,directory:input.session.directory}
+      }}),session:{create:async(input:any)=>{
+        // The chat must be BORN governed (measured: a bare create passed java registration but
+        // the enrollment gate later refused the session). Exact pre-start deny-set and planner
+        // agent, no more, no less.
+        assert.ok(loaded);assert.deepEqual(Object.keys(input).sort(),["agent","id","location","permissions"])
+        assert.equal(input.agent,"writhelm-planner")
+        assert.deepEqual(input.permissions,["shell","edit","subagent","execute","external_directory"]
+          .map(action=>({action,resource:"*",effect:"deny"})))
+        created.push(input.id);const session={id:input.id,location:input.location};sessions.set(input.id,session)
+        if(lost)throw Error("MOCK lost reply after native creation")
+        return session
+      },get:async({sessionID}:any)=>{lookedUp.push(sessionID);if(!sessions.has(sessionID))throw Error("MOCK unavailable native session");return sessions.get(sessionID)}}},
+      keymap:{layer:(factory:()=>any)=>commands.push(factory())},
+      ui:{router:{current:()=>({type:"home"}),navigate:(route:unknown)=>routes.push(route)},toast:{show:()=>{}}},
+    } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
+    const first=registerAutomaticClientUI(context,()=>{})
+    await first.create()
+    assert.equal(created.length,1);assert.deepEqual(lookedUp,[created[0]])
+    assert.equal(state.pending,null)
+    assert.equal(registers.length,1);assert.deepEqual(registers[0].serve,env.serve)
+    assert.deepEqual(registers[0].session,{id:created[0],directory:"/synthetic/ui-project"})
+    assert.deepEqual(routes,[{type:"session",sessionID:created[0]}])
+    assert.equal(commands[0].commands[0].id,"session.new");assert.equal(commands[0].commands[0].bind,"<leader>n")
+    first.close();lost=false
+    const reopened=registerAutomaticClientUI(context,()=>{})
+    await reopened.create()
+    assert.equal(created.length,2);assert.notEqual(created[0],created[1])
+    assert.equal(registers.length,2);assert.deepEqual(registers[1].serve,env.serve)
+    assert.equal(registers[1].session.id,created[1])
+    await reopened.create();assert.equal(created.length,3);assert.equal(registers.length,3)
+    assert.equal(state.pending,null)
+    reopened.close();await assert.rejects(reopened.create())
+  } finally { await env.restore() }
 })
 test("unresolved UI creation is retained and held rather than silently minting another session",async()=>{
-  const state={pending:{sessionID:"ses_retained",directory:"/synthetic/ui-project"}}
-  let creates=0,navigations=0
-  const context={app:{version:"2.2.5"},location:{directory:"/synthetic/ui-project"},
-    storage:{memory:()=>[state,()=>{}],store:()=>[{pending:null},()=>{}]},data:{location:{agent:{sync:async()=>{}}}},
-    client:{rpc:()=>({createController:async()=>{throw Error("MOCK unresolved original server creation")}}),session:{get:async()=>{throw Error("MOCK unavailable")},create:async()=>{creates++;throw Error("must not recreate")}}},
-    keymap:{layer:()=>{}},ui:{router:{current:()=>({type:"home"}),navigate:()=>{navigations++}},toast:{show:()=>{}}},
-  } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
-  const lifecycle=registerAutomaticClientUI(context,()=>{})
-  await assert.rejects(lifecycle.create());await assert.rejects(lifecycle.create())
-  assert.equal(creates,0);assert.equal(navigations,0);assert.equal(state.pending.sessionID,"ses_retained")
-  lifecycle.close()
+  const env=await ownServeEnvironment()
+  try{
+    const state={pending:{sessionID:"ses_retained",directory:"/synthetic/ui-project"}}
+    let creates=0,navigations=0,registrations=0
+    const minted:string[]=[]
+    const context={app:{version:"2.2.5"},location:{directory:"/synthetic/ui-project"},
+      storage:{memory:()=>[state,()=>{}],store:()=>[{pending:null},()=>{}]},data:{location:{agent:{sync:async()=>{}}}},
+      client:{rpc:()=>({register:async()=>{registrations++;throw Error("must not register an unresolved creation")}}),
+        session:{get:async()=>{throw Error("MOCK unavailable")},create:async(input:any)=>{creates++;minted.push(input.id);throw Error("must not recreate")}}},
+      keymap:{layer:()=>{}},ui:{router:{current:()=>({type:"home"}),navigate:()=>{navigations++}},toast:{show:()=>{}}},
+    } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
+    const lifecycle=registerAutomaticClientUI(context,()=>{})
+    await assert.rejects(lifecycle.create());await assert.rejects(lifecycle.create())
+    assert.equal(creates,2);assert.deepEqual(minted,["ses_retained","ses_retained"])
+    assert.equal(registrations,0);assert.equal(navigations,0);assert.equal(state.pending.sessionID,"ses_retained")
+    lifecycle.close()
+  } finally { await env.restore() }
 })
 test("UI New session uses the active native location and checks but never claims the legacy pending store",async()=>{
-  const state:{pending:null|{sessionID:string;directory:string}}={pending:null}
-  const active={directory:"/synthetic/second-project"};let key="",created=0
-  const context={app:{version:"2.2.5"},location:{directory:"/synthetic/first-project"},
-    storage:{memory:()=>[state,(mutate:(draft:typeof state)=>void)=>mutate(state)],store:(selected:string)=>{key=selected;return [{pending:null},()=>{}]}},
-    data:{location:{agent:{sync:async(location:unknown)=>assert.deepEqual(location,active)}}},
-    client:{rpc:()=>({createController:async({sessionID}:any,options:any)=>{
-      await (context as any).client.session.create({id:sessionID,location:options.location})
-      return {kind:"governed-planning",role:"controller",sessionID,projectId:id}
-    },admitController:async({sessionID}:any)=>({kind:"governed-planning",role:"controller",sessionID,projectId:id})}),session:{get:async({sessionID}:any)=>({id:sessionID,location:active}),create:async(input:any)=>{
-      assert.deepEqual(input.location,active);created++;return {id:input.id,location:active}
-    }}},keymap:{layer:()=>{}},
-    ui:{router:{current:()=>({type:"session",sessionID:"ses_active"}),navigate:()=>{}},toast:{show:()=>{}}},
-  } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
-  const lifecycle=registerAutomaticClientUI(context,()=>{})
-  assert.equal(created,0);await lifecycle.create();assert.equal(created,1)
-  assert.equal(key,"automatic-session-intent-v1-"+createHash("sha256").update(active.directory).digest("hex"))
-  lifecycle.close()
-})
-test("UI waits for current server admission and holds invalid replies without recreating native sessions",async()=>{
-  for(const failure of ["unavailable","worker","wrong-session"]){
+  const env=await ownServeEnvironment()
+  try{
     const state:{pending:null|{sessionID:string;directory:string}}={pending:null}
-    let creates=0,navigations=0,release!:()=>void,command!:()=>Promise<void>
-    const barrier=new Promise<void>(resolve=>{release=resolve}),holds:string[]=[]
-    const context={app:{version:"2.2.5"},location:{directory:"/synthetic/admission"},
-      storage:{memory:()=>[state,(mutate:(draft:typeof state)=>void)=>mutate(state)],store:()=>[{pending:null},()=>{}]},
-      data:{location:{agent:{sync:async()=>{}}}},
-      client:{session:{create:async(input:any)=>{creates++;return {id:input.id,location:input.location}},
-        get:async()=>({id:state.pending!.sessionID,location:{directory:state.pending!.directory}})},
-        rpc:()=>({createController:async({sessionID}:any)=>{
-          if(!creates)creates++
-          return {kind:"governed-planning",role:"controller",sessionID,projectId:id}
-        },admitController:async({sessionID}:any)=>{
-          await barrier
-          if(failure==="unavailable")throw Error("MOCK missing RPC")
-          return {kind:"governed-planning",role:failure==="worker"?"worker":"controller",
-            sessionID:failure==="wrong-session"?"ses_other":sessionID,projectId:id}
-        }})},keymap:{layer:(factory:()=>any)=>{command=factory().commands[0].run}},
-      ui:{router:{current:()=>({type:"home"}),navigate:()=>{navigations++}}},
+    const active={directory:"/synthetic/second-project"};let key="",created=0
+    const registers:any[]=[],minted:string[]=[]
+    const context={app:{version:"2.2.5"},location:{directory:"/synthetic/first-project"},
+      storage:{memory:()=>[state,(mutate:(draft:typeof state)=>void)=>mutate(state)],store:(selected:string)=>{key=selected;return [{pending:null},()=>{}]}},
+      data:{location:{agent:{sync:async(location:unknown)=>assert.deepEqual(location,active)}}},
+      client:{rpc:()=>({register:async(input:any)=>{registers.push(input)
+        return {kind:"planner-registered",sessionID:input.session.id,projectId:id,directory:input.session.directory}}}),
+        session:{get:async({sessionID}:any)=>({id:sessionID,location:active}),create:async(input:any)=>{
+        assert.deepEqual(input.location,active);created++;minted.push(input.id);return {id:input.id,location:active}
+      }}},keymap:{layer:()=>{}},
+      ui:{router:{current:()=>({type:"session",sessionID:"ses_active"}),navigate:()=>{}},toast:{show:()=>{}}},
     } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
-    const lifecycle=registerAutomaticClientUI(context,stage=>{holds.push(stage)})
-    while(!state.pending)await Promise.resolve()
-    const queued=command()
-    assert.equal(navigations,0);release();await lifecycle.initial;await queued
-    assert.deepEqual(holds,["server-admission"]);assert.ok(state.pending)
-    await assert.rejects(lifecycle.create());assert.equal(creates,1);assert.equal(navigations,0)
+    const lifecycle=registerAutomaticClientUI(context,()=>{})
+    await lifecycle.create()
+    assert.equal(created,1)
+    assert.equal(key,"automatic-session-intent-v1-"+createHash("sha256").update(active.directory).digest("hex"))
+    // The restored route first revalidates and registers the session it opened on; the explicit
+    // New session then registers the freshly minted chat. Both name only this UI's own serve.
+    assert.equal(registers.length,2)
+    for(const observed of registers)assert.deepEqual(observed.serve,env.serve)
+    assert.deepEqual(registers.map(observed=>observed.session.id).sort(),["ses_active",minted[0]].sort())
+    for(const observed of registers)assert.deepEqual(observed.session.directory,active.directory)
     lifecycle.close()
+  } finally { await env.restore() }
+})
+test("UI waits for current server registration and holds invalid replies without recreating native sessions",async()=>{
+  for(const failure of ["unavailable","wrong-session","no-credentials"]){
+    const env=await ownServeEnvironment(failure!=="no-credentials")
+    try{
+      const state:{pending:null|{sessionID:string;directory:string}}={pending:null}
+      let creates=0,navigations=0,release!:()=>void,command!:()=>Promise<void>
+      const barrier=new Promise<void>(resolve=>{release=resolve}),holds:string[]=[],registers:any[]=[],minted:string[]=[]
+      const context={app:{version:"2.2.5"},location:{directory:"/synthetic/admission"},
+        storage:{memory:()=>[state,(mutate:(draft:typeof state)=>void)=>mutate(state)],store:()=>[{pending:null},()=>{}]},
+        data:{location:{agent:{sync:async()=>{}}}},
+        client:{session:{create:async(input:any)=>{creates++;minted.push(input.id);return {id:input.id,location:input.location}},
+          get:async()=>({id:state.pending!.sessionID,location:{directory:state.pending!.directory}})},
+          rpc:()=>({register:async(input:any)=>{
+            registers.push(input);await barrier
+            if(failure==="unavailable")throw Error("MOCK registration refused")
+            return failure==="wrong-session"?{kind:"planner-registered",sessionID:"ses_other",projectId:id,directory:input.session.directory}:
+              {kind:"planner-registered",sessionID:input.session.id,projectId:id,directory:input.session.directory}
+          }})},keymap:{layer:(factory:()=>any)=>{command=factory().commands[0].run}},
+        ui:{router:{current:()=>({type:"home"}),navigate:()=>{navigations++}}},
+      } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
+      const lifecycle=registerAutomaticClientUI(context,stage=>{holds.push(stage)})
+      await settle(()=>state.pending!==null)
+      const queued=command()
+      assert.equal(navigations,0)
+      release();await lifecycle.initial;await queued
+      assert.deepEqual(holds,[failure==="no-credentials"?"serve-credentials":"planner-registration"])
+      assert.ok(state.pending)
+      assert.equal(registers.length,failure==="no-credentials"?0:1)
+      await assert.rejects(lifecycle.create())
+      assert.equal(creates,2);assert.ok(minted.length>=2)
+      assert.ok(minted.every(mintedID=>mintedID===minted[0]),"held registration retried the exact same chat, never minted another")
+      assert.equal(navigations,0)
+      lifecycle.close()
+    } finally { await env.restore() }
   }
 })
 test("restored UI routes revalidate native identity and current authority without creating sessions",async()=>{
   for(const failure of ["none","identity","authority"]){
-    let release!:()=>void,finished=false,creates=0,stores=0,navigations=0
-    const barrier=new Promise<void>(resolve=>{release=resolve}),holds:string[]=[],admissions:string[]=[]
-    const location={directory:"/synthetic/restored"}
-    const context={app:{version:"2.2.5"},storage:{store:()=>{stores++;throw Error("must not create intent")}},
-      client:{session:{get:async()=>({id:failure==="identity"?"ses_foreign":"ses_restored",location}),
-        create:async()=>{creates++;throw Error("must not create")}},
-        rpc:()=>({admitController:async({sessionID}:any,options:any)=>{
-          admissions.push(sessionID);assert.deepEqual(options.location,location);await barrier
-          if(failure==="authority")throw Error("MOCK revoked authority")
-          return {kind:"governed-planning",role:"controller",sessionID,projectId:id}
-        }})},keymap:{layer:()=>{}},
-      ui:{router:{current:()=>({type:"session",sessionID:"ses_restored"}),navigate:()=>{navigations++}}},
-    } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
-    const lifecycle=registerAutomaticClientUI(context,stage=>{holds.push(stage)})
-    void lifecycle.initial.then(()=>{finished=true})
-    await Promise.resolve();await Promise.resolve()
-    if(failure!=="identity")assert.equal(finished,false)
-    release();await lifecycle.initial
-    assert.equal(creates,0);assert.equal(stores,0);assert.equal(navigations,0)
-    assert.deepEqual(admissions,failure==="identity"?[]:["ses_restored"])
-    assert.deepEqual(holds,failure==="none"?[]:[failure==="identity"?"restored-native-session":"server-admission"])
-    lifecycle.close()
+    const env=await ownServeEnvironment()
+    try{
+      let release!:()=>void,finished=false,creates=0,stores=0,navigations=0
+      const barrier=new Promise<void>(resolve=>{release=resolve}),holds:string[]=[],registers:any[]=[]
+      const location={directory:"/synthetic/restored"}
+      const context={app:{version:"2.2.5"},storage:{store:()=>{stores++;throw Error("must not create intent")}},
+        client:{session:{get:async()=>({id:failure==="identity"?"ses_foreign":"ses_restored",location}),
+          create:async()=>{creates++;throw Error("must not create")}},
+          rpc:()=>({register:async(input:any)=>{
+            registers.push(input);await barrier
+            if(failure==="authority")throw Error("MOCK revoked authority")
+            return {kind:"planner-registered",sessionID:"ses_restored",projectId:id,directory:location.directory}
+          }})},keymap:{layer:()=>{}},
+        ui:{router:{current:()=>({type:"session",sessionID:"ses_restored"}),navigate:()=>{navigations++}}},
+      } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
+      const lifecycle=registerAutomaticClientUI(context,stage=>{holds.push(stage)})
+      void lifecycle.initial.then(()=>{finished=true})
+      await Promise.resolve();await Promise.resolve()
+      if(failure!=="identity")assert.equal(finished,false)
+      release();await lifecycle.initial
+      assert.equal(creates,0);assert.equal(stores,0);assert.equal(navigations,0)
+      assert.deepEqual(registers,failure==="identity"?[]:[{serve:env.serve,session:{id:"ses_restored",directory:location.directory}}])
+      assert.deepEqual(holds,failure==="none"?[]:[failure==="identity"?"restored-session":"planner-registration"])
+      lifecycle.close()
+    } finally { await env.restore() }
   }
 })
-test("New session received during initial admission creates a distinct session after admission completes",async()=>{
-  const state:{pending:null|{sessionID:string;directory:string}}={pending:null}
-  let release!:()=>void,command!:()=>Promise<void>,creates=0,admissions=0
-  const barrier=new Promise<void>(resolve=>{release=resolve}),routes:string[]=[]
-  const location={directory:"/synthetic/early-new"}
-  const context={app:{version:"2.2.5"},location,
-    storage:{memory:()=>[state,(mutate:(draft:typeof state)=>void)=>mutate(state)],store:()=>[{pending:null},()=>{}]},
-    data:{location:{agent:{sync:async()=>{}}}},
-    client:{session:{get:async({sessionID}:any)=>({id:sessionID,location}),create:async(input:any)=>{creates++;return {id:input.id,location}}},
-      rpc:()=>({createController:async({sessionID}:any)=>{creates++;return {kind:"governed-planning",role:"controller",sessionID,projectId:id}},admitController:async({sessionID}:any)=>{
-        if(++admissions===1)await barrier
-        return {kind:"governed-planning",role:"controller",sessionID,projectId:id}
-      }})},keymap:{layer:(factory:()=>any)=>{command=factory().commands[0].run}},
-    ui:{router:{current:()=>({type:"home"}),navigate:(route:any)=>{routes.push(route.sessionID)}}},
-  } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
-  const lifecycle=registerAutomaticClientUI(context,()=>assert.fail("unexpected hold"))
-  while(admissions===0)await Promise.resolve()
-  const requested=command();assert.equal(creates,1);release();await requested
-  assert.equal(creates,2);assert.equal(routes.length,2);assert.notEqual(routes[0],routes[1])
-  lifecycle.close()
+test("New session received during initial registration creates a distinct session after registration completes",async()=>{
+  const env=await ownServeEnvironment()
+  try{
+    const state:{pending:null|{sessionID:string;directory:string}}={pending:null}
+    let release!:()=>void,command!:()=>Promise<void>,creates=0
+    const barrier=new Promise<void>(resolve=>{release=resolve}),routes:string[]=[],registers:string[]=[]
+    const location={directory:"/synthetic/early-new"}
+    const context={app:{version:"2.2.5"},location,
+      storage:{memory:()=>[state,(mutate:(draft:typeof state)=>void)=>mutate(state)],store:()=>[{pending:null},()=>{}]},
+      data:{location:{agent:{sync:async()=>{}}}},
+      client:{session:{get:async({sessionID}:any)=>({id:sessionID,location}),create:async(input:any)=>{creates++;return {id:input.id,location}}},
+        rpc:()=>({register:async(input:any)=>{
+          registers.push(input.session.id)
+          if(registers.length===1)await barrier
+          return {kind:"planner-registered",sessionID:input.session.id,projectId:id,directory:input.session.directory}
+        }})},keymap:{layer:(factory:()=>any)=>{command=factory().commands[0].run}},
+      ui:{router:{current:()=>({type:"home"}),navigate:(route:any)=>{routes.push(route.sessionID)}}},
+    } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
+    const lifecycle=registerAutomaticClientUI(context,()=>assert.fail("unexpected hold"))
+    await settle(()=>registers.length===1)
+    const requested=command()
+    assert.equal(creates,1)
+    release();await lifecycle.initial;await requested
+    assert.equal(creates,2);assert.equal(routes.length,2);assert.notEqual(routes[0],routes[1])
+    assert.deepEqual(registers,[routes[0],routes[1]])
+    lifecycle.close()
+  } finally { await env.restore() }
 })
 test("two UI contexts in one folder create distinct chats without mutating a shared pending slot",async()=>{
-  const durable:{pending:null|{sessionID:string;directory:string}}={pending:null}
-  let creates=0,updates=0
-  const chats=new Set<string>()
-  const holds:string[]=[]
-  // View-local memory survives reload; shared durable storage is read only for legacy refusal.
-  const context=()=>({app:{version:"2.2.5"},location:{directory:"/synthetic/concurrent"},
-    storage:{memory:()=>{const local={pending:null};return [local,(mutate:any)=>mutate(local)]},store:()=>[durable,async(mutate:(draft:typeof durable)=>void)=>{updates++;mutate(durable)}]},
-    data:{location:{agent:{sync:async()=>{}}}},
-    client:{session:{get:async({sessionID}:any)=>({id:sessionID,location:{directory:"/synthetic/concurrent"}})},
-      rpc:()=>({createController:async({sessionID}:any)=>{creates++;chats.add(sessionID);return {kind:"governed-planning",role:"controller",sessionID,projectId:id}},admitController:async({sessionID}:any)=>({kind:"governed-planning",role:"controller",sessionID,projectId:id})})},
-    keymap:{layer:()=>{}},ui:{router:{current:()=>({type:"home"}),navigate:()=>{}}},
-  } as unknown as Parameters<typeof registerAutomaticClientUI>[0])
-  const a=registerAutomaticClientUI(context(),stage=>{holds.push(stage)}),b=registerAutomaticClientUI(context(),stage=>{holds.push(stage)})
-  await Promise.all([a.initial,b.initial])
-  assert.equal(creates,2);assert.equal(chats.size,2);assert.deepEqual(holds,[]);assert.equal(durable.pending,null)
-  assert.equal(updates,0);a.close();b.close()
+  const env=await ownServeEnvironment()
+  try{
+    const durable:{pending:null|{sessionID:string;directory:string}}={pending:null}
+    let creates=0,updates=0
+    const chats=new Set<string>()
+    const holds:string[]=[]
+    // View-local memory survives reload; shared durable storage is read only for legacy refusal.
+    const context=()=>({app:{version:"2.2.5"},location:{directory:"/synthetic/concurrent"},
+      storage:{memory:()=>{const local={pending:null};return [local,(mutate:any)=>mutate(local)]},store:()=>[durable,async(mutate:(draft:typeof durable)=>void)=>{updates++;mutate(durable)}]},
+      data:{location:{agent:{sync:async()=>{}}}},
+      client:{session:{get:async({sessionID}:any)=>({id:sessionID,location:{directory:"/synthetic/concurrent"}}),
+        create:async(input:any)=>({id:input.id,location:{directory:"/synthetic/concurrent"}})},
+        rpc:()=>({register:async(input:any)=>{creates++;chats.add(input.session.id)
+          return {kind:"planner-registered",sessionID:input.session.id,projectId:id,directory:input.session.directory}}})},
+      keymap:{layer:()=>{}},ui:{router:{current:()=>({type:"home"}),navigate:()=>{}}},
+    } as unknown as Parameters<typeof registerAutomaticClientUI>[0])
+    const a=registerAutomaticClientUI(context(),stage=>{holds.push(stage)}),b=registerAutomaticClientUI(context(),stage=>{holds.push(stage)})
+    await Promise.all([a.initial,b.initial])
+    assert.equal(creates,2);assert.equal(chats.size,2);assert.deepEqual(holds,[]);assert.equal(durable.pending,null)
+    assert.equal(updates,0);a.close();b.close()
+  } finally { await env.restore() }
 })
 test("a new view cannot adopt or erase an ambiguous legacy per-folder creation",async()=>{
   const legacy={pending:{sessionID:"ses_legacy",directory:"/synthetic/legacy"}}

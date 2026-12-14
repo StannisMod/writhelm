@@ -4,7 +4,8 @@ import { closedObject, nativeUnavailable } from "./native-runtime-client.js"
 import { exactJSON } from "./strict-json.js"
 import path from "node:path"
 
-type Session=Readonly<{id:string;location:Readonly<{directory:string}>;parentID?:string|null;fork?:unknown;revert?:unknown}>
+type Session=Readonly<{id:string;location:Readonly<{directory:string}>;parentID?:string|null;fork?:unknown;revert?:unknown;
+  permissions?:ReadonlyArray<PermissionRule>}>
 type PermissionRule=Readonly<{action:string;resource:string;effect:"allow"|"ask"|"deny"}>
 type NativeCreation=Readonly<{observe:(sessionID:string)=>Promise<Session|undefined>;create:(sessionID:string,permissions:ReadonlyArray<PermissionRule>)=>Promise<Session>}>
 export const userSessionID=(value:unknown):value is string=>typeof value==="string"&&/^ses_[A-Za-z0-9_-]{1,128}$/.test(value)
@@ -55,6 +56,24 @@ export class NativeSessionCreation {
     return request
   }
   async close(){this.closed=true;await Promise.allSettled(this.pending.values())}
+  /** Observed client-issued creation (H1-PLANNER-REGISTRATION-001): a UI's own create went to
+   * this serve, so the native effect is watched here rather than journaled ahead of time by the
+   * server. The record is written read-only after the fact and only for a chat this serve can
+   * still see was BORN governed — exact id, this directory, no parent/fork/revert, and the
+   * journal-verified pre-start permission set already part of the session. A foreign, moved,
+   * derived or ungoverned chat is never adopted into the journal; failure stays silent because
+   * observation is not authority — actual admission still runs its own custody checks. */
+  async observed(sessionID:string):Promise<void>{
+    if(this.closed||!userSessionID(sessionID))return
+    try{
+      const actual=await this.native.observe(sessionID)
+      if(actual===undefined||actual.id!==sessionID||actual.location.directory!==this.directory||
+        actual.parentID||actual.fork||actual.revert)return
+      if(JSON.stringify(actual.permissions?.slice(-this.permissions.length))!==JSON.stringify(this.permissions))return
+      const original=JSON.stringify({formatVersion:2,sessionID,directory:this.directory,permissions:this.permissions})
+      await this.custody.retain("session-creation",sessionID,original)
+    }catch{/* observational loss never grants or revokes admission */}
+  }
   /** Reconcile retained chats after normal startup. Never replay create or wake a model. Missing
    * outcomes remain recorded; another view cannot claim them merely by opening the same folder. */
   async recover():Promise<readonly Session[]>{

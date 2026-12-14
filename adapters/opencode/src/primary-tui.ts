@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Plugin } from "@opencode/plugin/tui"
+import { Service } from "@opencode/client/service"
 import { createHash } from "node:crypto"
-import { ClientAdmission } from "./primary-rpc.js"
+import { PlannerRegistration } from "./planner-registration.js"
+import { primaryPermissionRules, plannerAgentId } from "./primary-policy.js"
 
 /** Native New session is normally a lazy draft. Persist the ordinary user session before routing
- * to it, so the server's automatic enrollment can run before any prompt. This UI issues no grants,
- * sees no Writhelm secrets and never claims that worker/execution admission is ready. */
+ * to it, then register it as the project's Writhelm planner through the serve-side registration
+ * RPC (H1-PLANNER-REGISTRATION-001): the TUI names its own serve — discovered from the local
+ * service registration that serve itself wrote — and the service control plane re-reads that
+ * serve with the supplied credentials before any binding is written. This UI issues no grants,
+ * sees no Writhelm secret beyond its own serve's endpoint and never claims that worker/execution
+ * admission is ready. */
 export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)=>Promise<void>|void){
   if(!["2.2.5","2.4.2"].includes(ctx.app.version))throw Error("Writhelm test-client UI version is not qualified")
   type Intent={sessionID:string;directory:string}
@@ -14,10 +20,10 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
   let action:ReturnType<typeof ctx.storage.memory<{pending:null|Intent}>>|undefined
   let closed=false,held=false,pending:Promise<void>|undefined,lastStage="location"
   // OpenCode 2.4.2 can serve the first location-scoped request before the location's server
-  // plugin registered its admission RPC (2.2.5 served it synchronously). Retry the identical
+  // plugin registered its registration RPC (2.2.5 served it synchronously). Retry the identical
   // call — same chat ID, no second native effect — until the settled host registers it or the
-  // bounded deadline refuses. Any other error stays a hard admission failure.
-  const settledAdmission=async<T>(call:()=>Promise<T>):Promise<T>=>{
+  // bounded deadline refuses. Any other error stays a hard registration failure.
+  const settledRegistration=async<T>(call:()=>Promise<T>):Promise<T>=>{
     const deadline=Date.now()+30000
     for(;;){
       try{return await call()}
@@ -28,13 +34,29 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
       }
     }
   }
-  const admit=async(sessionID:string,location:{directory:string})=>{
-    lastStage="server-admission"
-    const admitted=await settledAdmission(()=>ctx.client.rpc(ClientAdmission).admitController({sessionID},{location,signal:AbortSignal.timeout(30000)}))
-    if(!admitted||typeof admitted!=="object"||Object.keys(admitted).sort().join(",")!=="kind,projectId,role,sessionID"||
-      (admitted as {kind?:unknown}).kind!=="governed-planning"||(admitted as {role?:unknown}).role!=="controller"||
-      (admitted as {sessionID?:unknown}).sessionID!==sessionID||typeof (admitted as {projectId?:unknown}).projectId!=="string")
-      throw Error("Current governed controller admission is unavailable")
+  /** This TUI's own serve, from the local service registration the serve wrote (the XDG state
+   * home service.json the CLI manages). The SDK's discovery probes the serve before returning it,
+   * so a dead, foreign or unregistered serve is never named; a serve without Basic credentials
+   * cannot be named to the service either — registration holds rather than guessing. */
+  const ownServe=async()=>{
+    lastStage="serve-credentials"
+    const endpoint=await Service.discover({version:ctx.app.version})
+    if(!endpoint||endpoint.auth?.type!=="basic"||typeof endpoint.auth.password!=="string"||
+      endpoint.auth.password.length===0)throw Error("Writhelm own serve credentials are unavailable")
+    return {url:endpoint.url,password:endpoint.auth.password}
+  }
+  const register=async(sessionID:string,location:{directory:string})=>{
+    const serve=await ownServe()
+    lastStage="planner-registration"
+    const registered=await settledRegistration(()=>ctx.client.rpc(PlannerRegistration).register(
+      {serve,session:{id:sessionID,directory:location.directory}},{location,signal:AbortSignal.timeout(30000)}))
+    if(!registered||typeof registered!=="object"||
+      Object.keys(registered).sort().join(",")!=="directory,kind,projectId,sessionID"||
+      (registered as {kind?:unknown}).kind!=="planner-registered"||
+      (registered as {sessionID?:unknown}).sessionID!==sessionID||
+      typeof (registered as {projectId?:unknown}).projectId!=="string"||
+      (registered as {directory?:unknown}).directory!==location.directory)
+      throw Error("Current planner registration is unavailable")
   }
   const create=():Promise<void>=>{
     if(closed)return Promise.reject(Error("Writhelm UI is closed"))
@@ -60,18 +82,24 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
         draft.pending=intent
       })
       if(!intent||intent.directory!==location.directory)throw Error("Pending native creation requires reconciliation in its original location")
-      lastStage="native-session"
-      // Retried RPC uses the same chat ID. Only the server journal can authorize original create;
-      // a retained uncertain request is observed, never turned into a second native effect.
-      const admitted=await settledAdmission(()=>ctx.client.rpc(ClientAdmission).createController({sessionID:intent.sessionID},{location,signal:AbortSignal.timeout(30000)}))
-      if(!admitted||typeof admitted!=="object"||Object.keys(admitted).sort().join(",")!=="kind,projectId,role,sessionID"||
-        (admitted as {sessionID?:unknown}).sessionID!==intent.sessionID||
-        (admitted as {kind?:unknown}).kind!=="governed-planning"||(admitted as {role?:unknown}).role!=="controller"||
-        typeof (admitted as {projectId?:unknown}).projectId!=="string")throw Error("Native creation admission mismatch")
-      const session=await ctx.client.session.get({sessionID:intent.sessionID})
-      if(session.id!==intent.sessionID||session.location.directory!==intent.directory)throw Error("Native session binding mismatch")
+      lastStage="own-session"
+      // The creation goes to this TUI's own serve under the retained chat ID; only the service's
+      // registration can bind the planner afterwards. An uncertain create reply is observed
+      // through that exact ID, never repeated as a second native effect. The chat is born with
+      // the same governed pre-start policy the server-side creation passes: the enrollment gate
+      // refuses a session that started without it, and the agent pins the planner role (never
+      // rights) so the control plane observes a genuine primary chat.
+      let session:Awaited<ReturnType<typeof ctx.client.session.create>>|undefined
+      try{session=await ctx.client.session.create({id:intent.sessionID,location,
+        permissions:primaryPermissionRules,agent:plannerAgentId})}
+      catch(error){
+        try{session=await ctx.client.session.get({sessionID:intent.sessionID})}
+        catch{throw error}
+      }
+      if(!session||session.id!==intent.sessionID||session.location?.directory!==intent.directory)
+        throw Error("Native session binding mismatch")
       if(closed)return
-      await admit(intent.sessionID,location)
+      await register(intent.sessionID,location)
       if(closed)return
       lastStage="intent-confirmation"
       update(draft=>{
@@ -89,7 +117,7 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
   }
   ctx.keymap.layer(()=>({mode:"global",priority:100,commands:[{id:"session.new",title:"New session",group:"Session",
     bind:"<leader>n",palette:true,slash:{name:"new"},run:async()=>{
-      // A service-connect witness can precede completion of initial UI admission. An ordinary
+      // A service-connect witness can precede completion of initial UI registration. An ordinary
       // New session received then is a NEW intent, not a retry of initial creation.
       await initial
       if(!closed&&!held)await run()
@@ -98,10 +126,10 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
   const initial=route.type==="home"?run():(async()=>{
     if(route.type!=="session")return
     try{
-      lastStage="restored-native-session"
+      lastStage="restored-session"
       const session=await ctx.client.session.get({sessionID:route.sessionID})
       if(session.id!==route.sessionID||typeof session.location?.directory!=="string")throw Error("Restored native session mismatch")
-      await admit(session.id,session.location)
+      await register(session.id,session.location)
     }catch{held=true;if(!closed)await hold(lastStage)}
   })()
   return {create,initial,close(){closed=true}}

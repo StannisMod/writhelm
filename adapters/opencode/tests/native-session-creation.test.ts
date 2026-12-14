@@ -12,7 +12,7 @@ async function fixture(){
   const area=await fs.mkdtemp(path.join(base,"chat-creation-")),directory=path.join(area,"work")
   await fs.mkdir(directory)
   const root=path.join(area,"creations"),custody=new LinuxNativeCustody(root,[directory])
-  const sessions=new Map<string,{id:string;location:{directory:string}}>()
+  const sessions=new Map<string,{id:string;location:{directory:string};parentID?:string;permissions?:ReadonlyArray<{action:string;resource:string;effect:"allow"|"ask"|"deny"}>}>()
   let creates=0,lost=false
   const rules=Object.freeze([Object.freeze({action:"shell",resource:"*",effect:"deny" as const})])
   const native={observe:async(id:string)=>sessions.get(id),create:async(id:string,permissions:ReadonlyArray<unknown>)=>{
@@ -96,4 +96,34 @@ test("independent creators cannot invoke native create twice for the same retain
   await assert.rejects(b.create("ses_race"));assert.equal(f.creates(),0)
   release();await original
   assert.equal((await b.create("ses_race")).id,"ses_race");assert.equal(f.creates(),1)
+})
+test("observed client-issued creations journal the watched governed birth read-only",async()=>{
+  // H1-PLANNER-REGISTRATION-001: a UI's own create reaches this serve already born, so the
+  // journal records it after the fact. Only an exact governed chat of this directory is
+  // adopted; foreign, ungoverned, derived and transport-failed observations never write.
+  const f=await fixture()
+  f.sessions.set("ses_governed",{id:"ses_governed",location:{directory:f.directory},
+    permissions:[{action:"shell",resource:"*",effect:"deny"}]})
+  await f.creation.observed("ses_governed")
+  assert.deepEqual(JSON.parse((await f.custody.read("session-creation","ses_governed"))!),
+    {formatVersion:2,sessionID:"ses_governed",directory:f.directory,permissions:f.rules})
+  assert.equal(f.creates(),0) // read-only observation never issues a native create
+  await f.creation.observed("ses_governed") // idempotent for the exact chat
+  assert.equal((await f.custody.scan("session-creation")).length,1)
+  const refused:[string,{id:string;location:{directory:string};parentID?:string;permissions?:ReadonlyArray<{action:string;resource:string;effect:"allow"|"ask"|"deny"}>}][]=[
+    ["foreign directory",{id:"ses_foreign",location:{directory:f.directory+"-other"},
+      permissions:[{action:"shell",resource:"*",effect:"deny"}]}],
+    ["ungoverned birth",{id:"ses_ungoverned",location:{directory:f.directory},permissions:[]}],
+    ["derived chat",{id:"ses_child",location:{directory:f.directory},parentID:"ses_parent",
+      permissions:[{action:"shell",resource:"*",effect:"deny"}]}]]
+  for(const [name,session] of refused){
+    f.sessions.set(session.id,session)
+    await f.creation.observed(session.id)
+    assert.equal(await f.custody.read("session-creation",session.id),undefined,name)
+  }
+  const unavailable=new NativeSessionCreation(f.custody,f.directory,
+    {...f.native,observe:async()=>{throw Error("MOCK transport failure, not not-found")}},f.rules)
+  await unavailable.observed("ses_transport") // observation loss is silent, never authority
+  assert.equal(await f.custody.read("session-creation","ses_transport"),undefined)
+  assert.equal((await f.custody.scan("session-creation")).length,1)
 })

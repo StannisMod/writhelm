@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises"
 import { randomUUID, createHash } from "node:crypto"
 import { Schema } from "effect"
 import type { Plugin } from "@opencode/plugin/gui"
-import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerSession, PlannerSessionInputs, NATIVE_SERVER_ID, Inputs, reply, Fault, requireThat, type Session, type Reply, type Input } from "./contracts.js"
+import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerSession, PlannerSessionInputs, PlannerRegistrationIpc, PlannerRegistrationInput, NATIVE_SERVER_ID, Inputs, reply, Fault, requireThat, type Session, type Reply, type Input } from "./contracts.js"
 import { Controller } from "./controller.js"
 import { openProtected } from "./protected.js"
 import { prepareSetup, PublicSetupRunner, type JavaRuntime } from "./helper.js"
@@ -24,6 +24,7 @@ import {PlannerIncidents} from "./planner-incidents.js"
 import {exactLink} from "./link.js"
 import {ImportPresentation,ImportInputs} from "./contracts.js"
 import {ClientAdmission} from "./primary-rpc.js"
+import {PlannerRegistration} from "./planner-registration.js"
 import {closedObject} from "./native-runtime-client.js"
 import {governedEnrollmentDirectories} from "./governed-directories.js"
 
@@ -310,6 +311,59 @@ export const main: Plugin.MainSetup = async ctx => {
       // every new session is the planner.
       const created=await createGoverned(i.session.directory,c.window)
       return reply("OK",{pageJSON:contextJSON({kind:"planner-landing",sessionID:created.sessionID,directory:created.directory})})
+    }),
+  })
+  /** This app's own serve (the desktop sidecar) as the registration target: the endpoint the
+   * windows use, with its Basic password read out of the authorization header the SDK documents
+   * as already carrying it (ServerEndpoint.password is undefined for the app's own server). The
+   * password never crosses to a window: the main process fills it into the registration RPC here,
+   * and only the service's own re-read of the serve with these credentials can bind a planner. */
+  const sidecarRegistrationServe=()=>{
+    const endpoint=ctx.serverEndpoints.get("sidecar")
+    if(!endpoint)return undefined
+    let password=endpoint.password
+    if(password===undefined){
+      const authorization=endpoint.headers["authorization"]??endpoint.headers["Authorization"]
+      if(typeof authorization==="string"){
+        const basic=/^Basic +([A-Za-z0-9+/=]+)$/.exec(authorization)
+        if(basic){
+          const decoded=Buffer.from(basic[1],"base64").toString("utf8"),separator=decoded.indexOf(":")
+          if(separator>=0)password=decoded.slice(separator+1)
+        }
+      }
+    }
+    return typeof password==="string"&&password.length>0?{url:endpoint.url,password}:undefined
+  }
+  ctx.provide(PlannerRegistrationIpc,{
+    register:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(PlannerRegistrationInput)(i)
+      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
+      const serve=sidecarRegistrationServe()
+      if(!serve)return reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-registration-unavailable",
+        reason:"no-sidecar-serve-credentials"})})
+      // OpenCode 2.4.2 can serve the first location-scoped request before the location's server
+      // plugin registered its registration RPC; retry the identical call until the settled host
+      // registers it or the bounded deadline refuses. Any other error stays a hard registration
+      // failure — the service's own serve re-read is the only thing that can write a binding.
+      const deadline=Date.now()+30000
+      let registered:ReturnType<typeof closedObject>
+      for(;;){
+        try{
+          registered=closedObject(await ctx.client.rpc(PlannerRegistration).register(
+            {serve,session:{id:i.session.id,directory:i.session.directory}},
+            {location:{directory:i.session.directory},signal:AbortSignal.timeout(30000)}),
+            ["kind","sessionID","projectId","directory"])
+          break
+        }catch(error){
+          if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
+          await new Promise(resolve=>setTimeout(resolve,250))
+        }
+      }
+      requireThat(registered.kind==="planner-registered"&&registered.sessionID===i.session.id&&
+        typeof registered.projectId==="string"&&registered.projectId.length>0&&
+        registered.directory===i.session.directory,"UNAVAILABLE")
+      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-registered",sessionID:registered.sessionID,
+        projectId:registered.projectId,directory:registered.directory})})
     }),
   })
   const drafts=async(input:Input<"open">,caller:Parameters<Controller["dispatch"]>[2],writing=false)=>{

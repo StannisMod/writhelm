@@ -132,6 +132,17 @@ export const PlannerSession=Ipc.define({id:"writhelm-opencode.planner-session",m
   nativeServer:{input:PlannerSessionInputs.nativeServer,output:Reply},
   landing:{input:PlannerSessionInputs.landing,output:Reply},
 }})
+/** Desktop human-interface planner registration (H1-PLANNER-REGISTRATION-001). The window names
+ * only the primary session it wants registered — never a serve URL, credential, folder or grant:
+ * the main process fills this app's own serve's endpoint and password itself, and the serve-side
+ * registration RPC plus the service control plane independently re-read that serve (session
+ * exists, agent primary, directory matches) before any binding is written. Registration is only
+ * reachable through this interface path; no writhelm_* tool can invoke it. */
+export const PlannerRegistrationInput=closed(Schema.Struct({session:Schema.Struct({
+  id:text(132),directory:text(4096)})}))
+export const PlannerRegistrationIpc=Ipc.define({id:"writhelm-opencode.planner-registration",methods:{
+  register:{input:PlannerRegistrationInput,output:Reply},
+}})
 export type Input<K extends keyof typeof Inputs> = (typeof Inputs)[K]["Type"]
 export const reply = (code: Code = "OK", fields: Partial<Reply> = {}): Reply => ({ ok: code === "OK", code, handle: "", bundleJSON: "", pageJSON: "", resultJSON: "", pending: false, ...fields })
 export class Fault extends Error { constructor(readonly code: Code) { super(code) } }

@@ -2,7 +2,7 @@
 import { Command, LinkHandler, Panel, Plugin, Server, Store, type PanelTab } from "@opencode/plugin/gui"
 import { Schema } from "effect"
 import { createEffect, createSignal, onCleanup } from "solid-js"
-import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerSession, NATIVE_SERVER_ID, type Session } from "./contracts.js"
+import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerSession, PlannerRegistrationIpc, NATIVE_SERVER_ID, type Session } from "./contracts.js"
 import { ownerOrderPanel } from "./owner-order-panel.js"
 import { nativePanel } from "./panel.js"
 import { workPanel } from "./work-panel.js"
@@ -310,6 +310,79 @@ export default Plugin.define({ main, stores:{
     }
     void poll()
     onCleanup(()=>{closed=true})
+  })
+  // Human planner registration on the user's own serve (H1-PLANNER-REGISTRATION-001): the slash
+  // command and the new-chat offer name only the current chat's session id and directory. The
+  // main boundary fills this app's own serve credentials itself and the service re-reads that
+  // serve before any binding is written, so no window input can name a URL, a credential or
+  // another serve's session. One invocation is one registration intent; a failure never leaves
+  // partial state to retry silently.
+  const plannerRegistrationError=(error:unknown)=>{
+    const detail=String((error as {message?:unknown})?.message??"")
+    ctx.toast.show({variant:"error",title:"Регистрация не выполнена",
+      description:detail.includes("no-sidecar-serve-credentials")?
+        "Учётные данные собственного serve приложения недоступны; регистрация невозможна.":
+        "Регистрация не выполнена ("+(detail.split(":")[0]||"UNAVAILABLE")+"). Повторять регистрацию не нужно."})
+  }
+  let plannerRegisterPending=false
+  const registerPlanner=async(session:{id:string;directory:string})=>{
+    if(plannerRegisterPending)return
+    plannerRegisterPending=true
+    try{
+      const result=await ctx.main(PlannerRegistrationIpc).register({session})
+      if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
+      const view=JSON.parse(result.pageJSON)
+      if(view?.kind!=="planner-registered"||typeof view.projectId!=="string")throw Error("UNAVAILABLE")
+      ctx.toast.show({variant:"success",title:"Сессия зарегистрирована как планировщик Writhelm",
+        description:"Проект "+view.projectId.slice(0,8)+". Дальнейшая работа — в чате."})
+    }catch(error){plannerRegistrationError(error)}finally{plannerRegisterPending=false}
+  }
+  ctx.add(Command,()=>{const session=ctx.sessions.current()
+    return {id:"planner-register",title:"Зарегистрировать как планировщика Writhelm",
+      slash:{name:"writhelm_register"},
+      // The main registration boundary names only the app's own serve, so the command acts on a
+      // chat of that serve; a chat on any other serve stays honestly unavailable here.
+      enabled:!!session&&session.server.id==="sidecar"&&!session.pending,
+      run:()=>{const current=ctx.sessions.current()
+        if(!current||current.server.id!=="sidecar"||current.pending)return
+        void registerPlanner({id:current.id,directory:current.directory})}}})
+  // A NEW chat created while this window runs is offered registration once, as the owner required:
+  // the offer is a real notification with a choice (the SDK toast carries action buttons), shown
+  // only while the installation context is known (the nativeServer boundary answered), at most
+  // once per session key (bounded set, the landing pattern), and only for chats on the app's own
+  // serve. Restored tabs predate this window's start and are not offered — the palette/slash
+  // command remains their honest path. A chat whose freshness cannot be read is never offered.
+  const registrationOffered=new Set<string>(),registrationBaseline=Date.now()
+  createEffect(()=>{
+    if(!nativeServe())return
+    let closed=false,busy=false
+    const scan=async()=>{
+      if(closed||busy)return
+      busy=true
+      try{
+        for(const session of ctx.sessions.list()){
+          if(session.pending||session.server.id!=="sidecar")continue
+          const directory=session.location?.directory
+          if(typeof directory!=="string")continue
+          if(registrationOffered.size>=128)registrationOffered.clear()
+          if(registrationOffered.has(session.key))continue
+          registrationOffered.add(session.key)
+          const created=await ctx.servers.get("sidecar")?.client.session.get({sessionID:session.id})
+          if(closed||!ctx.sessions.list().some(s=>s.key===session.key))continue
+          if(typeof created?.time.created!=="number"||created.time.created<registrationBaseline)continue
+          const folder=directory.split("/").filter(Boolean).pop()??directory
+          ctx.toast.show({variant:"default",duration:60000,
+            title:"Зарегистрировать как планировщика Writhelm?",
+            description:"Новый чат ("+folder+") можно сделать планировщиком Writhelm; проект будет зарегистрирован при необходимости.",
+            actions:[{label:"Зарегистрировать",run:()=>{void registerPlanner({id:session.id,directory})}},
+              {label:"Не сейчас",run:()=>{}}]})
+        }
+      }catch{/* An unavailable offer never blocks the chat; the command remains the honest path. */}
+      finally{busy=false}
+    }
+    void scan()
+    const timer=setInterval(()=>void scan(),2500)
+    onCleanup(()=>{closed=true;clearInterval(timer)})
   })
   ctx.add(LinkHandler, { priority: 50, match: link => ownsReviewReference(link.href), exists: link => !!exactLink(link.href) && !!link.session && link.session.key === ctx.sessions.current()?.key, open: link => {
     const target = exactLink(link.href), session = link.session

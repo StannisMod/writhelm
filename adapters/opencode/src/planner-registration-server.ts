@@ -95,19 +95,32 @@ export async function registerPlannerSession(root:string,serveDirectory:string,i
   const controller=new AbortController()
   const timer=setTimeout(()=>controller.abort(),registerCallTimeoutMillis)
   try{
-    const response=await fetch(`${cfg.serviceOrigin}/internal/register/v1`,{
+    // The service's stateful admission lane is serial: a registration arriving while enrollment
+    // traffic holds the lane is refused 429 without the endpoint ever running. Registration is
+    // idempotent for the exact session, so a bounded backoff retry is the honest path; the call
+    // timer above bounds the whole loop, and a refusal that survives the budget stays a refusal.
+    const retryDeadline=Date.now()+12000
+    const post=()=>fetch(`${cfg.serviceOrigin}/internal/register/v1`,{
       method:"POST",
       headers:{"Content-Type":"application/json","X-Writhelm-Register-Proof":cfg.enrollmentProof},
       body:JSON.stringify({formatVersion:1,serve:call.serve,session:call.session}),
       signal:controller.signal})
-    const body=await response.text()
+    let response=await post(),body=await response.text()
+    for(let attempt=0;response.status===429&&Date.now()<retryDeadline;attempt++){
+      await new Promise(resolve=>setTimeout(resolve,Math.min(250*2**attempt,2000)))
+      response=await post();body=await response.text()
+    }
     if(body.length>65536)throw refused("сервис Writhelm недоступен")
     if(response.status!==200)throw serviceMessage(response.status,body)
     let reply:Record<string,any>
-    try{reply=closedObject(JSON.parse(body),["kind","sessionID","projectId","directory"])}
+    // The service replies in its closed JSON convention: formatVersion plus the registration
+    // fields. Accepting exactly that shape (and nothing else) keeps the parse honest against
+    // both malformed bodies and reply-shape drift.
+    try{reply=closedObject(JSON.parse(body),["formatVersion","kind","sessionID","projectId","directory"])}
     catch{throw refused("некорректный ответ сервиса")}
-    if(reply.kind!=="planner-registered"||typeof reply.sessionID!=="string"||
-      typeof reply.projectId!=="string"||typeof reply.directory!=="string")throw refused("некорректный ответ сервиса")
+    if(reply.formatVersion!==1||reply.kind!=="planner-registered"||reply.sessionID!==call.session.id||
+      typeof reply.projectId!=="string"||typeof reply.directory!=="string"||reply.directory!==call.session.directory)
+      throw refused("некорректный ответ сервиса")
     return {kind:"planner-registered",sessionID:reply.sessionID,projectId:reply.projectId,directory:reply.directory}
   }catch(error){
     if(error instanceof PlannerRegistrationRefusal)throw error

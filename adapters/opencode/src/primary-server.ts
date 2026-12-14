@@ -323,6 +323,11 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
       if(info&&info.mode==="primary"&&typeof info.system==="string"&&info.system.length)plannerAgent=plannerAgentId
     }))
   }catch{/* agent config absent: create without agent, hook still delivers the role */}
+  // Client-issued creations (the UI's own session.create, H1-PLANNER-REGISTRATION-001) have no
+  // server-side reconcile; the journal below is constructed before the governor can activate a
+  // binding, and observed() writes the watched governed birth read-only — it never adopts a
+  // foreign or ungoverned chat, and its loss never blocks admission.
+  let creation:NativeSessionCreation|undefined
   const governor=await registerAutomaticPrimaryGovernor(ctx,bootstrap,enrollment,async binding=>{
     // Diagnostics are not authority or immutable recovery intent. Keep one bounded cursor per
     // session OUTSIDE bootstrap inventory, and never make progress logging a condition of admission.
@@ -337,6 +342,12 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
         else await diagnostics.replace("activation",binding.sessionID,createHash("sha256").update(old).digest("hex"),raw)
       }catch{/* diagnostic loss neither grants nor revokes canonical/runtime authority */}
     }
+    // Client-issued creations (the UI's own session.create, H1-PLANNER-REGISTRATION-001) have no
+    // server-side reconcile; journal the watched governed birth before activation runs, so the
+    // exact original intent stays observable exactly like the server-issued path. Observation is
+    // read-only and self-filtering: it never adopts a foreign or ungoverned chat, and its loss
+    // never blocks admission.
+    await creation?.observed(binding.sessionID)
     await stage("activation-requested")
     const selected=await enrollment.activateSession(binding)
     await stage("activation-issued")
@@ -436,7 +447,7 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
     const admissionDiagnostics=new LinuxNativeCustody(path.join(root,"diagnostics"),[ctx.location.directory])
     let admissionDiagnosticsReady=false
     try{await admissionDiagnostics.initialize();admissionDiagnosticsReady=true}catch{/* not authority */}
-    const creation=new NativeSessionCreation(new LinuxNativeCustody(path.join(root,"session-creations"),[ctx.location.directory]),ctx.location.directory,{
+    creation=new NativeSessionCreation(new LinuxNativeCustody(path.join(root,"session-creations"),[ctx.location.directory]),ctx.location.directory,{
       observe:async sessionID=>{
         // Use the generated HTTP error contract here. The in-process domain throws a different
         // Session.NotFoundError; treating arbitrary exceptions as absence would be unsafe.
@@ -447,7 +458,7 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
         // the journal-verified create-time policy; the agent adds role/pinning, never rights.
         ...(plannerAgent?{agent:plannerAgent}:{})}),
     },primaryPermissionRules)
-    await creation.initialize()
+    await creation!.initialize()
     const sessionInput=(input:unknown)=>{
       if(!input||typeof input!=="object"||Object.keys(input).join(",")!=="sessionID")nativeUnavailable()
       const sessionID=(input as {sessionID:unknown}).sessionID
@@ -470,15 +481,15 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
       admitController:async(input:unknown)=>admit(sessionInput(input)),
       createController:async(input:unknown)=>{
         const sessionID=sessionInput(input)
-        await creation.create(sessionID)
+        await creation!.create(sessionID)
         return admit(sessionID)
       },
     })
     // A native session may have been created before the original UI saw its reply/event. Restore
     // only exact retained chat requests, never arbitrary native history or a last-used directory.
-    const recovering=creation.recover().then(sessions=>Promise.allSettled(sessions.map(session=>governor.ensure(session.id))))
+    const recovering=creation!.recover().then(sessions=>Promise.allSettled(sessions.map(session=>governor.ensure(session.id))))
     void recovering.catch(()=>{/* actual admission remains guarded by exact native/current checks */})
-    return async()=>{await admission.dispose();await creation.close();await recovering.catch(()=>{});await governor.close();await closeWorkerTools();await workerLocations.close();tools.close();
+    return async()=>{await admission.dispose();await creation!.close();await recovering.catch(()=>{});await governor.close();await closeWorkerTools();await workerLocations.close();tools.close();
       for(const registration of domainTransforms.reverse())await registration.dispose().catch(()=>{})}
   }catch(error){await governor.close();await closeWorkerTools();await workerLocations.close();tools.close();
     for(const registration of domainTransforms.reverse())await registration.dispose().catch(()=>{});throw error}
