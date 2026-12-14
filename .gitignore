@@ -311,3 +311,7 @@
 !/backend/server/src/test/kotlin/dev/writhelm/core/importing/ImportModelTest.kt
 !/backend/server/src/test/kotlin/dev/writhelm/core/importing/ImportSourceAccessTest.kt
 !/backend/server/src/test/kotlin/dev/writhelm/core/work/TaskStagesTest.kt
+
+# H1-OWNER-GATE-LATENCY-001 desktop-entry product fixes: shared governed reader and satellite fence source.
+!/adapters/opencode/src/governed-directories.ts
+!/adapters/opencode/src/satellite-fence.ts

@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { Controller, type HostBoundary } from "./controller.js"
 import { LinuxProtectedFiles } from "./protected.js"
-import { requireThat, type Session } from "./contracts.js"
+import { requireThat, NATIVE_SERVER_ID, type Session } from "./contracts.js"
 import { closedObject, uuidPattern } from "./native-runtime-client.js"
 import { contextJSON } from "./native-context-codec.js"
 import {LinuxNativeCustody} from "./native-runtime-custody.js"
@@ -30,7 +30,11 @@ export class AutomaticApprovalClients {
   async ifEnrolled(session:Session,window:number){
     requireThat(!this.closed&&path.isAbsolute(this.root),"UNAVAILABLE")
     await this.host.verify(session,window)
-    requireThat(session.server==="sidecar"&&session.key===`${session.server}\n${session.id}`&&
+    // Governed planner chats live on the plugin's contributed native serve; the app's own
+    // sidecar hosts the ordinary chats. Both are verified against their real serve by the
+    // host boundary; the deeper binding checks below refuse anything not admitted.
+    requireThat((session.server==="sidecar"||session.server===NATIVE_SERVER_ID)&&
+      session.key===`${session.server}\n${session.id}`&&
       /^ses_[A-Za-z0-9_-]{1,240}$/.test(session.id),"FORBIDDEN")
     const directory=approvalClientDirectory(this.root,session.id)
     for(const name of ["binding.json","profile.json"]){
@@ -42,7 +46,8 @@ export class AutomaticApprovalClients {
   async get(session:Session,window:number):Promise<{controller:Controller;storeId:string;projectId:string;controllerId:string}>{
     requireThat(!this.closed && path.isAbsolute(this.root) && /^ses_[A-Za-z0-9_-]{1,240}$/.test(session.id),"UNAVAILABLE")
     await this.host.verify(session,window)
-    requireThat(session.server==="sidecar" && session.key===`${session.server}\n${session.id}`,"FORBIDDEN")
+    requireThat((session.server==="sidecar"||session.server===NATIVE_SERVER_ID) &&
+      session.key===`${session.server}\n${session.id}`,"FORBIDDEN")
     // Recheck the protected binding/profile on every call, not just first activation.
     const files=await LinuxProtectedFiles.open(approvalClientDirectory(this.root,session.id),await this.forbidden(session))
     let handedOff=false

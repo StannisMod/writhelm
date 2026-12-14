@@ -2,7 +2,7 @@
 import { Command, LinkHandler, Panel, Plugin, Server, Store, type PanelTab } from "@opencode/plugin/gui"
 import { Schema } from "effect"
 import { createEffect, createSignal, onCleanup } from "solid-js"
-import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerSession, type Session } from "./contracts.js"
+import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerSession, NATIVE_SERVER_ID, type Session } from "./contracts.js"
 import { ownerOrderPanel } from "./owner-order-panel.js"
 import { nativePanel } from "./panel.js"
 import { workPanel } from "./work-panel.js"
@@ -226,6 +226,45 @@ export default Plugin.define({ main, stores:{
   ctx.add(Server,()=>{const endpoint=nativeServe()
     return {ready:true,entries:endpoint?[{id:"native",name:"Writhelm",state:"ready" as const,
       http:{url:endpoint.url,password:endpoint.password}}]:[]}})
+  const plannerEntryError=(error:unknown)=>{
+    const detail=String((error as {message?:unknown})?.message??"")
+    ctx.toast.show({variant:"error",title:"Сессия планировщика не создана",
+      description:detail.includes("no-enrolled-governed-project")?
+        "В этой установке ещё нет завершённого enrolled governed-проекта Writhelm.":
+        detail.includes("open-the-governed-project")?
+        "Несколько governed-проектов: откройте чат нужного проекта и повторите команду.":
+        "Управляемый вход недоступен ("+(detail.split(":")[0]||"UNAVAILABLE")+"). Повторять создание не нужно."})
+  }
+  // Desktop ordinary entry (incident 2026-12-14): the TUI creates the planner chat at launch and
+  // overrides its new-session command; the desktop app's own command is not overridable, so the
+  // window itself must land in the planner. One automatic creation per window: when the
+  // contributed native serve is known and no planner tab is open, create the governed chat for
+  // the app's open projects (they only order the enrolled governed candidates) and focus it.
+  let autoEntryStarted=false
+  createEffect(()=>{
+    if(autoEntryStarted||!nativeServe())return
+    autoEntryStarted=true
+    void (async()=>{
+      try{
+        const mounted=Date.now()+15000
+        while(!ctx.layout.ready()&&Date.now()<mounted)await new Promise(resolve=>setTimeout(resolve,250))
+        if(ctx.tabs.list().some(tab=>tab.session&&tab.session.server.id===NATIVE_SERVER_ID))return
+        let prefer:string[]=[]
+        try{
+          const projects=await ctx.servers.get("sidecar")?.client.project.list()
+          if(projects)prefer=[...new Set(projects.map(project=>project.canonical))].slice(0,8)
+        }catch{/* no readable open projects: the main boundary's single-governed fallback applies */}
+        const result=await ctx.main(PlannerSession).create({directories:prefer})
+        if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
+        const view=JSON.parse(result.pageJSON)
+        if(typeof view.sessionID!=="string")throw Error("UNAVAILABLE")
+        const listed=Date.now()+10000
+        while(!ctx.servers.list().includes(NATIVE_SERVER_ID)&&Date.now()<listed)
+          await new Promise(resolve=>setTimeout(resolve,250))
+        ctx.tabs.open({server:NATIVE_SERVER_ID,id:view.sessionID},{focus:true})
+      }catch(error){plannerEntryError(error)}
+    })()
+  })
   let plannerSessionPending=false
   ctx.add(Command,()=>({id:"planner-session",title:"Новая сессия планировщика · Writhelm",
     run:async()=>{
@@ -239,17 +278,39 @@ export default Plugin.define({ main, stores:{
         if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
         const view=JSON.parse(result.pageJSON)
         if(typeof view.sessionID!=="string")throw Error("UNAVAILABLE")
-        ctx.tabs.open({server:`${ctx.id}:native`,id:view.sessionID},{focus:true})
-      }catch(error){
-        const detail=String((error as {message?:unknown})?.message??"")
-        ctx.toast.show({variant:"error",title:"Сессия планировщика не создана",
-          description:detail.includes("no-enrolled-governed-project")?
-            "В этой установке ещё нет завершённого enrolled governed-проекта Writhelm.":
-            detail.includes("open-the-governed-project")?
-            "Несколько governed-проектов: откройте чат нужного проекта и повторите команду.":
-            "Управляемый вход недоступен ("+(detail.split(":")[0]||"UNAVAILABLE")+"). Повторять создание не нужно."})
-      }finally{plannerSessionPending=false}
+        ctx.tabs.open({server:NATIVE_SERVER_ID,id:view.sessionID},{focus:true})
+      }catch(error){plannerEntryError(error)}finally{plannerSessionPending=false}
     }}))
+  // Every landing in an ordinary chat inside an enrolled governed project moves the window to
+  // that project's planner chat: the desktop app's own new-session command cannot create planner
+  // chats, so this is the desktop equivalent of the TUI, where every new session is the planner.
+  // Admitted planner chats and chats outside the governed set never trigger it; a satellite
+  // fence holds the ordinary chat itself to planner guidance meanwhile.
+  const landingDone=new Set<string>()
+  createEffect(()=>{
+    const current=ctx.sessions.current()
+    if(!current||current.pending)return
+    if(current.server.id!=="sidecar"&&current.server.id!==NATIVE_SERVER_ID)return
+    if(landingDone.has(current.key))return
+    let closed=false
+    const poll=async()=>{
+      if(closed||ctx.sessions.current()?.key!==current.key)return
+      if(landingDone.size>=128)landingDone.clear()
+      landingDone.add(current.key)
+      try{
+        const session:Session={key:current.key,id:current.id,server:current.server.id,
+          directory:current.directory,projectRoot:current.project?.worktree??current.directory}
+        const result=await ctx.main(PlannerSession).landing({session})
+        if(closed||ctx.sessions.current()?.key!==current.key)return
+        if(!result.ok||!result.pageJSON)return
+        const view=JSON.parse(result.pageJSON)
+        if(view.kind!=="planner-landing"||typeof view.sessionID!=="string")return
+        ctx.tabs.open({server:NATIVE_SERVER_ID,id:view.sessionID},{focus:true})
+      }catch{/* landing delivery failure keeps the palette command available; never a second effect */}
+    }
+    void poll()
+    onCleanup(()=>{closed=true})
+  })
   ctx.add(LinkHandler, { priority: 50, match: link => ownsReviewReference(link.href), exists: link => !!exactLink(link.href) && !!link.session && link.session.key === ctx.sessions.current()?.key, open: link => {
     const target = exactLink(link.href), session = link.session
     if (!target || !session || session.key !== ctx.sessions.current()?.key) {

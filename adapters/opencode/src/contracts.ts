@@ -104,20 +104,33 @@ export const OwnerOrderPresentation=Ipc.define({id:"writhelm-opencode.owner-orde
   view:{input:OwnerOrderInputs.view,output:Reply},
   select:{input:OwnerOrderInputs.select,output:Reply},
 }})
+/** The app's ServerRef.id of this plugin's contributed native server entry (the GUI bundle
+ * registers Server entry id "native"; the host keys plugin servers `${plugin}:${id}`, and this
+ * package's name is writhelm-opencode). Governed planner chats live on that serve, so desktop
+ * IPC session checks accept exactly it or the app's own "sidecar" — nothing else. */
+export const NATIVE_SERVER_ID="writhelm-opencode:native"
 /** Desktop governed-planner entry. The window only passes its current view's preferred
  * directories; native-main intersects them with the enrollment-custody governed set and performs
  * the one original governed creation. No window input can name a session id, grant, folder
  * outside the governed set or a second native effect. nativeServer takes no input at all: it
  * surfaces the installation's own registered native serve for the app's server list, because
  * governed chats must live on the serve the service's enrollment actually observes (the
- * desktop app's own managed serve is a satellite and cannot host them). */
+ * desktop app's own managed serve is a satellite and cannot host them). landing reports where
+ * the user landed: an admitted planner chat (custody binding for its exact id) and a chat
+ * outside the governed set are reported as-is, never replaced; an ordinary chat inside an
+ * enrolled governed project is replaced by the one governed creation for that exact directory —
+ * the desktop equivalent of the TUI, where every new session is the planner. The reported
+ * session is verified before any decision, and the creation target always comes from the
+ * verified directory intersected with the governed set. */
 export const PlannerSessionInputs={
   create:closed(Schema.Struct({directories:Schema.Array(text(4096)).check(Schema.isMaxLength(8))})),
   nativeServer:closed(Schema.Struct({})),
+  landing:closed(Schema.Struct({session:Session})),
 }
 export const PlannerSession=Ipc.define({id:"writhelm-opencode.planner-session",methods:{
   create:{input:PlannerSessionInputs.create,output:Reply},
   nativeServer:{input:PlannerSessionInputs.nativeServer,output:Reply},
+  landing:{input:PlannerSessionInputs.landing,output:Reply},
 }})
 export type Input<K extends keyof typeof Inputs> = (typeof Inputs)[K]["Type"]
 export const reply = (code: Code = "OK", fields: Partial<Reply> = {}): Reply => ({ ok: code === "OK", code, handle: "", bundleJSON: "", pageJSON: "", resultJSON: "", pending: false, ...fields })

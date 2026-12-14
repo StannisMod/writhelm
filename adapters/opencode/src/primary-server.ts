@@ -11,6 +11,7 @@ import { NativeRuntimeClient, closedObject, nativeUnavailable, uuidPattern } fro
 import { createNativeCredentialRegistry } from "./native-host-identity.js"
 import {startUnassignedWorkerHost} from "./native-worker-host.js"
 import { registerPrimaryGovernor, registerAutomaticPrimaryGovernor, type AutomaticSessionRuntime } from "./native-primary.js"
+import { registerSatelliteGovernedFence } from "./satellite-fence.js"
 import { startProtectedNativeRuntime, nativeRuntimeReference, nativeRuntimeForSession, NativeSessionToolRouter, loadCandidateDeliveryBootstrap, resultSubmissionPreflight,type NativeContextRuntime } from "./native-runtime.js"
 import { NativeInitialAdapter } from "./native-initial.js"
 import {ProtectedNativeBridge} from "./native-bridge.js"
@@ -82,7 +83,14 @@ export function nativePrimaryPlugin(primary:Plugin.Plugin,
   const adapted=fromPromise(primary)
   return EffectPlugin.define({id:primary.id,effect:ctx=>Effect.gen(function*(){
     if(yield* Effect.tryPromise({try:()=>automaticSatelliteServe(ctx.location.directory),
-      catch:()=>new Error("native serve identity unavailable")}).pipe(Effect.orDie))return
+      catch:()=>new Error("native serve identity unavailable")}).pipe(Effect.orDie)){
+      // A satellite hosts no governed runtime, but ordinary chats created on it inside enrolled
+      // governed projects must not run as unrestricted agents (incident 2026-12-14): fence them
+      // to planner guidance. The fence degrades to absent on any failure, never to a failed
+      // plugin load — breaking this load would break the app's GUI bundle delivery.
+      yield* registerSatelliteGovernedFence(ctx)
+      return
+    }
     if(beforePrimary)yield* beforePrimary(ctx)
     yield* adapted.effect(ctx)
     yield* continuation(ctx)
