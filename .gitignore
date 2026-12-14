@@ -319,3 +319,8 @@
 !/adapters/opencode/src/planner-registration.ts
 !/adapters/opencode/src/planner-registration-server.ts
 !/adapters/opencode/tests/planner-registration.test.ts
+# H1-PLANNER-REGISTRATION-001 A2: session-keyed registered-chat runtime for non-native serves.
+!/adapters/opencode/src/registered-sessions.ts
+!/adapters/opencode/src/registered-runtime.ts
+!/adapters/opencode/tests/registered-sessions.test.ts
+!/adapters/opencode/tests/registered-runtime.test.ts

@@ -12,7 +12,7 @@ import { createNativeCredentialRegistry } from "./native-host-identity.js"
 import {startUnassignedWorkerHost} from "./native-worker-host.js"
 import { registerPlannerRegistrationRpc } from "./planner-registration-server.js"
 import { registerPrimaryGovernor, registerAutomaticPrimaryGovernor, type AutomaticSessionRuntime } from "./native-primary.js"
-import { registerSatelliteGovernedFence } from "./satellite-fence.js"
+import { registerSatelliteRegisteredRuntime } from "./registered-runtime.js"
 import { startProtectedNativeRuntime, nativeRuntimeReference, nativeRuntimeForSession, NativeSessionToolRouter, loadCandidateDeliveryBootstrap, resultSubmissionPreflight,type NativeContextRuntime } from "./native-runtime.js"
 import { NativeInitialAdapter } from "./native-initial.js"
 import {ProtectedNativeBridge} from "./native-bridge.js"
@@ -90,11 +90,15 @@ export function nativePrimaryPlugin(primary:Plugin.Plugin,
     yield* registerPlannerRegistrationRpc(ctx)
     if(yield* Effect.tryPromise({try:()=>automaticSatelliteServe(ctx.location.directory),
       catch:()=>new Error("native serve identity unavailable")}).pipe(Effect.orDie)){
-      // A satellite hosts no governed runtime, but ordinary chats created on it inside enrolled
-      // governed projects must not run as unrestricted agents (incident 2026-12-14): fence them
-      // to planner guidance. The fence degrades to absent on any failure, never to a failed
+      // A satellite hosts no governed runtime. Chats registered through the human interface
+      // (H1-PLANNER-REGISTRATION-001) still need the planner surface on their own serve: one
+      // session-keyed layer exposes writhelm_* only to chats with an active registration
+      // binding and delivers the planner role instructions to exactly those chats, while
+      // ordinary chats keep their ordinary tools and rights (goodwill, owner decisions 3/6) —
+      // the interim directory-keyed fence that removed every tool is replaced by this gate.
+      // Every fallible step degrades to "no gating/tools on this serve", never to a failed
       // plugin load — breaking this load would break the app's GUI bundle delivery.
-      yield* registerSatelliteGovernedFence(ctx)
+      yield* registerSatelliteRegisteredRuntime(ctx)
       return
     }
     if(beforePrimary)yield* beforePrimary(ctx)
