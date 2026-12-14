@@ -364,3 +364,79 @@ test("real local credential transport with MOCK service policy/native session: p
     } finally { await transport.close(); await bridge.close(); await restoredBridge.close() }
   } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) }
 })
+
+test("memoized verification witness: one identity per unchanged binding, refreshed at effect and failure boundaries",async()=>{
+  const configured = process.env.WRITHELM_NATIVE_TEST_ROOT
+  assert.ok(configured)
+  await fs.mkdir(configured, { recursive: true })
+  const area = await fs.mkdtemp(path.join(configured, "native-memo-")), work = path.join(area, "work")
+  await fs.mkdir(work)
+  const custody = new LinuxNativeCustody(path.join(area, "private"), [work]); await custody.initialize()
+  const requests = new LinuxWorkRequestCustody(path.join(area, "requests"), [work])
+  const proof = Buffer.alloc(32, 5).toString("base64url")
+  const replacement = "00000000-0000-0000-0000-000000000003"
+  const counts: Record<string, number> = {}, seenAuth: Record<string, string> = {}
+  let deny = false
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const part of request) chunks.push(Buffer.from(part))
+    const input = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+    counts[input.operation] = (counts[input.operation] ?? 0) + 1
+    seenAuth[input.operation] = request.headers.authorization!.split(".")[2]!
+    if (deny) { response.writeHead(403); response.end("{}"); return }
+    response.setHeader("Content-Type", "application/json")
+    if (input.operation === "identity" || input.operation === "source-identity") {
+      response.end(JSON.stringify({ formatVersion: 1, storeId: id, projectId: id, controllerId: id, nativeHostId: id,
+        principalId: id, credentialId: seenAuth[input.operation], scope: "controller", delegationId: null,
+        assignmentId: null, executionGeneration: null })); return
+    }
+    if (input.operation === "import-mode") {
+      response.end(JSON.stringify({ formatVersion: 1, importId: null, phase: null, version: null, generation: null,
+        role: "planner", onboardingEligible: false })); return
+    }
+    if (input.operation === "connect") {
+      response.end(JSON.stringify({ formatVersion: 1, kind: "runtime-connected" })); return
+    }
+    response.writeHead(400); response.end("{}")
+  })
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+  try {
+    const address = server.address(); assert.ok(address && typeof address !== "string")
+    const origin = `http://127.0.0.1:${address.port}`
+    const service = new NativeRuntimeClient(origin, proof, id, id, id, id)
+    const ctx = { app: { version: "2.2.5" }, session: { get: async ({ sessionID }: { sessionID: string }) =>
+      ({ id: sessionID, location: { directory: work } }) } } as unknown as Plugin.Context
+    const registry = new NativeCredentialRegistry(ctx, custody, service, origin, requests, "d".repeat(64))
+    await registry.prepare(id, id)
+    await registry.prepare(id, replacement)
+    await registry.bind("ses_memo", id, work)
+    assert.equal(counts["identity"], 1, "Binding itself verifies the new key exactly once")
+    for (let round = 0; round < 3; round++) assert.equal((await registry.importMode("ses_memo")).role, "planner")
+    assert.equal(counts["identity"], 2, "One memoized verification per unchanged binding")
+    assert.equal(counts["import-mode"], 3, "Every observation read is still served and authenticated by the service")
+    await Promise.all([registry.importMode("ses_memo"), registry.importMode("ses_memo")])
+    assert.equal(counts["identity"], 2, "In-flight calls share one verification roundtrip")
+    assert.equal(counts["import-mode"], 5)
+    assert.equal(await registry.connectRuntime("ses_memo"), true)
+    assert.equal(counts["identity"], 2, "An effect op runs under the memoized pre-check")
+    await registry.importMode("ses_memo")
+    assert.equal(counts["identity"], 3, "An effect boundary re-establishes verification freshness")
+    assert.equal(counts["import-mode"], 6)
+    deny = true
+    await assert.rejects(registry.importMode("ses_memo"))
+    assert.equal(counts["import-mode"], 7, "A revoked key is rejected by the service, never trusted locally")
+    await assert.rejects(registry.importMode("ses_memo"))
+    assert.equal(counts["import-mode"], 7, "After the refusal the pre-check re-verifies before the next send")
+    assert.equal(counts["identity"], 4)
+    deny = false
+    assert.equal((await registry.importMode("ses_memo")).role, "planner")
+    assert.equal(counts["identity"], 5)
+    const raw = await custody.read("session", "ses_memo"); assert.ok(raw)
+    await custody.replace("session", "ses_memo", createHash("sha256").update(raw).digest("hex"),
+      JSON.stringify({ ...JSON.parse(raw), credentialId: replacement }))
+    assert.equal((await registry.importMode("ses_memo")).role, "planner")
+    assert.equal(counts["identity"], 6, "A rewritten binding digest invalidates the witness")
+    assert.equal(counts["import-mode"], 9)
+    assert.equal(seenAuth["import-mode"], replacement, "The replacement key serves later reads")
+  } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) }
+})

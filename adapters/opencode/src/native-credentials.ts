@@ -32,7 +32,9 @@ function verifier(store: string, project: string, principal: string, credential:
 }
 
 /** Client-owned scoped secrets and native mapping. This is never installed as a model tool/RPC.
- * Service identity/current policy is rechecked; metadata role labels and cache entries grant nothing. */
+ * Service identity is rechecked at every binding change, effect boundary and non-hold failure,
+ * and the service independently re-authenticates every request at current H; metadata role
+ * labels and cache entries grant nothing. */
 export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   readonly #ctx: NativeCredentialContext
   readonly #custody: LinuxNativeCustody
@@ -42,6 +44,14 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   readonly #epoch: string
   readonly #outsideSession:NativeCredentialContext["session"]
   readonly #known = new Map<string, SessionRecord>()
+  /** Verification witnesses (A1): memoizes ONLY the client-side pre-check that the service
+   * identity still matches the local binding record, keyed by the exact binding digest. The
+   * token is still derived from custody on every call and every service request is separately
+   * authenticated by the service at current H. Entries drop on any binding change (digest),
+   * effect boundary, and any non-hold operation failure, so the next call re-verifies before
+   * sending; in-flight calls with the same digest share one identity roundtrip. Never consulted
+   * by the worker-coordination port or by post-condition re-verification. */
+  readonly #verification = new Map<string, {bindingDigest: string, witness: Promise<void>}>()
   constructor(ctx: NativeCredentialContext, custody: LinuxNativeCustody, service: NativeRuntimeClient,
     serviceOrigin: string, requests: LinuxWorkRequestCustody, epoch: string,
     outsideSession:NativeCredentialContext["session"]=ctx.session) {
@@ -228,22 +238,70 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   async inspect(sessionID: string): Promise<Readonly<SessionRecord> | undefined> {
     return await this.restore(sessionID) ? this.#known.get(sessionID) : undefined
   }
+  /** Memoized pre-verification for observation reads: skips only the redundant identity
+   * roundtrip while the local binding is unchanged. Fail-closed enforcement stays at the
+   * service, which re-authenticates every request at current H. */
   private async verifiedCredential(sessionID: string) {
     if (!await this.restore(sessionID)) nativeUnavailable()
     const binding = this.#known.get(sessionID)!, key = await this.credential(binding.credentialId)
+    const cached = this.#verification.get(sessionID)
+    if (cached !== undefined && cached.bindingDigest === this.#bindingDigest(binding)) {
+      await cached.witness
+      return key
+    }
+    await this.#verifiedWitness(sessionID, key, binding)
+    return key
+  }
+  /** Full per-call verification for the worker-coordination port and post-conditions.
+   * A success refreshes the memoized witness; any failure drops it. */
+  private async verifiedCredentialFresh(sessionID: string) {
+    if (!await this.restore(sessionID)) nativeUnavailable()
+    const binding = this.#known.get(sessionID)!, key = await this.credential(binding.credentialId)
+    await this.#verifiedWitness(sessionID, key, binding)
+    return key
+  }
+  async #verifyBinding(key: SecretRecord, binding: SessionRecord) {
     const identity = await this.#service.identity(key.token)
     if (identity.principalId !== binding.principalId || identity.scope !== binding.scope
       || identity.delegationId !== binding.delegationId || identity.assignmentId !== binding.assignmentId || identity.executionGeneration !== binding.executionGeneration) nativeUnavailable()
-    return key
+  }
+  async #verifiedWitness(sessionID: string, key: SecretRecord, binding: SessionRecord) {
+    const witness = this.#verifyBinding(key, binding)
+    const entry = {bindingDigest: this.#bindingDigest(binding), witness}
+    this.#verification.set(sessionID, entry)
+    try { await witness }
+    catch (error) {
+      if (this.#verification.get(sessionID) === entry) this.#verification.delete(sessionID)
+      throw error
+    }
+  }
+  #bindingDigest(binding: SessionRecord) {
+    return createHash("sha256").update(contextJSON(binding)).digest("hex")
+  }
+  /** Observation op under the memoized pre-verification. A non-hold failure or an effect
+   * boundary re-establishes client-side verification freshness before the next send. */
+  async #observed<T>(sessionID: string, effect: boolean, operation: (token: string) => Promise<T>): Promise<T> {
+    const key = await this.verifiedCredential(sessionID)
+    return await this.#verifiedOperation(sessionID, effect, () => operation(key.token))
+  }
+  async #verifiedOperation<T>(sessionID: string, effect: boolean, operation: () => Promise<T>): Promise<T> {
+    try {
+      const result = await operation()
+      if (effect) this.#verification.delete(sessionID)
+      return result
+    } catch (error) {
+      if (!(error instanceof NativeRuntimeReadHold)) this.#verification.delete(sessionID)
+      throw error
+    }
   }
   async probe(sessionID: string, subject: NativeSubject, continuationId: string | null = null) {
-    return this.#service.status((await this.verifiedCredential(sessionID)).token, subject, continuationId)
+    return this.#observed(sessionID, false, token => this.#service.status(token, subject, continuationId))
   }
   async packet(sessionID: string, subject: NativeSubject, continuationId: string) {
-    return this.#service.packet((await this.verifiedCredential(sessionID)).token, subject, continuationId)
+    return this.#observed(sessionID, false, token => this.#service.packet(token, subject, continuationId))
   }
   async identity(sessionID: string) {
-    return this.#service.identity((await this.verifiedCredential(sessionID)).token)
+    return this.#observed(sessionID, false, token => this.#service.identity(token))
   }
   /** Immutable private startup witness, not authorization or a public disclosure operation. The
    * service independently checks its current controller credential before consuming this witness. */
@@ -253,12 +311,11 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     return {controllerId:this.#service.controllerId,principalId:record.principalId,credentialId:record.credentialId}
   }
   async sourceIdentity(sessionID: string, signal?: AbortSignal) {
-    return this.#service.identity((await this.verifiedCredential(sessionID)).token, signal, true)
+    return this.#observed(sessionID, false, token => this.#service.identity(token, signal, true))
   }
   async controllerPlanningAdmission(sessionID:string,signal:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    const key=await this.verifiedCredential(sessionID)
-    return this.#service.controllerPlanningAdmission(key.token,signal)
+    return this.#observed(sessionID,false,token=>this.#service.controllerPlanningAdmission(token,signal))
   }
   /** Private bootstrap projection only. No model tool and no assignment can request a new host.
    * The original chat/credential stays the controller; no worker-side planner enrollment occurs. */
@@ -266,10 +323,10 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const original=await this.inspect(sessionID)
     if(original?.scope!=="controller"||original.hostId!==this.#service.hostId)nativeUnavailable()
     const key=await this.verifiedCredential(sessionID)
-    const profile=await this.#service.workerHostProfile(key.token,sessionID,original.workRoot,signal)
+    const profile=await this.#verifiedOperation(sessionID,false,()=>this.#service.workerHostProfile(key.token,sessionID,original.workRoot,signal))
     const current=await this.inspect(sessionID)
     if(current?.scope!=="controller"||contextJSON(current)!==contextJSON(original))nativeUnavailable()
-    await this.verifiedCredential(sessionID)
+    await this.verifiedCredentialFresh(sessionID)
     return profile
   }
   /** Narrow primary-side coordination port for a DISTINCT execution host. inspect() deliberately
@@ -288,24 +345,25 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
       if(sessionID!==selected.originSessionID)nativeUnavailable()
       const current=await registry.inspect(sessionID)
       if(current?.scope!=="controller"||contextJSON(current)!==contextJSON(origin))nativeUnavailable()
-      await registry.verifiedCredential(sessionID)
+      await registry.verifiedCredentialFresh(sessionID)
       return current
     }
     await inspect(selected.originSessionID)
-    await remote.connectWorkerPreparation((await this.verifiedCredential(selected.originSessionID)).token,signal)
+    const connectKey=await this.verifiedCredentialFresh(selected.originSessionID)
+    await this.#verifiedOperation(selected.originSessionID,true,()=>remote.connectWorkerPreparation(connectKey.token,signal))
     await inspect(selected.originSessionID)
     return Object.freeze({inspect,service:remote,serviceOrigin:this.#serviceOrigin,
       async initialContext(sessionID:string,subject:NativeSubject,intentId:string,signal?:AbortSignal){
         await inspect(sessionID)
-        const key=await registry.verifiedCredential(sessionID)
-        const frame=await remote.initialContext(key.token,subject,intentId,signal)
+        const key=await registry.verifiedCredentialFresh(sessionID)
+        const frame=await registry.#verifiedOperation(sessionID,false,()=>remote.initialContext(key.token,subject,intentId,signal))
         await inspect(sessionID)
         return frame
       },
       async preparationContext(sessionID:string,assignmentId:string,generation:string,signal?:AbortSignal){
       await inspect(sessionID)
-      const key=await registry.verifiedCredential(sessionID)
-      const frame=await remote.preparationContext(key.token,assignmentId,generation,signal)
+      const key=await registry.verifiedCredentialFresh(sessionID)
+      const frame=await registry.#verifiedOperation(sessionID,false,()=>remote.preparationContext(key.token,assignmentId,generation,signal))
       await inspect(sessionID)
       return frame
     }})
@@ -313,7 +371,8 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   async connectWorkerExecution(profile:NativeWorkerHostProfile,signal?:AbortSignal){
     const authority=await this.workerPreparationAuthority(profile,signal)
     await authority.inspect(profile.originSessionID)
-    await authority.service.connectWorkerExecution((await this.verifiedCredential(profile.originSessionID)).token,signal)
+    const key=await this.verifiedCredentialFresh(profile.originSessionID)
+    await this.#verifiedOperation(profile.originSessionID,true,()=>authority.service.connectWorkerExecution(key.token,signal))
     await authority.inspect(profile.originSessionID)
   }
   /** Exact assignment-key handoff to a genuine worker registry. Never export a controller key or
@@ -331,7 +390,7 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const manager=async()=>{
       const origin=await authority.inspect(p.originSessionID)
       const key=await this.credential(origin!.credentialId)
-      const status=await authority.service.status(key.token,subject,null,signal)
+      const status=await this.#verifiedOperation(p.originSessionID,false,()=>authority.service.status(key.token,subject,null,signal))
       if(!status.prepare||status.nativeHostId!==p.hostId||status.nativeSessionId!==sessionID||
         status.bindingJSON!==subject.bindingJSON)nativeUnavailable()
       await observe()
@@ -348,38 +407,38 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   }
   async importCleanupPlan(sessionID:string,intentId:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    return this.#service.importCleanupPlan((await this.verifiedCredential(sessionID)).token,intentId,signal)
+    return this.#observed(sessionID,false,token=>this.#service.importCleanupPlan(token,intentId,signal))
   }
   async importEnrollment(sessionID:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    const p=await this.#service.importEnrollment((await this.verifiedCredential(sessionID)).token,signal)
+    const p=await this.#observed(sessionID,true,token=>this.#service.importEnrollment(token,signal))
     if(p.sessionId!==sessionID)nativeUnavailable()
     return p
   }
   async importGitPlan(sessionID:string,importId:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    return this.#service.importGitPlan((await this.verifiedCredential(sessionID)).token,importId,signal)
+    return this.#observed(sessionID,false,token=>this.#service.importGitPlan(token,importId,signal))
   }
   async importOwnershipPlan(sessionID:string,importId:string,transferId:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    return this.#service.importOwnershipPlan((await this.verifiedCredential(sessionID)).token,importId,transferId,signal)
+    return this.#observed(sessionID,false,token=>this.#service.importOwnershipPlan(token,importId,transferId,signal))
   }
   async importMode(sessionID:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    return this.#service.importMode((await this.verifiedCredential(sessionID)).token,signal)
+    return this.#observed(sessionID,false,token=>this.#service.importMode(token,signal))
   }
   async stageContext(sessionID:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="assignment")nativeUnavailable()
-    return this.#service.stageContext((await this.verifiedCredential(sessionID)).token,signal)
+    return this.#observed(sessionID,false,token=>this.#service.stageContext(token,signal))
   }
   async plannerTaskProgress(sessionID:string,taskReferenceJSON:string,signal:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    return this.#service.plannerTaskProgress((await this.verifiedCredential(sessionID)).token,taskReferenceJSON,signal)
+    return this.#observed(sessionID,false,token=>this.#service.plannerTaskProgress(token,taskReferenceJSON,signal))
   }
   async workerContext(sessionID: string, signal?: AbortSignal) {
     const binding = await this.inspect(sessionID)
     if (!binding || binding.scope !== "assignment") nativeUnavailable()
-    const frame = await this.#service.workerContext((await this.verifiedCredential(sessionID)).token, signal)
+    const frame = await this.#observed(sessionID,false,token=>this.#service.workerContext(token, signal))
     if (frame.assignmentId !== binding.assignmentId || frame.executionGeneration !== binding.executionGeneration || frame.bindingJSON !== binding.bindingJSON) nativeUnavailable()
     return frame
   }
@@ -388,7 +447,7 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="assignment")nativeUnavailable()
     await this.sourceIdentity(sessionID,signal)
-    const frame=await this.#service.assignmentContext((await this.verifiedCredential(sessionID)).token,signal)
+    const frame=await this.#observed(sessionID,false,token=>this.#service.assignmentContext(token,signal))
     if(frame.assignmentId!==binding.assignmentId||frame.executionGeneration!==binding.executionGeneration||
       frame.bindingJSON!==binding.bindingJSON||contextJSON(await this.inspect(sessionID))!==contextJSON(binding))nativeUnavailable()
     await this.sourceIdentity(sessionID,signal)
@@ -397,27 +456,27 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   async retentionPermit(sessionID:string,request:{assignmentId:string;generation:string;executionId:string;snapshot:unknown},signal?:AbortSignal):Promise<boolean>{
     const binding=await this.inspect(sessionID)
     if(!binding||binding.scope!=="assignment"||binding.assignmentId!==request.assignmentId||binding.executionGeneration!==request.generation)nativeUnavailable()
-    return this.#service.retentionPermit((await this.verifiedCredential(sessionID)).token,request,signal)
+    return this.#observed(sessionID,false,token=>this.#service.retentionPermit(token,request,signal))
   }
   async controllerContext(sessionID: string, profileJSON: string, signal?: AbortSignal) {
     const binding = await this.inspect(sessionID)
     if (!binding || binding.scope !== "controller") nativeUnavailable()
-    return this.#service.controllerContext((await this.verifiedCredential(sessionID)).token, profileJSON, signal)
+    return this.#observed(sessionID,false,token=>this.#service.controllerContext(token, profileJSON, signal))
   }
   async dispatchContext(sessionID:string,planId:string,signal?:AbortSignal) {
     const binding=await this.inspect(sessionID)
     if(!binding||binding.scope!=="controller")nativeUnavailable()
-    return this.#service.dispatchContext((await this.verifiedCredential(sessionID)).token,planId,signal)
+    return this.#observed(sessionID,false,token=>this.#service.dispatchContext(token,planId,signal))
   }
   async reservationRetryEligibility(sessionID:string,reservationJSON:string,signal?:AbortSignal) {
     const binding=await this.inspect(sessionID)
     if(!binding||binding.scope!=="controller")nativeUnavailable()
-    return this.#service.reservationRetryEligibility((await this.verifiedCredential(sessionID)).token,reservationJSON,signal)
+    return this.#observed(sessionID,false,token=>this.#service.reservationRetryEligibility(token,reservationJSON,signal))
   }
   async originalResultReceipt(sessionID:string,commandJSON:string,signal?:AbortSignal) {
     const binding=await this.inspect(sessionID)
     if(!binding||binding.scope!=="assignment")nativeUnavailable()
-    return this.#service.originalResultReceipt((await this.verifiedCredential(sessionID)).token,commandJSON,signal)
+    return this.#observed(sessionID,false,token=>this.#service.originalResultReceipt(token,commandJSON,signal))
   }
   /** Private hook-owned channel: native session selection is actual runtime state, not fabricated
    * ToolContext/message IDs or model fields. Service still authenticates each canonical request. */
@@ -425,7 +484,7 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const binding = await this.inspect(sessionID)
     if (!binding) nativeUnavailable()
     const key = await this.verifiedCredential(sessionID)
-    await this.#service.identity(key.token, signal, true)
+    await this.#verifiedOperation(sessionID, false, () => this.#service.identity(key.token, signal, true))
     return boundedWorkChannel(this.#service.projectId, binding.scope, this.#serviceOrigin, key.token, 4 * 1024 * 1024,
       this.#requests, JSON.stringify([this.#service.storeId, this.#service.projectId, binding.hostId, binding.epoch,
         binding.sessionID, binding.assignmentId, binding.executionGeneration, binding.bindingJSON]))
@@ -482,12 +541,12 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
   async connectRuntime(sessionID:string) {
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
-    return this.#service.connectRuntime((await this.verifiedCredential(sessionID)).token)
+    return this.#observed(sessionID,true,token=>this.#service.connectRuntime(token))
   }
   async preparationContext(sessionID:string,assignmentId:string,generation:string,signal?:AbortSignal){
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
-    return this.#service.preparationContext((await this.verifiedCredential(sessionID)).token,assignmentId,generation,signal)
+    return this.#observed(sessionID,false,token=>this.#service.preparationContext(token,assignmentId,generation,signal))
   }
   async preparationEnrollmentChannel(sessionID:string):Promise<BoundWorkChannel>{
     const binding=await this.inspect(sessionID)
@@ -524,57 +583,57 @@ export class NativeCredentialRegistry implements NativeWorkCredentialResolver {
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
     await this.sourceIdentity(sessionID)
-    return this.#service.candidateAssemblyPermit((await this.verifiedCredential(sessionID)).token,requestJSON,signal)
+    return this.#observed(sessionID,false,token=>this.#service.candidateAssemblyPermit(token,requestJSON,signal))
   }
   async candidateTestPlan(sessionID:string,planRefJSON:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    return this.#service.candidateTestPlan((await this.verifiedCredential(sessionID)).token,planRefJSON,signal)
+    return this.#observed(sessionID,false,token=>this.#service.candidateTestPlan(token,planRefJSON,signal))
   }
   async candidateDelivery(sessionID:string,planRefJSON:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    return this.#service.candidateDelivery((await this.verifiedCredential(sessionID)).token,planRefJSON,signal)
+    return this.#observed(sessionID,true,token=>this.#service.candidateDelivery(token,planRefJSON,signal))
   }
   async issueCandidateReviewTicket(sessionID:string,ticketJSON:string,signal?:AbortSignal){
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
-    return this.#service.issueCandidateReviewTicket((await this.verifiedCredential(sessionID)).token,ticketJSON,signal)
+    return this.#observed(sessionID,true,token=>this.#service.issueCandidateReviewTicket(token,ticketJSON,signal))
   }
   async candidateReviewReport(sessionID:string,reviewId:string,reportRefJSON:string,ticketDigest:string,signal?:AbortSignal){
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
-    return this.#service.candidateReviewReport((await this.verifiedCredential(sessionID)).token,reviewId,reportRefJSON,ticketDigest,signal)
+    return this.#observed(sessionID,true,token=>this.#service.candidateReviewReport(token,reviewId,reportRefJSON,ticketDigest,signal))
   }
   async candidateReviewStatus(sessionID:string,reviewId:string,ticketDigest:string,signal?:AbortSignal){
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
-    return this.#service.candidateReviewStatus((await this.verifiedCredential(sessionID)).token,reviewId,ticketDigest,signal)
+    return this.#observed(sessionID,false,token=>this.#service.candidateReviewStatus(token,reviewId,ticketDigest,signal))
   }
   async candidateReviewInputPreparation(sessionID:string,planRefJSON:string,assemblyId:string,checkPlanId:string,rationale:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
     await this.sourceIdentity(sessionID,signal)
-    return this.#service.candidateReviewInputPreparation((await this.verifiedCredential(sessionID)).token,planRefJSON,assemblyId,checkPlanId,rationale,signal)
+    return this.#observed(sessionID,false,token=>this.#service.candidateReviewInputPreparation(token,planRefJSON,assemblyId,checkPlanId,rationale,signal))
   }
   async candidateReviewPreparation(sessionID:string,planRefJSON:string,assemblyId:string,checkPlanId:string,signal?:AbortSignal){
     const binding=await this.inspect(sessionID)
     if(binding?.scope!=="controller")nativeUnavailable()
-    return this.#service.candidateReviewPreparation((await this.verifiedCredential(sessionID)).token,planRefJSON,assemblyId,checkPlanId,signal)
+    return this.#observed(sessionID,false,token=>this.#service.candidateReviewPreparation(token,planRefJSON,assemblyId,checkPlanId,signal))
   }
   async candidateTestPermit(sessionID:string,assemblyJSON:string,planRefJSON:string,jobJSON:string,signal?:AbortSignal){
     if((await this.inspect(sessionID))?.scope!=="controller")nativeUnavailable()
-    return this.#service.candidateTestPermit((await this.verifiedCredential(sessionID)).token,assemblyJSON,planRefJSON,jobJSON,signal)
+    return this.#observed(sessionID,false,token=>this.#service.candidateTestPermit(token,assemblyJSON,planRefJSON,jobJSON,signal))
   }
   async initialContext(sessionID:string,subject:NativeSubject,intentId:string,signal?:AbortSignal){
     const binding=await this.inspect(sessionID)
     if(!binding||binding.scope==="assignment"&&(binding.assignmentId!==subject.assignmentId||
       binding.executionGeneration!==subject.executionGeneration||binding.bindingJSON!==subject.bindingJSON))nativeUnavailable()
     await this.sourceIdentity(sessionID,signal)
-    const frame=await this.#service.initialContext((await this.verifiedCredential(sessionID)).token,subject,intentId,signal)
+    const frame=await this.#observed(sessionID,false,token=>this.#service.initialContext(token,subject,intentId,signal))
     if(contextJSON(await this.inspect(sessionID))!==contextJSON(binding)||binding.scope==="assignment"&&frame.dispatch)nativeUnavailable()
     await this.sourceIdentity(sessionID,signal)
     return frame
   }
   async hint(sessionID: string, subject: NativeSubject, signal: AbortSignal) {
-    return this.#service.hint((await this.verifiedCredential(sessionID)).token, subject, signal)
+    return this.#observed(sessionID, true, token => this.#service.hint(token, subject, signal))
   }
   async resolve(actual: Pick<ToolContext, "sessionID" | "messageID" | "id" | "signal">): Promise<BoundWorkChannel | undefined> {
     try {
