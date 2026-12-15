@@ -53,7 +53,7 @@ import contextServer,{registerAutomaticControllerContext} from "./context-server
  * runtime — but loads cleanly. The native serve itself is untouched, and a missing, malformed
  * or inconsistent registration is NOT a satellite: the dispatcher's own version, origin and
  * custody checks still refuse it fail-closed. */
-async function automaticSatelliteServe(directory:string):Promise<boolean>{
+export async function automaticSatelliteServe(directory:string):Promise<boolean>{
   const root=process.env.WRITHELM_PRIMARY_ROOT
   if(root===undefined||process.env.WRITHELM_WORKER_ROOT!==undefined||!path.isAbsolute(root))return false
   try{
@@ -66,12 +66,24 @@ async function automaticSatelliteServe(directory:string):Promise<boolean>{
       "nativeRegistrationFile","enrollmentProof","clientPolicyFile","schemas"])
     if(typeof cfg.nativeRegistrationFile!=="string"||!path.isAbsolute(cfg.nativeRegistrationFile)||
       typeof cfg.nativeOrigin!=="string")return false
-    const registration=closedObject(exactJSON(await fs.readFile(cfg.nativeRegistrationFile,"utf8"),nativeUnavailable),
+    let registration:string
+    try{registration=await fs.readFile(cfg.nativeRegistrationFile,"utf8")}
+    catch(error){
+      // Control-plane-only installation (H1-PLANNER-REGISTRATION-001 A5): the bootstrap names a
+      // registration file the service never creates. ENOENT is that installation's own statement
+      // that no governed serve exists, so every serve hosts the registered planner surface (the
+      // register RPC above plus the session-keyed satellite runtime) — exactly like a desktop
+      // satellite. Only ENOENT means this: a present-but-unreadable file is not an absent serve
+      // and stays fail-closed through the governed branch below.
+      if((error as NodeJS.ErrnoException)?.code==="ENOENT")return true
+      return false
+    }
+    const registrationShape=closedObject(exactJSON(registration,nativeUnavailable),
       ["id","version","url","pid","password"])
     // exactJSON is the byte-preserving custody parser: JSON numbers come back as LosslessNumber,
     // so the registered pid is read through its exact decimal text, never a lossy coercion.
-    const pid=registration.pid
-    if(typeof registration.url!=="string"||registration.url!==cfg.nativeOrigin||
+    const pid=registrationShape.pid
+    if(typeof registrationShape.url!=="string"||registrationShape.url!==cfg.nativeOrigin||
       !isLosslessNumber(pid)||!/^[1-9][0-9]{0,9}$/.test(pid.value))return false
     return Number(pid.value)!==process.pid
   }catch{return false}

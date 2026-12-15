@@ -17,8 +17,13 @@ import dev.writhelm.core.store.CommandResult
 import java.nio.channels.FileChannel
 import java.security.SecureRandom
 
+/** One installed client profile. [controlPlaneOnly] is the opt-in control-plane-only installation
+ * mode (H1-PLANNER-REGISTRATION-001 A5): the service never spawns a paired native serve; planner
+ * chats register through the interface on the user's own serves. The default (false, and every
+ * legacy record without the field) keeps the paired topology byte-identically. */
 internal data class LinuxAutomaticClientProfile(val root:Path,val plugin:Path,val node:Path,val nodeDigest:Digest,
-    val cli:Path,val cliDigest:Digest,val git:Path,val gitDigest:Digest,val schemas:Map<String,String>)
+    val cli:Path,val cliDigest:Digest,val git:Path,val gitDigest:Digest,val schemas:Map<String,String>,
+    val controlPlaneOnly:Boolean=false)
 
 internal object PackagedClientContracts {
     fun load():Map<String,String> {
@@ -45,16 +50,24 @@ internal object PackagedClientContracts {
 
 /** One-time trusted package installer. It emits paths/pins and a wrapper, never per-project IDs. */
 object AutomaticTestClientInstall {
+    /** Trailing installer flag selecting the control-plane-only installation mode
+     * (H1-PLANNER-REGISTRATION-001 A5): the service starts without spawning a paired native
+     * serve. The string is reserved: a policies-file argument can never be named this. */
+    private const val CONTROL_PLANE_ONLY_ARGUMENT="control-plane-only"
     @JvmStatic fun main(args:Array<String>){
         try {
-            require(args.size in 6..7 && System.getProperty("os.name")=="Linux")
+            require(args.size in 6..8 && System.getProperty("os.name")=="Linux")
+            val controlPlaneOnly=args.size>6 && args.last()==CONTROL_PLANE_ONLY_ARGUMENT
+            require(args.size in 6..7 || controlPlaneOnly){"Unexpected installer argument"}
             val paths=args.take(6).map {Path.of(it).toAbsolutePath().normalize()}
             fun hash(file:Path):Digest {val md=java.security.MessageDigest.getInstance("SHA-256")
                 Files.newInputStream(file).use {input ->val bytes=ByteArray(65536);while(true){val n=input.read(bytes);if(n<0)break;md.update(bytes,0,n)}}
                 return Digest.parse(md.digest().joinToString(""){"%02x".format(it)})}
-            val profile=LinuxAutomaticClientProfile(paths[0],paths[1],paths[2],hash(paths[2]),paths[3],hash(paths[3]),paths[4],hash(paths[4]),PackagedClientContracts.load())
+            val profile=LinuxAutomaticClientProfile(paths[0],paths[1],paths[2],hash(paths[2]),paths[3],hash(paths[3]),paths[4],hash(paths[4]),
+                PackagedClientContracts.load(),controlPlaneOnly)
             var deployments:List<JsonValue>?=null
-            val policies=if(args.size==7){val file=Path.of(args[6]).toRealPath()
+            val policiesArgument=if(args.size>=7 && !(args.size==7 && controlPlaneOnly))args[6] else null
+            val policies=if(policiesArgument!=null){val file=Path.of(policiesArgument).toRealPath()
                 require(Files.size(file)<=1024*1024)
                 val value=StrictJson.decode(Files.readAllBytes(file),JsonLimits(bytes=1024*1024,stringBytes=262144,tokens=100000))
                 val extended=(value as? JObject)?.entries?.containsKey("executionDeployments")==true
@@ -63,6 +76,15 @@ object AutomaticTestClientInstall {
                 require(f.getValue("formatVersion").long()==1L);f.getValue("policies").list()}else emptyList()
             println(install(profile,paths[5],policies,deployments))
         }catch(_:Exception){System.err.println("Writhelm test-client installation held; existing installation was not reset");kotlin.system.exitProcess(2)}
+    }
+    /** Retained install-profile record bytes. The default keeps the exact legacy six-field shape
+     * and byte order; the opt-in mode appends controlPlaneOnly=true as its only extension. */
+    internal fun installProfileRecord(profile:LinuxAutomaticClientProfile):ByteArray {
+        fun pin(path:Path,checksum:Digest)=obj("path" to str(path.toString()),"sha256" to digest(checksum))
+        val fields=linkedMapOf("formatVersion" to num(1),"root" to str(profile.root.toString()),"plugin" to str(profile.plugin.toString()),
+            "node" to pin(profile.node,profile.nodeDigest),"cli" to pin(profile.cli,profile.cliDigest),"git" to pin(profile.git,profile.gitDigest))
+        if(profile.controlPlaneOnly)fields["controlPlaneOnly"]=JBoolean(true)
+        return StrictJson.encode(JObject(fields))
     }
     internal fun install(profile:LinuxAutomaticClientProfile,launcher:Path,approvedProjectChecks:List<JsonValue> = emptyList(),
         executionDeployments:List<JsonValue>? = null):Path {
@@ -84,10 +106,8 @@ object AutomaticTestClientInstall {
             custody.retain(UUID.nameUUIDFromBytes("writhelm.test-client.execution-deployments.v1".toByteArray(Charsets.UTF_8)),
                 "command",StrictJson.encode(obj("formatVersion" to num(1),"deployments" to JArray(executionDeployments))))
         }
-        fun pin(path:Path,checksum:Digest)=obj("path" to str(path.toString()),"sha256" to digest(checksum))
         val id=UUID.nameUUIDFromBytes("writhelm.test-client.install-profile.v1".toByteArray())
-        val bytes=StrictJson.encode(obj("formatVersion" to num(1),"root" to str(profile.root.toString()),"plugin" to str(profile.plugin.toString()),
-            "node" to pin(profile.node,profile.nodeDigest),"cli" to pin(profile.cli,profile.cliDigest),"git" to pin(profile.git,profile.gitDigest)))
+        val bytes=installProfileRecord(profile)
         custody.retain(id,"command",bytes)
         val descriptor=directory.resolve("$id.command")
         fun quoted(value:String)="'"+value.replace("'","'\\''")+"'"
@@ -193,8 +213,19 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
             val builder=ProcessBuilder(profile.cli.toString(),work.toString()).directory(work.toFile()).inheritIO()
             builder.environment().clear();builder.environment().putAll(environment);return builder.start()
         }
+        /** UI-process environment. A control-plane-only installation (A5) owns no serve of its own:
+         * the native CLI owns the serve the TUI registers through, and that serve's registration
+         * must never enter the service's state zone (state/opencode/service.json is the service
+         * start pre-check and --stop-service invariant), so the UI gets its own protected state
+         * home beside it. The paired topology keeps the shared environment exactly as before. */
+        private fun uiEnvironment(profile:LinuxAutomaticClientProfile):Map<String,String> {
+            if(!profile.controlPlaneOnly)return environment(profile)
+            val state=profile.root.resolve("state-ui")
+            LinuxConnectedCustody(state)
+            return environment(profile)+("XDG_STATE_HOME" to state.toString())
+        }
         fun openExistingUI(profile:LinuxAutomaticClientProfile,directory:Path):Process? =
-            if(discover(profile))startUI(profile,environment(profile),directory)else null
+            if(profile.controlPlaneOnly||discover(profile))startUI(profile,uiEnvironment(profile),directory)else null
         /** Authenticated discovery only: never open a second APP or forward its owner credential. */
         fun discover(profile:LinuxAutomaticClientProfile):Boolean {
             val registration=profile.root.resolve("state/opencode/service.json")
@@ -360,6 +391,12 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                 val bootstrap=privateRoot.resolve("bootstrap/automatic-bootstrap-${Digest.of("current".toByteArray()).hex}.json")
                 val proof=java.util.Base64.getUrlDecoder().decode((StrictJson.decode(Files.readAllBytes(bootstrap)) as JObject).entries.getValue("enrollmentProof").string())
                 val observer:(String)->LinuxTestClientEnrollment.ObservedTestClientSession={session ->
+                    // Control-plane-only mode (A5): no paired serve exists, so the registration file
+                    // this closure would read never appears. Keep the construction lazy (it is only
+                    // invoked by the paired admission path) and refuse per-call honestly instead of
+                    // surfacing a bare absent-file fault; the planner-registration endpoint observes
+                    // serves through its own independent reader and is unaffected.
+                    check(!profile.controlPlaneOnly){"Paired-serve observation is unavailable in a control-plane-only installation"}
                     val native=StrictJson.decode(Files.readAllBytes(registration)) as JObject
                     require(native.entries.getValue("url").string()==nativeOrigin)
                     val authorization="Basic "+java.util.Base64.getEncoder().encodeToString(("opencode:"+native.entries.getValue("password").string()).toByteArray())
@@ -377,6 +414,10 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                  val projectChecks=AutomaticProjectCheckDeployment(profile.root.resolve("installation"))
                  val importCleanup=PackagedImportCleanup(profile.root.resolve("installation"))
                  fun currentNativeVersion():String {
+                     // Control-plane-only mode (A5): the registration file never exists; the paired
+                     // runtime configuration this version read serves is deferred (never invoked by
+                     // the registration path) and refuses clearly if something still reaches it.
+                     check(!profile.controlPlaneOnly){"Paired native runtime configuration is unavailable in a control-plane-only installation"}
                      val value=StrictJson.decode(protectedRuntimeBytes(registration.parent,registration,65536)) as JObject
                      return value.entries.getValue("version").string().also {
                          require(it in setOf("2.2.5","2.4.2")){"Unsupported native registration version"}
@@ -403,6 +444,17 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                 closeRuntime={endpoint.close();plannerRegistration.close();plannerServeReader.close();manager.close();server.stop(0,5000);runBlocking{http.mcp.close()}}
                 stage("application-http-start")
                 server.start(wait=false)
+                if(profile.controlPlaneOnly){
+                    // Control-plane-only installation (H1-PLANNER-REGISTRATION-001 A5, owner design
+                    // decision 7): the service is a pure control plane. No paired native serve is
+                    // configured or spawned; the bootstrap still names the reserved nativeOrigin and
+                    // the never-existing registration file, and planner chats register through the
+                    // interface on their own serves. The ready marker is written as usual by the
+                    // supervisor once this start returns; nothing here cli-stops a never-started serve.
+                    return LinuxAutomaticTestClient(profile,nativeOrigin,serviceOrigin,environment,instance,facts){
+                        closeRuntime?.invoke()
+                    }
+                }
                 cli("service","set","port",java.net.URI(nativeOrigin).port.toString())
                 nativeStarted=true;cli("service","start")
                 return LinuxAutomaticTestClient(profile,nativeOrigin,serviceOrigin,environment,instance,facts){

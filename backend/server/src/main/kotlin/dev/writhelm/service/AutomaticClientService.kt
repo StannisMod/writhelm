@@ -9,6 +9,19 @@ import java.nio.channels.FileChannel
 import java.util.concurrent.TimeUnit
 
 /** Protected installation configuration, not a controller/owner credential or model input. */
+/** Closed-shape install-profile mode reader (H1-PLANNER-REGISTRATION-001 A5): records without
+ * the opt-in field keep the exact legacy key set and read as the default paired topology; a
+ * record carrying the field must carry it as `true` — the installer never writes any other
+ * value, so a present-but-false or non-boolean field is a malformed record, not a mode. */
+internal fun automaticClientProfileMode(value:JsonValue):Boolean {
+    val entries=(value as? JObject)?.entries ?: refuse(CodecProblem.INVALID_SHAPE)
+    return when(entries.keys){
+        setOf("formatVersion","root","plugin","node","cli","git")->false
+        setOf("formatVersion","root","plugin","node","cli","git","controlPlaneOnly")->
+            (entries.getValue("controlPlaneOnly") as? JBoolean)?.value==true || refuse(CodecProblem.INVALID_SHAPE)
+        else->refuse(CodecProblem.INVALID_SHAPE)
+    }
+}
 internal fun automaticClientProfile(validateForStart:Boolean=true):LinuxAutomaticClientProfile {
     require(System.getProperty("os.name")=="Linux")
     val file=Path.of(requireNotNull(System.getenv("WRITHELM_TEST_CLIENT_PROFILE"))).toAbsolutePath().normalize()
@@ -17,7 +30,9 @@ internal fun automaticClientProfile(validateForStart:Boolean=true):LinuxAutomati
         (Files.getAttribute(file,"unix:mode",LinkOption.NOFOLLOW_LINKS) as Int) and 0x3f==0 &&
         Files.getAttribute(file,"unix:uid",LinkOption.NOFOLLOW_LINKS)==Files.getAttribute(file.parent,"unix:uid") &&
         Files.getAttribute(file,"unix:nlink",LinkOption.NOFOLLOW_LINKS)==1)
-    val f=StrictJson.decode(Files.readAllBytes(file)).fields("formatVersion","root","plugin","node","cli","git")
+    val decoded=StrictJson.decode(Files.readAllBytes(file))
+    val controlPlaneOnly=automaticClientProfileMode(decoded)
+    val f=(decoded as JObject).entries
     require(f.getValue("formatVersion").long()==1L)
     fun pin(name:String):Pair<Path,dev.writhelm.core.knowledge.Digest>{
         val p=f.getValue(name).fields("path","sha256")
@@ -26,7 +41,7 @@ internal fun automaticClientProfile(validateForStart:Boolean=true):LinuxAutomati
     val node=pin("node");val cli=pin("cli");val git=pin("git")
     return LinuxAutomaticClientProfile(Path.of(f.getValue("root").string()),Path.of(f.getValue("plugin").string()),
         node.first,node.second,cli.first,cli.second,git.first,git.second,
-        if(validateForStart)PackagedClientContracts.load() else emptyMap())
+        if(validateForStart)PackagedClientContracts.load() else emptyMap(),controlPlaneOnly)
         .also {
             if(validateForStart)LinuxAutomaticTestClient.validateProfile(it)
             else {
@@ -113,8 +128,12 @@ internal object LinuxAutomaticClientService {
         }
         val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(90)
         while(System.nanoTime()<deadline){
-            try{if(readyForViews(profile)&&LinuxAutomaticTestClient.discover(profile))return}
-            catch(_:Exception){/* no UI/fallback while authenticated readiness is incomplete */}
+            try{
+                // A control-plane-only installation (A5) owns no paired native serve to discover:
+                // authenticated lifecycle readiness alone settles it. The default paired topology
+                // keeps requiring the discovered registration exactly as before.
+                if(readyForViews(profile)&&(profile.controlPlaneOnly||LinuxAutomaticTestClient.discover(profile)))return
+            }catch(_:Exception){/* no UI/fallback while authenticated readiness is incomplete */}
             val failed=try{(StrictJson.decode(status(profile)) as JObject).entries.getValue("phase").string()=="FAILED"}
                 catch(_:Exception){false}
             check(!failed){"Managed application startup failed; inspect installation status"}

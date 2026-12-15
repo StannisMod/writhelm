@@ -35,17 +35,21 @@ internal object LinuxSupervisedClient {
             !Files.exists(profile.root.resolve("private/instance/store/data.git"),LinkOption.NOFOLLOW_LINKS))return
         LinuxConnectedCustody(profile.root.resolve("home"))
         LinuxConnectedCustody(profile.root.resolve("logs"))
-        // Native's installation-scoped normal stop, including positive completion of our invocation.
-        // Neither its PID nor absence of a registration alone establishes completion.
-        val builder=ProcessBuilder(profile.cli.toString(),"service","stop").directory(profile.root.resolve("home").toFile())
-            .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(profile.root.resolve("logs/native-cli.log").toFile()))
-        builder.environment().clear();builder.environment().putAll(environment(profile.root))
-        val child=children.retain(builder.start())
-        if(!child.waitFor(90,TimeUnit.SECONDS))throw ServicePhaseFault("NATIVE_STOP_COMPLETION_PENDING")
-        children.completed(child)
-        if(child.exitValue()!=0)throw ServicePhaseFault("NATIVE_STOP_REFUSED")
-        if(Files.exists(profile.root.resolve("state/opencode/service.json"),LinkOption.NOFOLLOW_LINKS))
-            throw ServicePhaseFault("NATIVE_STOP_NOT_CONFIRMED")
+        if(!profile.controlPlaneOnly){
+            // Native's installation-scoped normal stop, including positive completion of our invocation.
+            // Neither its PID nor absence of a registration alone establishes completion.
+            val builder=ProcessBuilder(profile.cli.toString(),"service","stop").directory(profile.root.resolve("home").toFile())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(profile.root.resolve("logs/native-cli.log").toFile()))
+            builder.environment().clear();builder.environment().putAll(environment(profile.root))
+            val child=children.retain(builder.start())
+            if(!child.waitFor(90,TimeUnit.SECONDS))throw ServicePhaseFault("NATIVE_STOP_COMPLETION_PENDING")
+            children.completed(child)
+            if(child.exitValue()!=0)throw ServicePhaseFault("NATIVE_STOP_REFUSED")
+            if(Files.exists(profile.root.resolve("state/opencode/service.json"),LinkOption.NOFOLLOW_LINKS))
+                throw ServicePhaseFault("NATIVE_STOP_NOT_CONFIRMED")
+        }
+        // A control-plane-only installation (H1-PLANNER-REGISTRATION-001 A5) never started a paired
+        // serve, so there is nothing to cli-stop here; the store reconciliation below still runs.
         val store=profile.root.resolve("private/instance/store")
         check(!Files.exists(store.resolve("runtime-active"),LinkOption.NOFOLLOW_LINKS) &&
             !Files.exists(store.resolve("publication-in-flight"),LinkOption.NOFOLLOW_LINKS)){"Store effects require reconciliation"}

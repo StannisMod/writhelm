@@ -12,7 +12,11 @@ import { registerPrimaryGovernor, primaryInstructions, registerAutomaticPrimaryG
 import { NativeCredentialRegistry } from "../src/native-credentials.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { boundedPlanningKnowledgeChannel } from "../src/connected-tools.js"
-import {promisePrimaryServer as primaryServer,automaticWorkerLocationResolver,retainAutomaticWorkerRuntime,automaticWorkerContextReference} from "../src/primary-server.js"
+import {promisePrimaryServer as primaryServer,automaticWorkerLocationResolver,retainAutomaticWorkerRuntime,automaticWorkerContextReference,automaticSatelliteServe} from "../src/primary-server.js"
+import nativePrimaryPluginEffect from "../src/primary-server.js"
+import { ClientAdmission } from "../src/primary-rpc.js"
+import { PlannerRegistration } from "../src/planner-registration.js"
+import { Effect } from "effect"
 import { installFreshPrimaryPolicy, primaryPermissionRules, primaryPolicyStatements, requirePrimaryPolicy } from "../src/primary-policy.js"
 import { AutomaticEnrollmentClient, provisionAutomaticPrimary, provisionAutomaticContractRelease, provisionExecutionDeployment, provisionHarnessExecutionDeployment } from "../src/primary-bootstrap.js"
 import { contextJSON } from "../src/native-context-codec.js"
@@ -1227,4 +1231,93 @@ test("native fallback policy is mandatory and existing project configuration is 
        {action:"tool.use",resource:"glob:*",effect:"allow"},{action:"tool.use",resource:"grep:*",effect:"allow"},
       {action:"tool.use",resource:"writhelm_*:*",effect:"allow"}])
   }finally{await f.governor.close()}
+})
+
+/** Satellite-detection fixtures for the control-plane-only tolerance
+ * (H1-PLANNER-REGISTRATION-001 A5, D4): a trusted automatic bootstrap whose
+ * nativeRegistrationFile the installation never creates. Every case provisions the real
+ * protected bootstrap custody through provisionAutomaticPrimary, then observes the detection
+ * and the plugin-level branch it selects. No serve, credential or network is claimed. */
+async function satelliteInstallation(registration:"absent"|"malformed"){
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"satellite-tolerance-"))
+  const work=await fs.mkdtemp(path.join(base,"satellite-work-"))
+  const registrationFile=path.join(area,"native-registration.json")
+  await provisionAutomaticPrimary({root:area,forbiddenAreas:[work],storeId:id,
+    serviceOrigin:"http://127.0.0.1:18671",nativeOrigin:"http://127.0.0.1:18672",
+    nativeRegistrationFile:registrationFile,clientPolicyFile:path.join(area,"profile/opencode.json"),
+    plugin:path.join(area,"plugin"),schemas:{"work-command3":"explicit synthetic schema"}})
+  if(registration==="malformed")await fs.writeFile(registrationFile,"{not-json")
+  return {area,work,registrationFile,async close(){await fs.rm(area,{recursive:true,force:true});await fs.rm(work,{recursive:true,force:true})}}
+}
+test("an absent registration file is a control-plane-only installation: every serve is a satellite",async()=>{
+  const installation=await satelliteInstallation("absent")
+  const previous=process.env.WRITHELM_PRIMARY_ROOT
+  try{
+    process.env.WRITHELM_PRIMARY_ROOT=installation.area
+    assert.equal(await automaticSatelliteServe(installation.work),true,
+      "ENOENT of the bootstrap's nativeRegistrationFile means no governed serve exists")
+  }finally{
+    if(previous===undefined)delete process.env.WRITHELM_PRIMARY_ROOT;else process.env.WRITHELM_PRIMARY_ROOT=previous
+    await installation.close()
+  }
+})
+test("the control-plane-only plugin load registers the planner RPC and the session-keyed satellite layer",async()=>{
+  const installation=await satelliteInstallation("absent")
+  const previous=process.env.WRITHELM_PRIMARY_ROOT
+  try{
+    process.env.WRITHELM_PRIMARY_ROOT=installation.area
+    // Effect-shell double mirroring registered-runtime.test.ts: only the domains the load path
+    // touches are real; every other access is an auto-stub returning a settled registration.
+    const rpcDefinitions:unknown[]=[]
+    const hooks:Record<string,unknown>={}
+    const tools=new Map<string,unknown>()
+    const registration={dispose:Effect.void}
+    const autoStub=new Proxy(function(){},{
+      get:(_t:unknown,property:string|symbol)=>{
+        if(property===Symbol.toPrimitive)return ()=>"stub"
+        return autoStub
+      },
+      apply:()=>Effect.succeed(registration),
+    })
+    const sessionDomain=new Proxy({
+      hook:(name:string,callback:unknown)=>{hooks[name]=callback;return Effect.succeed(registration)},
+      get:()=>Effect.succeed({location:{directory:installation.work},parentID:undefined,fork:false,revert:false}),
+    },{get:(target:object,property:string|symbol)=>property in target?Reflect.get(target,property):autoStub})
+    const toolDomain=new Proxy({
+      transform:(callback:(editor:unknown)=>void)=>{callback({add:(tool:{name:string})=>tools.set(tool.name,tool)});return Effect.succeed(registration)},
+      reload:()=>Effect.succeed(undefined),
+    },{get:(target:object,property:string|symbol)=>property in target?Reflect.get(target,property):autoStub})
+    const context=new Proxy({app:{version:"2.2.5"},location:{directory:installation.work,project:{canonical:installation.work+"-other"}},
+      session:sessionDomain,tool:toolDomain,
+      rpc:{register:(definition:unknown)=>{rpcDefinitions.push(definition);return Effect.succeed(registration)}}},
+      {get:(target:object,property:string|symbol)=>property in target?Reflect.get(target,property):autoStub})
+    const exit=await Effect.runPromise(Effect.exit(Effect.scoped(
+      Effect.gen(function*(){yield* nativePrimaryPluginEffect.effect(context as never)}))))
+    assert.equal(exit._tag,"Success","the plugin loads; ENOENT never breaks the serve's bundle delivery")
+    const registered=rpcDefinitions.map(definition=>(definition as {id?:unknown}).id)
+    assert.ok(registered.includes(PlannerRegistration.id),"the planner-registration RPC is present on the serve")
+    assert.equal(registered.includes(ClientAdmission.id),false,"the governed admission surface is not loaded")
+    assert.ok(hooks["context"],"the session-keyed satellite gate is installed")
+    assert.ok([...tools.keys()].some(name=>name.startsWith("writhelm_")),"the satellite work tools are registered")
+  }finally{
+    if(previous===undefined)delete process.env.WRITHELM_PRIMARY_ROOT;else process.env.WRITHELM_PRIMARY_ROOT=previous
+    await installation.close()
+  }
+})
+test("a present but malformed registration stays fail-closed through the governed branch",async()=>{
+  const installation=await satelliteInstallation("malformed")
+  const previous=process.env.WRITHELM_PRIMARY_ROOT
+  try{
+    process.env.WRITHELM_PRIMARY_ROOT=installation.area
+    assert.equal(await automaticSatelliteServe(installation.work),false,
+      "malformed is not absence: the satellite tolerance must not open for it")
+    // The detection answer routes the load into the governed branch, whose own discovery
+    // refuses the malformed registration instead of presenting GUI-only governance.
+    await assert.rejects(Promise.resolve().then(()=>primaryServer.setup({app:{version:"2.2.5"},
+      location:{directory:installation.work}} as unknown as Plugin.Context)))
+  }finally{
+    if(previous===undefined)delete process.env.WRITHELM_PRIMARY_ROOT;else process.env.WRITHELM_PRIMARY_ROOT=previous
+    await installation.close()
+  }
 })
