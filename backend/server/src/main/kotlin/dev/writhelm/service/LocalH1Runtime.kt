@@ -138,6 +138,35 @@ internal fun prepareAutomaticClientProject(directory:Path,clientRoot:Path,git:Pa
     return work
 }
 
+/** Controller-runtime configuration source selection (H1-PLANNER-REGISTRATION-001 B1): a
+ * controller registered through the planner interface observes its own serve through the
+ * retained .serve record — the control-plane-only mode's reason to exist, since no paired serve
+ * is ever spawned there — while admission-born controllers keep the paired registration-file
+ * environment byte-identically. The serve lookup is bounded and retained-only: registration
+ * retains the record before activation runs, a relaunching desktop rotates origins so the
+ * newest record naming the session selects the most recently confirmed serve, and a controller
+ * with no record naming its session was born from the paired admission path. */
+internal fun controllerRuntimeConfiguration(profile:LinuxAutomaticClientProfile,registration:Path,nativeOrigin:String,
+    privateRoot:Path):(LinuxTestClientEnrollment.Controller,Path)->RuntimeConfigurationObservation {
+    fun currentNativeVersion():String {
+        // Control-plane-only mode (A5): the registration file never exists; the paired
+        // runtime configuration this version read serves is deferred (never invoked by
+        // the registration path) and refuses clearly if something still reaches it.
+        check(!profile.controlPlaneOnly){"Paired native runtime configuration is unavailable in a control-plane-only installation"}
+        val value=StrictJson.decode(protectedRuntimeBytes(registration.parent,registration,65536)) as JObject
+        return value.entries.getValue("version").string().also {
+            require(it in setOf("2.2.5","2.4.2")){"Unsupported native registration version"}
+        }
+    }
+    return {binding,controllerRoot ->
+        val serve=binding.nativeSessionId?.let {registeredServeForSession(privateRoot.resolve("registered-serves"),it)}
+        if(serve!=null)LinuxNativeRuntimeEnvironment(serve,binding.workRoot,profile.plugin,controllerRoot,
+            profile.cliDigest,privateRoot)
+        else LinuxNativeRuntimeEnvironment(nativeOrigin,registration,binding.workRoot,profile.plugin,controllerRoot,
+            PinnedNativeExecutable(currentNativeVersion(),profile.cliDigest),privateRoot)
+    }
+}
+
 /** Installed wrapper selects one private profile; the only user argument is the project folder. */
 object AutomaticTestClient {
     @JvmStatic fun main(args:Array<String>){
@@ -408,30 +437,28 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                 // Human-interface planner registration (H1-PLANNER-REGISTRATION-001): same broker
                 // and custody as enrollment, but the session is observed on the caller's own
                 // serve with the credentials supplied by the interface command, never discovered.
-                val plannerServeReader=TestClientPlannerServeReader()
-                val plannerRegistration=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,plannerServeReader::observe)
                 val passive=AutomaticPassiveDeployment(profile.root.resolve("worktrees"),privateRoot,profile.git,profile.gitDigest)
                  val projectChecks=AutomaticProjectCheckDeployment(profile.root.resolve("installation"))
                  val importCleanup=PackagedImportCleanup(profile.root.resolve("installation"))
-                 fun currentNativeVersion():String {
-                     // Control-plane-only mode (A5): the registration file never exists; the paired
-                     // runtime configuration this version read serves is deferred (never invoked by
-                     // the registration path) and refuses clearly if something still reaches it.
-                     check(!profile.controlPlaneOnly){"Paired native runtime configuration is unavailable in a control-plane-only installation"}
-                     val value=StrictJson.decode(protectedRuntimeBytes(registration.parent,registration,65536)) as JObject
-                     return value.entries.getValue("version").string().also {
-                         require(it in setOf("2.2.5","2.4.2")){"Unsupported native registration version"}
-                     }
-                 }
                  val router=NativeRuntimeEndpointRouter();val manager=SharedH1ControllerRuntime(instance.app,router,privateRoot.resolve("controllers"),facts,
-                    configuration={source,controllerRoot ->LinuxNativeRuntimeEnvironment(nativeOrigin,registration,source,profile.plugin,controllerRoot,
-                         PinnedNativeExecutable(currentNativeVersion(),profile.cliDigest),privateRoot)},
+                    configuration=controllerRuntimeConfiguration(profile,registration,nativeOrigin,privateRoot),
                     provisionPassive={binding,controllerRoot->
                         passive.provision(binding.projectId,binding.controllerId,binding.workRoot,controllerRoot)
                          projectChecks.provision(binding.workRoot,controllerRoot,requireNotNull(PassiveRuntimeLayout.read(controllerRoot)).worktreeParent)
                          importCleanup.provision(binding.workRoot,controllerRoot,
                               privateRoot.resolve("import-resources").resolve(binding.projectId.toString()))},
                      importOnboarding=broker::importOnboarding)
+                // The planner-registration endpoint is constructed after the manager: its B1
+                // configure callback is the same controller-runtime activation the paired
+                // activate-session triggers, and the serve reader/endpoint live exactly as long
+                // as the rest of the stack. B2: the registration-time activation additionally
+                // retains the registered-controller locator a satellite worker runtime reads,
+                // but only for controllers a retained .serve record names (the same lookup-only
+                // mechanism the runtime configuration uses); admission-born activations stay
+                // byte-identical and retain nothing extra.
+                val plannerServeReader=TestClientPlannerServeReader()
+                val plannerRegistration=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,plannerServeReader::observe,
+                    registeredControllerActivation(manager,privateRoot,instance.storeId,serviceOrigin))
                 val endpoint=try{TestClientEnrollmentEndpoint(broker,proof,manager::configure){
                     val access=instance.app.inspectAccess(instance.ownerToken)
                     require(access.storeId==instance.storeId && access.projectId==instance.anchorProjectId &&
@@ -602,7 +629,7 @@ internal class SharedH1ControllerRuntime(private val app:H1Application,private v
     private val root:Path,private val observations:SharedH1ControllerFacts,
     private val observeNativeProcess:(HttpConnectedNativeControl,String)->Boolean={ native,epoch ->
          native.observeHostCapability(epoch)!=null
-    },private val configuration:(Path,Path)->RuntimeConfigurationObservation={_,_->RuntimeConfigurationObservation {null}},
+    },private val configuration:(LinuxTestClientEnrollment.Controller,Path)->RuntimeConfigurationObservation={_,_->RuntimeConfigurationObservation {null}},
      private val provisionPassive:(LinuxTestClientEnrollment.Controller,Path)->Unit={_,_->},
      private val importOnboarding:(LinuxTestClientEnrollment.Controller,UUID)->Unit={_,_->}):AutoCloseable {
     private val custody=LinuxConnectedCustody(root)
@@ -646,7 +673,7 @@ internal class SharedH1ControllerRuntime(private val app:H1Application,private v
             val connection=LocalH1ControllerConnection(app,native,operational,binding.projectId,binding.controllerId,uuid(profile.getValue("hostId")),binding.token,
                 LinuxOwnedDirectoryPreparation(emptyList()),OwnedCheckCustody(reports,emptyMap()),
                 { facts,retention,safety,reviews,source ->observations.install(binding.projectId,binding.controllerId,native,facts,retention,safety,reviews,uuid(profile.getValue("hostId")),source) },observeNativeProcess,
-                configuration(binding.workRoot,operational),{epoch ->NativeCheckpointPreparation(NativeRecordedWorkArea(operational,binding.workRoot,root.parent,epoch))},
+                configuration(binding,operational),{epoch ->NativeCheckpointPreparation(NativeRecordedWorkArea(operational,binding.workRoot,root.parent,epoch))},
                 connectedNative=hosts,reviewTicketSafety=NativeRuntimeSafety(observations::reviewSafety),
                 reviewReceiverRoot={ticket->
                     if(ticket.execution.nativeHostId==uuid(profile.getValue("hostId")))operational.resolve("native")
@@ -857,7 +884,7 @@ internal class SharedH1ControllerRuntime(private val app:H1Application,private v
         val primaryRoot=root.resolve("controller-${binding.controllerId}")
         val observedWorker=LinuxNativeRuntimeEnvironment(nativeOrigin,registration,binding.workRoot,operational.resolve("native-profile/plugin"),operational,
             PinnedNativeExecutable("2.2.5",Digest.parse("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050")),root.parent)
-        val observedSource=configuration(binding.workRoot,primaryRoot)
+        val observedSource=configuration(binding,primaryRoot)
         val observed=object:RuntimeConfigurationObservation {
             override fun observe(current:String):Digest? {
                 if(current!=epoch)return null

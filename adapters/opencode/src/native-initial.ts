@@ -107,6 +107,7 @@ export class NativeInitialAdapter {
     private readonly cooperativeResume?:(sessionID:string,bindingJSON:string)=>Promise<boolean>,
     private readonly continuedPacket?:(sessionID:string,bindingJSON:string)=>Promise<boolean>,
     private readonly launchAdmission?:(assignment:unknown)=>Promise<void>,
+    private readonly reconcileHeld?:(sessionID:string)=>Promise<void>,
     private readonly armBeforeDispatch=false,
     private readonly assignedReceiver=false){}
   /** On a split host the controller issues the canonical start and calls the private host port.
@@ -422,6 +423,19 @@ export class NativeInitialAdapter {
       // user input. A follow-up cannot arrive before the original dispatch or replace launch.
       const dispatched=await this.custody.read("initial-dispatch",gate.envelope.intentId)
       if(dispatched!==contextJSON({digest:gate.original.digest,messageId:gate.envelope.messageId}))nativeUnavailable()
+      // A follow-up on a still-closed gate gets one bounded per-session reconciliation before
+      // failing closed (the governed connected lane's own discipline): a load-time recovery
+      // may have measured the service's active admission while the controller's serve record
+      // was still the pre-restart one, so its restore legitimately held this receiver. The
+      // reconciliation re-runs exactly this session's restore against current records and
+      // stays fail-closed — a receiver the service still does not report active keeps its
+      // gate closed. Opt-in: the governed constructions never pass a reconciler.
+      if(gate.closed&&this.reconcileHeld!==undefined){
+        await this.reconcileHeld(event.sessionID)
+        if(this.closed)nativeUnavailable()
+        const current=this.gates.get(event.sessionID)
+        if(current!==gate||current.closed)nativeUnavailable()
+      }
       await this.admitTool(event.sessionID)
     }
   }

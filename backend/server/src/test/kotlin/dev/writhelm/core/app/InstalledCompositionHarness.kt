@@ -78,8 +78,8 @@ internal class InstalledCompositionHarness(private val root:Path,private val wor
     var broker=newBroker();private set
     private val passive=AutomaticPassiveDeployment(root.resolve("worktrees"),privateRoot,git,Digest.of(Files.readAllBytes(git)))
     private fun newManager()=SharedH1ControllerRuntime(instance.app,router,privateRoot.resolve("controllers"),shared,
-        configuration={source,area->
-            val observer=LinuxNativeRuntimeEnvironment(nativeOrigin,registration,source,plugin,area,
+        configuration={binding,area->
+            val observer=LinuxNativeRuntimeEnvironment(nativeOrigin,registration,binding.workRoot,plugin,area,
                 PinnedNativeExecutable("2.2.5",Digest.parse("8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050")),privateRoot)
             object:RuntimeConfigurationObservation {
                 override fun observe(epoch:String):Digest? {

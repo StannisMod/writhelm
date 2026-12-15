@@ -36,6 +36,7 @@ class PlannerRegistrationEndpointTest {
 
     private fun openFixture(work:Path,
         observation:(sessionId:String)->PlannerRegistrationEndpoint.ObservedPlannerSession,
+        configure:(LinuxTestClientEnrollment.Controller)->JsonValue={obj()},
         block:(LinuxTestClientEnrollment,PlannerRegistrationEndpoint,Path,ByteArray)->Unit) {
         val git=Path.of("/usr/bin/git").toRealPath()
         val privateRoot=root.resolve("private")
@@ -45,7 +46,7 @@ class PlannerRegistrationEndpointTest {
                 instance.anchorProjectId,instance.ownerToken,LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git))),
                 "http://127.0.0.1:18679") {LinuxTestClientEnrollment.ObservedTestClientSession(it,work,null)}
             val proof=ByteArray(32).also {SecureRandom().nextBytes(it)}
-            val endpoint=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof) {_,_,id->observation(id)}
+            val endpoint=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,{_,_,id->observation(id)},configure)
             try{block(broker,endpoint,privateRoot,proof)}finally{endpoint.close()}
         }
     }
@@ -59,8 +60,10 @@ class PlannerRegistrationEndpointTest {
 
     @Test fun primaryChatBindsToPlannerWithSharedCustodyAndIdempotentReRegistration() {
         val work=Files.createDirectory(root.resolve("source"))
+        val configured=mutableListOf<String>()
         openFixture(work,{id->PlannerRegistrationEndpoint.ObservedPlannerSession(
-            LinuxTestClientEnrollment.ObservedTestClientSession(id,work,null,agent="build"),"all","2.4.2")}) {_,endpoint,privateRoot,_->
+            LinuxTestClientEnrollment.ObservedTestClientSession(id,work,null,agent="build"),"all","2.4.2")},
+            configure={binding ->configured.add(requireNotNull(binding.nativeSessionId));obj()}) {_,endpoint,privateRoot,_->
             val first=registered(endpoint.read(body(directory=work)))
             val projectId=first.getValue("projectId").string()
             assertEquals("ses_register_one",first.getValue("sessionID").string())
@@ -91,6 +94,10 @@ class PlannerRegistrationEndpointTest {
             assertEquals("pw-456",record.getValue("password").string())
             val sessions=assertIs<JArray>(record.getValue("sessions")).values.map {it.string()}.toSet()
             assertContains(sessions,"ses_register_one");assertContains(sessions,"ses_register_two")
+            // B1: every registration read triggers the controller-runtime activation with the
+            // enrolled controller; the idempotent re-registration re-triggers it (the runtime
+            // itself must stay duplicate-free, pinned separately).
+            assertEquals(listOf("ses_register_one","ses_register_one","ses_register_two"),configured)
         }
     }
 
@@ -197,7 +204,8 @@ class PlannerRegistrationEndpointTest {
             val proof=ByteArray(32).also {SecureRandom().nextBytes(it)}
             val encoded=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(proof)
             val reader=TestClientPlannerServeReader()
-            val endpoint=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,reader::observe)
+            val endpoint=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,reader::observe,
+                {obj()})
             val port=java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1")).use {it.localPort}
             val origin="http://127.0.0.1:$port"
             val adapter=HttpAdapter(WrithelmService(instance.app),HttpProfile(origin),registrationEndpoint=endpoint)

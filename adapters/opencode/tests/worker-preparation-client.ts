@@ -977,7 +977,7 @@ const bridge=new ProtectedNativeBridge(registry,custody,sessionID,cfg.hostId)
 const adapter=new ConnectedNativeAdapter(ctx,native.session,bridge,cfg.hostId)
 const deployment=new LinuxNativeCustody(path.join(cfg.root,"bootstrap"),[cfg.sourceRoot,cfg.worktreeParent]);await deployment.initialize()
 const makeInitial=()=>new NativeInitialAdapter(ctx,native,registry,custody,deployment,sessionID,
-  ()=>false,undefined,undefined,undefined,undefined,undefined,cfg.canonicalInterruption===true||cfg.canonicalProcessDeath===true||cfg.canonicalBindingRace===true||Boolean(cfg.canonicalStartupFault))
+  ()=>false,undefined,undefined,undefined,undefined,undefined,undefined,cfg.canonicalInterruption===true||cfg.canonicalProcessDeath===true||cfg.canonicalBindingRace===true||Boolean(cfg.canonicalStartupFault))
 const initial=makeInitial();await initial.register()
 let workerSession:string|undefined
 let retentionWrites=0

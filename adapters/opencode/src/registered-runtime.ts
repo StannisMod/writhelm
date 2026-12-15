@@ -14,6 +14,12 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { ModelReads } from "./model-read.js"
 import { primaryInstructions } from "./native-primary.js"
 import { contextJSON } from "./native-context-codec.js"
+import { nativeUnavailable } from "./native-runtime-client.js"
+import {
+  ensureRegisteredWorkerContext, recoverRegisteredWorkerContexts, registeredAssignmentPreflight,
+  registeredAssignmentResolver, registeredAssignmentRole, registeredStatus, satelliteRegisteredAssignment,
+  waitForSatelliteWorkerContext, type RegisteredAssignment, type RegisteredWorkerContext
+} from "./registered-workers.js"
 
 /** Session-keyed runtime for chats registered through the human interface
  * (H1-PLANNER-REGISTRATION-001, A2). It loads in the satellite branch of nativePrimaryPlugin —
@@ -80,6 +86,17 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
         return
       }
       if (binding === undefined) {
+        // B2: an assignment session of a satellite worker context keeps exactly its role's
+        // tool surface (the governed reviewer/executor split). The lookup is custody-only; a
+        // read failure degrades closed (the writhelm_* cut below) because an unverifiable
+        // session must never keep a role surface it cannot prove.
+        let assignment: RegisteredAssignment | undefined
+        try { assignment = await satelliteRegisteredAssignment(root, event.sessionID) }
+        catch { assignment = undefined }
+        if (assignment !== undefined) {
+          registeredAssignmentRole(event, assignment)
+          return
+        }
         // Unregistered chats keep every ordinary tool and right; only the registered planner
         // surface is cut from them.
         for (const name of Object.keys(event.tools)) if (name.startsWith("writhelm_")) delete event.tools[name]
@@ -99,8 +116,86 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
       }
       event.system.push({ type: "text", text: primaryInstructions + "\nCanonical projectId: " + binding.projectId })
     }))
-    // Tools NOT registered on the satellite in A2, each with the concrete channel/object it
-    // still lacks (full re-pointing is A4/B work with its own gates):
+    // Assignment admission (B2): every location instance routes its own events for sessions a
+    // satellite worker context owns through that context's governed admission machinery — the
+    // same per-location delegation the governed serve's worker locations use. Every other
+    // session (ordinary user chats, unregistered worktrees) is untouched; a retained assignment
+    // whose context is not reconstructed yet waits bounded for recovery and then holds. The
+    // constructing location keeps exactly one admission path: its instance carries the direct
+    // adapter/initial hook sets, so the delegation below skips sessions it already covers.
+    const routedAssignment = async (sessionID: string): Promise<RegisteredAssignment & { context: RegisteredWorkerContext } | undefined> => {
+      const found = await satelliteRegisteredAssignment(root, sessionID)
+      if (found === undefined) return undefined
+      if (found.context !== undefined) {
+        const context = found.context
+        return { ...found, context }
+      }
+      const context = await waitForSatelliteWorkerContext(root, ctx, found.controllerId)
+      const recovered = context === undefined ? undefined : await satelliteRegisteredAssignment(root, sessionID)
+      if (recovered === undefined) throw new Error("Writhelm registered worker admission held")
+      const recoveredContext = recovered.context
+      if (recoveredContext === undefined) throw new Error("Writhelm registered worker admission held")
+      return { ...recovered, context: recoveredContext }
+    }
+    const admit = async (sessionID: string, route: (context: RegisteredWorkerContext) => Promise<void>) => {
+      const found = await routedAssignment(sessionID)
+      if (found === undefined) return
+      if (found.context.directTargets.has(ctx)) return // the direct hook set on this target covers it
+      await route(found.context)
+    }
+    registrations.push(await ctx.session.hook("prompt", async event =>
+      await admit(event.sessionID, async context => {
+        if (context.connected.owns(event.sessionID)) await context.connected.admitTool(event.sessionID)
+        else if (context.initial.managed(event.sessionID)) await context.initial.admitPrompt(event)
+        else throw new Error("Writhelm registered worker admission held")
+      })))
+    registrations.push(await ctx.session.hook("context", async event =>
+      await admit(event.sessionID, async context => {
+        if (context.connected.owns(event.sessionID)) await context.connected.admitContext(event.sessionID)
+        else if (context.initial.managed(event.sessionID)) {
+          await context.initial.admitContext(event.sessionID, event)
+          await context.observeAssignmentContext(event)
+        } else throw new Error("Writhelm registered worker admission held")
+      })))
+    registrations.push(await ctx.session.hook("model.request", async event =>
+      await admit(event.sessionID, async context => {
+        if (event.kind !== "primary") nativeUnavailable() // no context-extraction machinery exists on the satellite
+        if (context.connected.owns(event.sessionID)) await context.connected.admitTool(event.sessionID)
+        else if (context.initial.managed(event.sessionID)) await context.initial.admitModel(event)
+        else throw new Error("Writhelm registered worker admission held")
+      })))
+    registrations.push(await ctx.session.hook("title", async event => {
+      if (await satelliteRegisteredAssignment(root, event.sessionID) !== undefined)
+        event.result = "Writhelm — registered worker" // no model-driven titles for assignment sessions
+    }))
+    // Unsupported context extraction stays explicitly held for assignment sessions, exactly like
+    // the governed worker hosts; ordinary sessions are untouched by the guard above.
+    for (const hook of ["generate", "compaction"] as const)
+      registrations.push(await ctx.session.hook(hook, async event => {
+        if (await satelliteRegisteredAssignment(root, event.sessionID) !== undefined) nativeUnavailable()
+      }))
+    registrations.push(await ctx.tool.hook("execute.before", async event =>
+      await admit(event.sessionID, async context => {
+        if (context.connected.owns(event.sessionID)) await context.connected.admitTool(event.sessionID, event.tool)
+        else if (context.initial.managed(event.sessionID)) await context.initial.admitTool(event.sessionID, event.tool)
+        else throw new Error("Writhelm registered worker admission held")
+      })))
+    // B0 measured permission.evaluate gates builtin actions only (plugin tools stay gated by
+    // the handler checks, execute.before and the context hook above); this is the builtin lane.
+    registrations.push(await ctx.permission.hook("evaluate", async event => {
+      try {
+        await admit(event.sessionID, async context => {
+          if (context.connected.owns(event.sessionID)) await context.connected.admitTool(event.sessionID)
+          else if (context.initial.managed(event.sessionID)) await context.initial.admitTool(event.sessionID)
+          else throw new Error("Writhelm registered worker admission held")
+        })
+      } catch (error) {
+        event.effect = "deny"
+        event.message = error instanceof Error ? error.message : "Writhelm registered worker admission held"
+      }
+    }))
+    // Tools still NOT registered on the satellite, each with the concrete channel/object it
+    // lacks (full re-pointing is A4/B work with its own gates):
     // - writhelm_knowledge_read, writhelm_propose_document, writhelm_request_review: their
     //   handlers live in the governed governor (native-primary.ts) and dispatch through
     //   NativeCredentialRegistry.planningKnowledgeChannel — a service-verified controller
@@ -113,20 +208,84 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
     // - writhelm_schema: the installation-selected contract schemas are wired into the governed
     //   governor's configuration, not into the registration records.
     // - writhelm_request_launch_order: the native owner-order/launch-admission lane
-    //   (owner-orders custody plus NativeLaunchAdmission of the governed runtime).
+    //   (owner-orders custody plus NativeLaunchAdmission of the governed runtime); the
+    //   satellite's worker chain relies on the service's own admission plus the registration
+    //   gate (owner decision noted as an open question for B).
     // - writhelm_prepare_project, writhelm_prepare_task, writhelm_prepare_staged_task,
-    //   writhelm_prepare_checks, writhelm_prepare_dispatch, writhelm_prepare_worker,
-    //   writhelm_start_worker, writhelm_activate_dispatch, writhelm_activate_candidate,
-    //   writhelm_prepare_review_inputs, writhelm_resume_review_inputs,
-    //   writhelm_start_candidate_review, writhelm_candidate_review_report,
-    //   writhelm_project_checks, writhelm_resume_task, writhelm_recovery_status: registered
-    //   only inside startProtectedNativeRuntime; every handler closes over the protected
-    //   native runtime — the transportOrigin+transportProof channel, the native custody root,
-    //   the NativeCredentialRegistry, project preparation, launch admission and recovery
-    //   state — none of which the registration records can name.
+    //   writhelm_prepare_checks, writhelm_prepare_dispatch, writhelm_activate_dispatch,
+    //   writhelm_activate_candidate, writhelm_prepare_review_inputs,
+    //   writhelm_resume_review_inputs, writhelm_start_candidate_review,
+    //   writhelm_candidate_review_report, writhelm_project_checks, writhelm_resume_task,
+    //   writhelm_recovery_status: registered only inside startProtectedNativeRuntime; their
+    //   handlers close over governed-serve machinery the registration records cannot name.
+    //   writhelm_prepare_worker and writhelm_start_worker ARE delivered here (B2) through the
+    //   satellite worker contexts; writhelm_status is the read-only planner view.
     // - writhelm_import_command, writhelm_import_read: importer-role tools gated by the
     //   governed import-mode machinery.
-    registrations.push(await registerConnectedWorkTools(ctx, resolver, undefined, reads))
+    const assignmentResolver = registeredAssignmentResolver(root, requests, resolver)
+    registrations.push(await registerConnectedWorkTools(ctx, assignmentResolver, registeredAssignmentPreflight(), reads,
+      undefined, undefined, async (actual: ToolContext) => {
+        const found = await satelliteRegisteredAssignment(root, actual.sessionID)
+        if (found?.context === undefined) throw new Error("Unbound native context observation")
+        return await found.context.assignmentDescriptor(actual)
+      }))
+    // Planner worker surface (B2): prepare/start run the governed machinery of this chat's own
+    // satellite worker context; status is read-only over retained custody. Every handler
+    // re-verifies the registration binding per execute (the double gate behind the context
+    // hook), and plugin tools carry options:{codemode:false} (the B0 production shape).
+    registrations.push(await ctx.tool.transform(editor => {
+      editor.add({
+        name: "writhelm_prepare_worker",
+        description: "Reserve an exact ready task, create a passive native receiver on this serve, enroll its bounded credential and bind. No model wake/start. Input JSON: task key, manifest reference, profile key, resources, reviewSubjects. Retry original preparationId after uncertain reply; never create a new identity to bypass a refusal.",
+        input: { type: "object", additionalProperties: false, required: ["json"], properties: { json: { type: "string", maxLength: 16384 }, preparationId: { type: "string", maxLength: 36 } } },
+        execute: async (input, actual: ToolContext) => {
+          if (!input || typeof input !== "object" || Object.keys(input).some(k => !["json", "preparationId"].includes(k))) nativeUnavailable()
+          const i = input as { json?: unknown; preparationId?: unknown }
+          if (typeof i.json !== "string" || Buffer.byteLength(i.json) > 16384 ||
+            i.preparationId !== undefined && typeof i.preparationId !== "string") nativeUnavailable()
+          const binding = await registeredSessionBinding(root, actual.sessionID)
+          if (binding === undefined) throw new Error("Unregistered chat")
+          const context = await ensureRegisteredWorkerContext(ctx, root, binding)
+          const caller = await context.registry.resolve(actual)
+          if (caller?.scope !== "controller" || actual.sessionID !== binding.sessionId) nativeUnavailable()
+          await context.registry.sourceIdentity(actual.sessionID, actual.signal)
+          if (context.preparations === undefined)
+            return { content: contextJSON({ phase: "preparation-held", reason: context.preparationHeldReason ?? "No passive deployment profile is configured; service/native qualification is not inferred" }) }
+          return { content: contextJSON(await context.preparations.run(i.json, actual, i.preparationId)) }
+        },
+        options: { codemode: false }
+      })
+      editor.add({
+        name: "writhelm_start_worker",
+        description: "Prepare an exact bound assignment without waking it, confirm canonical ACTIVE and final permissions, then send its single initial normal prompt. Does not assert completion/fencing. JSON: assignment selector and exact binding reference. Retry original startId after uncertainty, never new native IDs.",
+        input: { type: "object", additionalProperties: false, required: ["json"], properties: { json: { type: "string", maxLength: 16384 }, startId: { type: "string", maxLength: 36 } } },
+        execute: async (input, actual: ToolContext) => {
+          if (!input || typeof input !== "object" || Object.keys(input).some(k => !["json", "startId"].includes(k))) nativeUnavailable()
+          const i = input as { json?: unknown; startId?: unknown }
+          if (typeof i.json !== "string" || Buffer.byteLength(i.json) > 16384 ||
+            i.startId !== undefined && typeof i.startId !== "string") nativeUnavailable()
+          const binding = await registeredSessionBinding(root, actual.sessionID)
+          if (binding === undefined) throw new Error("Unregistered chat")
+          const context = await ensureRegisteredWorkerContext(ctx, root, binding)
+          return { content: contextJSON(await context.initialStart.run(i.json, actual, i.startId)) }
+        },
+        options: { codemode: false }
+      })
+      editor.add({
+        name: "writhelm_status",
+        description: "Read-only Writhelm registration status on this serve: satellite worker contexts, retained assignments and recovery holds. Counts and identities only; no tokens, proofs, paths or transcripts.",
+        input: { type: "object", additionalProperties: false, properties: {} },
+        execute: async (_input, actual: ToolContext) => {
+          const binding = await registeredSessionBinding(root, actual.sessionID)
+          if (binding === undefined) throw new Error("Unregistered chat")
+          return { content: contextJSON(await registeredStatus(root)) }
+        },
+        options: { codemode: false }
+      })
+    }))
+    // Load-time recovery (D5): reconstruct retained worker contexts in the background so a
+    // restarted serve re-attaches its assignments before they are needed. Failures stay holds.
+    void recoverRegisteredWorkerContexts(ctx, root).catch(() => { /* held recovery never breaks the chat */ })
     return { async dispose() { for (const registration of registrations.reverse()) await registration.dispose() } }
   } catch (error) {
     for (const registration of registrations.reverse()) await registration.dispose().catch(() => { /* partial teardown */ })

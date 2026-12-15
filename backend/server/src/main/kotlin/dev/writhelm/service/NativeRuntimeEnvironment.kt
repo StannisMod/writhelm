@@ -41,13 +41,83 @@ internal data class PassiveRuntimeLayout(val repository:UUID,val worktreeParent:
     }
 }
 
+/** One retained registered-serve record (H1-PLANNER-REGISTRATION-001): the protected file the
+ * planner-registration endpoint wrote, with its closed-shape fields already validated. The
+ * password exists only inside protected reads and observation headers, never in replies,
+ * retained dispatches or logs. */
+internal class RegisteredServeRecord(val file:Path,val url:String,internal val password:String,
+    val version:String,internal val sessions:List<String>)
+
+/** Closed-shape reader of one retained registered-serve record: exactly the fields the
+ * planner-registration endpoint writes, the same literal-loopback url, password and version
+ * rules the endpoint enforced before retention, and at most 64 registered sessions. Malformed
+ * or foreign records fail honestly; no caller may fall back to another credential source. */
+internal fun registeredServeRecord(file:Path):RegisteredServeRecord {
+    val fields=(StrictJson.decode(protectedRuntimeBytes(file.parent,file,65536)) as JObject).entries
+    require(fields.keys==setOf("formatVersion","kind","url","password","version","sessions") &&
+        fields.getValue("formatVersion").long()==1L && fields.getValue("kind").string()=="registered-serve")
+    val url=fields.getValue("url").string();HttpProfile(url)
+    val password=fields.getValue("password").string()
+    require(password.length in 1..256 && password.none {it=='\r' || it=='\n'})
+    val version=fields.getValue("version").string();require(version in setOf("2.2.5","2.4.2"))
+    val sessions=(fields.getValue("sessions") as? JArray)?.values ?: error("Registered serve sessions unavailable")
+    require(sessions.size<=64 && sessions.all {it is JString && it.string().matches(Regex("ses_[A-Za-z0-9_-]{1,240}"))})
+    return RegisteredServeRecord(file,url,password,version,sessions.map {it.string()})
+}
+
+/** Bounded selection of the retained serve record naming one registered session (B1): planner
+ * registration retains one protected record per serve origin listing at most 64 sessions, and a
+ * relaunching desktop rotates origins, so the NEWEST record naming the session is the most
+ * recently confirmed serve. No record naming the session means the controller was born from the
+ * paired admission path. The scan is bounded (records are few, at most 128 retained origins);
+ * saturation holds honestly instead of silently truncating into a wrong credential source. */
+internal fun registeredServeForSession(serveCustody:Path,sessionId:String):RegisteredServeRecord? {
+    require(sessionId.matches(Regex("ses_[A-Za-z0-9_-]{1,240}")))
+    if(!Files.isDirectory(serveCustody,LinkOption.NOFOLLOW_LINKS))return null
+    val records=Files.list(serveCustody).use {stream ->stream.filter {file ->
+        val name=file.fileName.toString();name.endsWith(".serve") && !name.startsWith(".")}.toList()}
+    require(records.size<=128){"Registered serve custody is unbounded"}
+    val ordered=records.sortedWith(compareByDescending<Path> {Files.getLastModifiedTime(it,LinkOption.NOFOLLOW_LINKS)}
+        .thenByDescending {it.fileName.toString()})
+    for(record in ordered) {
+        val serve=registeredServeRecord(record)
+        if(serve.sessions.contains(sessionId))return serve
+    }
+    return null
+}
+
 /** Independent service-side observation of actual authenticated native configuration, deployed plugin
  * bytes, system-Git compatibility and storage identity. A catalogue cannot observe itself. This is not evidence that
  * permissions/accounting/compaction/durability BEHAVE correctly: the registered checks supply that.
  * Bodies may contain provider configuration; only their digest leaves this adapter, never raw JSON. */
-internal class LinuxNativeRuntimeEnvironment(private val nativeOrigin:String,private val registration:Path,
+internal class LinuxNativeRuntimeEnvironment private constructor(private val nativeOrigin:String,
+    private val pairedRegistration:Path?,private val serveRecord:RegisteredServeRecord?,
     private val sourceRoot:Path,private val pluginRoot:Path,private val controllerRoot:Path,
     private val pin:PinnedNativeExecutable,private val privateRoot:Path):RuntimeConfigurationObservation {
+    /** Paired-installation credential source (unchanged): the native CLI's own registration file,
+     * re-read per observation. */
+    constructor(nativeOrigin:String,registration:Path,sourceRoot:Path,pluginRoot:Path,controllerRoot:Path,
+        pin:PinnedNativeExecutable,privateRoot:Path):this(nativeOrigin,registration,null,sourceRoot,pluginRoot,controllerRoot,pin,privateRoot)
+    /** Registered-serve credential source (H1-PLANNER-REGISTRATION-001 B1): the protected .serve
+     * record retained by planner registration. The observed origin comes from the record and the
+     * executable pin carries the record's validated version; the record is re-read per observation
+     * exactly like the paired file, so a replaced record on the same origin is picked up while a
+     * rotated (dead) origin keeps failing honestly, never falling back to the paired file. */
+    constructor(serve:RegisteredServeRecord,sourceRoot:Path,pluginRoot:Path,controllerRoot:Path,
+        executableDigest:Digest,privateRoot:Path):this(serve.url,null,serve,sourceRoot,pluginRoot,controllerRoot,
+        PinnedNativeExecutable(serve.version,executableDigest),privateRoot)
+    private fun authorization():String {
+        val serve=serveRecord
+        if(serve!=null) {
+            val current=registeredServeRecord(serve.file)
+            require(current.url==nativeOrigin)
+            return "Basic "+Base64.getEncoder().encodeToString(("opencode:"+current.password).toByteArray())
+        }
+        val paired=requireNotNull(pairedRegistration)
+        val f=(StrictJson.decode(protectedRuntimeBytes(paired.parent,paired,65536)) as JObject).entries
+        require(f.getValue("url").string()==nativeOrigin)
+        return "Basic "+Base64.getEncoder().encodeToString(("opencode:"+f.getValue("password").string()).toByteArray())
+    }
     private val http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build()
     // Trusted startup selects this installed artifact. Recapture must not silently bless changed
     // plugin bytes in the same process merely because they produce another configuration digest.
@@ -96,9 +166,7 @@ internal class LinuxNativeRuntimeEnvironment(private val nativeOrigin:String,pri
         val layout=PassiveRuntimeLayout.read(controllerRoot) ?: return null
         val git=dev.writhelm.core.store.LinuxSystemGit.observe(layout.git,dev.writhelm.core.store.LinuxSystemGit.Profile.WORKTREE)
         require(listOf(privateRoot,sourceRoot).none {layout.worktreeParent.startsWith(it)||it.startsWith(layout.worktreeParent)})
-        val f=(StrictJson.decode(protectedRuntimeBytes(registration.parent,registration,65536)) as JObject).entries
-        require(f.getValue("url").string()==nativeOrigin)
-        val authorization="Basic "+Base64.getEncoder().encodeToString(("opencode:"+f.getValue("password").string()).toByteArray())
+        val authorization=authorization()
         val info=(StrictJson.decode(get("/api/info",authorization)) as JObject).entries
         require(info.getValue("version").string()==pin.version)
         val config=get("/api/config?location%5Bdirectory%5D="+URLEncoder.encode(sourceRoot.toString(),Charsets.UTF_8),authorization)

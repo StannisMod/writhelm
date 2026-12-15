@@ -322,3 +322,8 @@
 !/adapters/opencode/src/registered-runtime.ts
 !/adapters/opencode/tests/registered-sessions.test.ts
 !/adapters/opencode/tests/registered-runtime.test.ts
+# H1-PLANNER-REGISTRATION-001 B2: satellite worker runtime (locator reader + per-controller
+# machinery) on the user's own serve.
+!/adapters/opencode/src/registered-controllers.ts
+!/adapters/opencode/src/registered-workers.ts
+!/adapters/opencode/tests/registered-workers.test.ts

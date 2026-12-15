@@ -22,7 +22,7 @@ import { createServer } from "node:net"
 import { provisionExecutionDeployment } from "../src/primary-bootstrap.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
-async function fixture(template="executor-v1",serviceRechecksAccess=false,armBeforeDispatch=false,assignedReceiver=false,nativePermissionClient?:OpenCodeClient,legacyDenyAll=false,staged=false,generation=0,nativeVersion="2.2.5"){
+async function fixture(template="executor-v1",serviceRechecksAccess=false,armBeforeDispatch=false,assignedReceiver=false,nativePermissionClient?:OpenCodeClient,legacyDenyAll=false,staged=false,generation=0,nativeVersion="2.2.5",reconcileHeld?:(sessionID:string)=>Promise<void>){
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
   const root=await fs.mkdtemp(path.join(base,"initial-")),work=path.join(root,"work");await fs.mkdir(work)
   const hooks=new Map<string,(e:any)=>Promise<void>>(),instructions:Array<{key:string;value:string}>=[],messages:any[]=[]
@@ -116,7 +116,7 @@ async function fixture(template="executor-v1",serviceRechecksAccess=false,armBef
   let cooperative=false,cooperativeReads=0,expireCooperative=false
   const create=()=>new NativeInitialAdapter(ctx,native,registry,custody,deployment,assignedReceiver?envelope.nativeSessionId:"ses_controller",()=>false,undefined,checkPolicy,
     async(sessionID,bindingJSON)=>sessionID===envelope.nativeSessionId&&bindingJSON===contextJSON(binding)&&
-      cooperative&&(!expireCooperative||++cooperativeReads===1),undefined,undefined,armBeforeDispatch,assignedReceiver)
+      cooperative&&(!expireCooperative||++cooperativeReads===1),undefined,undefined,reconcileHeld,armBeforeDispatch,assignedReceiver)
   const adapter=create();admissionAdapter=adapter;await adapter.register()
   return {adapter,hooks,envelope,root,event,admission:(purpose:string)=>contextJSON({subject:{assignmentId:id(2),executionGeneration:String(generation),bindingJSON:contextJSON(binding)},
       sessionID:envelope.nativeSessionId,profileJSON:contextJSON(profile),purpose,epoch:"b".repeat(64)}),
@@ -1298,6 +1298,39 @@ test("active worker accepts follow-up input without replaying launch, but still 
     await assert.rejects(f.adapter.admitPrompt({...followup,messageID:f.envelope.messageId} as never),
       "The original launch message ID must still bind its exact envelope")
     f.revoke();await assert.rejects(f.adapter.admitPrompt(followup as never))
+  }finally{await f.adapter.close()}
+})
+
+test("a follow-up on a still-held gate gets one bounded per-session reconciliation and still fails closed without a re-release",async()=>{
+  let adapter!:NativeInitialAdapter,calls=0,mode:"count"|"restore"="count"
+  const f=await fixture("executor-v1",false,true,false,undefined,false,false,0,"2.2.5",
+    async sessionID=>{calls++
+      assert.equal(sessionID,f.envelope.nativeSessionId,"Reconciliation is scoped to exactly the prompted session")
+      if(mode==="restore")await adapter.restore(sessionID)})
+  adapter=f.adapter
+  try{
+    await f.adapter.prepare(f.subject,id(3))
+    await f.adapter.prepareLaunch(f.subject,id(3))
+    await f.adapter.deliver(f.subject,id(3))
+    await f.adapter.awaitBoundary(f.envelope.nativeSessionId,new AbortController().signal)
+    f.active()
+    const followup={sessionID:f.envelope.nativeSessionId,messageID:"msg_reconcile",
+      prompt:{text:"Held receiver follow-up after a stale-record restore"},metadata:{},delivery:"queue"}
+    // A reconciliation that does not re-release the gate keeps the receiver held: exactly one
+    // bounded call, then fail-closed. The lane never widens into an unconditional admit.
+    await assert.rejects(f.adapter.admitPrompt(followup as never))
+    assert.equal(calls,1,"A held follow-up reconciles exactly once before failing closed")
+    // The production-shaped reconciliation (re-running exactly this session's restore against
+    // current records) re-releases the active receiver and admits the follow-up — the stale
+    // pre-restart serve-record race a load-time recovery can leave behind.
+    mode="restore"
+    await f.adapter.admitPrompt(followup as never)
+    assert.equal(calls,2)
+    assert.equal(f.wakes(),1,"Reconciliation must not replay the initial prompt")
+    // An open gate never reconciles: the bounded retry exists only for the held lane.
+    mode="count"
+    await f.adapter.admitPrompt({...followup,messageID:"msg_reconcile_2"} as never)
+    assert.equal(calls,2,"An already-admitted follow-up lane does not reconcile")
   }finally{await f.adapter.close()}
 })
 

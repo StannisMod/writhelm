@@ -142,7 +142,7 @@ export async function createBoundWorkerRuntime(ctx:Plugin.Context,native:OpenCod
         const adapter=new NativeInitialAdapter(ctx,native,registry,custody,deployment,sessionID,()=>false,
           undefined,async(sid,profile)=>{const b=await registry.inspect(sid);if(!b)nativeUnavailable()
             await registry.sourceIdentity(sid);await policy.check(sid,b.workRoot,profile);await registry.sourceIdentity(sid)},
-          undefined,undefined,undefined,true,true)
+          undefined,undefined,undefined,undefined,true,true)
         initials.set(sessionID,adapter)
         for(const [target,location]of locations)location.registrations.push(await adapter.register(target))
       }

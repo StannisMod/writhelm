@@ -344,7 +344,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
   },checkContextPolicy,(sessionID,bindingJSON)=>adapter.sameBindingCooperativelyPaused(sessionID,bindingJSON),
     (sessionID,bindingJSON)=>adapter.continuedPacketMatches(sessionID,bindingJSON),
     assignment=>{const a=assignment as {key:unknown;generation:unknown}
-       return launchAdmission.assignment(a.key,a.generation,new AbortController().signal)},true)
+       return launchAdmission.assignment(a.key,a.generation,new AbortController().signal)},undefined,true)
    let selectInitialExecution:((bindingJSON:string,signal:AbortSignal)=>Promise<NativeInitialExecution|undefined>)|undefined
    const initialStart=new NativeInitialStart(registry,initial,custody,deployment,config.controllerSessionID,config.projectId,launchAdmission,
      (bindingJSON,signal)=>selectInitialExecution?.(bindingJSON,signal)??Promise.resolve(undefined))

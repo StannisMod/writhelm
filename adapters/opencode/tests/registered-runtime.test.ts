@@ -76,7 +76,10 @@ const prepare = async (prefix: string, origin: string): Promise<Fixture> => {
 }
 
 /** Promise-plugin context double: captures every context hook in registration order, the tools
- * added through the transform, and the sessions the layer looks up. */
+ * added through the transform, and the sessions the layer looks up. The B2 per-event hook kinds
+ * (prompt, model.request, title, generate, compaction, execute.before, permission.evaluate)
+ * are accepted and disposed like the real context surface accepts them; only context hooks are
+ * recorded, because the gate's observable contract is the context event. */
 const harness = async (prefix: string) => {
   const serve = await fs.mkdtemp(path.join(base, prefix + "-"))
   const tools = new Map<string, { name: string; execute(input: unknown, actual: ToolContext): Promise<{ content?: unknown }> }>()
@@ -97,11 +100,15 @@ const harness = async (prefix: string) => {
     },
     tool: {
       reload: async () => { },
+      hook: async (_name: string, _callback: (event: unknown) => Promise<void>) => ({ dispose: async () => { } }),
       transform: async (callback: (editor: unknown) => void) => {
         callback({ add: (tool: { name: string; execute: (input: unknown, actual: ToolContext) => Promise<{ content?: unknown }> }) =>
           tools.set(tool.name, tool) })
         return { dispose: async () => { } }
       },
+    },
+    permission: {
+      hook: async (_name: string, _callback: (event: unknown) => Promise<void>) => ({ dispose: async () => { } }),
     },
   } as unknown as Plugin.Context
   return { serve, tools, contextHooks, sessions, ctx }
@@ -120,7 +127,7 @@ test("unregistered chats keep ordinary tools, rights and system; only writhelm_*
   const double = await harness("layer-serve-unregistered")
   const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
   try {
-    assert.equal(double.contextHooks.length, 2, "gate hook plus tool specialization hook")
+    assert.equal(double.contextHooks.length, 3, "gate hook, assignment admission hook plus tool specialization hook")
     const unknown = event("ses_ordinary_chat", ["writhelm_work_command", "writhelm_prepare_task"])
     for (const hook of double.contextHooks) await hook(unknown)
     assert.deepEqual(Object.keys(unknown.tools).sort(), ["bash", "edit"])
@@ -146,8 +153,10 @@ test("registered chats receive the planner instructions and projectId with tools
     assert.equal(registered.system[0].text, "base prompt")
     assert.ok(registered.system[1].text.startsWith(primaryInstructions), "exact planner instructions are delivered")
     assert.ok(registered.system[1].text.endsWith("Canonical projectId: " + fixture.projectId))
-    // The delivered surface is exactly the three scoped-key work tools.
-    assert.deepEqual([...double.tools.keys()].sort(), writhelm)
+    // The delivered surface is the three scoped-key work tools plus the B2 planner worker
+    // surface (prepare/start run the satellite machinery, status is read-only custody).
+    assert.deepEqual([...double.tools.keys()].sort(), [...writhelm, "writhelm_prepare_worker",
+      "writhelm_start_worker", "writhelm_status"].sort())
   } finally { await runtime.dispose() }
 })
 
@@ -300,8 +309,9 @@ test("the Effect shell loads the layer through the SDK promise bridge and degrad
     const exit = await Effect.runPromise(Effect.exit(Effect.scoped(
       Effect.gen(function* () { yield* registerSatelliteRegisteredRuntime(ctx as never) }))))
     assert.equal(exit._tag, "Success", "the bridge loads the whole layer without dying")
-    assert.deepEqual([...tools.keys()].sort(), writhelm)
-    assert.equal(hooks.length, 2, "gate hook plus tool specialization hook through the bridge")
+    assert.deepEqual([...tools.keys()].sort(), [...writhelm, "writhelm_prepare_worker",
+      "writhelm_start_worker", "writhelm_status"].sort())
+    assert.equal(hooks.length, 3, "gate hook, assignment admission hook plus tool specialization hook through the bridge")
     const fire = async (event: { sessionID: string; tools: Record<string, unknown> }) => {
       for (const hook of hooks) await Effect.runPromise(hook(event))
     }

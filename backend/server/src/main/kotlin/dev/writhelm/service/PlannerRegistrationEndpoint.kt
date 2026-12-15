@@ -28,11 +28,15 @@ import java.util.UUID
  * is identifiable) and its directory must match the request. Registration reuses the enrollment
  * broker, so the chat receives the same approval-client custody records the paired-serve
  * admission writes, and re-registering the same session in the same project is idempotent.
+ * The endpoint also triggers the same controller-runtime activation the paired activate-session
+ * used to trigger (B1): the supplied callback runs after enrollment and serve retention, so a
+ * successfully registered planner is immediately reachable through the controller runtime.
  * The reply carries no credential material. The serve's credentials are retained protected,
  * keyed by the serve origin, for later control-plane observation of registered serves. */
 internal class PlannerRegistrationEndpoint(private val broker:LinuxTestClientEnrollment,
     private val serveCustody:Path,proof:ByteArray,
-    private val observe:(origin:String,authorization:String,sessionId:String)->ObservedPlannerSession):AutoCloseable {
+    private val observe:(origin:String,authorization:String,sessionId:String)->ObservedPlannerSession,
+    private val configure:((LinuxTestClientEnrollment.Controller)->JsonValue)?=null):AutoCloseable {
     private val proof=proof.copyOf().also {require(it.size==32)}
     @Volatile private var closed=false
     /** Serve-side observation input for one registration: the session identity read from the
@@ -74,6 +78,18 @@ internal class PlannerRegistrationEndpoint(private val broker:LinuxTestClientEnr
         if(observedDirectory!=canonicalDirectory)stop("INVALID_INPUT",400)
         val controller=broker.enrollObservedSession(observed.session)
         retainServe(url,password,observed.serveVersion,sessionId,canonicalDirectory)
+        // Controller-runtime activation the paired activate-session used to trigger (B1 D3):
+        // after the shared enrollment and serve retention the registered planner reaches
+        // /internal/native/v1 like any admission-born controller, without a paired serve. The
+        // activation runs AFTER the serve record is retained, so the controller-runtime
+        // configuration already resolves this registration's credentials. A failure fails the
+        // registration honestly while every retained record stays in place; re-registration
+        // re-runs enrollment and activation idempotently, so the partial state recovers.
+        val activation=configure ?: stop("UNAVAILABLE",503)
+        try {activation(controller)}
+        catch(fault:ServiceFault){throw fault}
+        catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
+        catch(_:Exception){stop("UNAVAILABLE",503)}
         return ServiceReply(200,obj("formatVersion" to num(1),"kind" to str("planner-registered"),
             "sessionID" to str(sessionId),"projectId" to uuid(controller.projectId),
             "directory" to str(canonicalDirectory.toString())))
