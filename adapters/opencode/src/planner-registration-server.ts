@@ -7,6 +7,7 @@ import type { Plugin } from "@opencode/plugin/effect"
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { closedObject } from "./native-runtime-client.js"
 import { exactJSON } from "./strict-json.js"
+import { registeredSessionBinding } from "./registered-sessions.js"
 import { PlannerRegistration } from "./planner-registration.js"
 
 /** Server-side handler of the human-interface planner registration RPC
@@ -21,7 +22,9 @@ import { PlannerRegistration } from "./planner-registration.js"
  * Task E adds the draft-first project surfaces on the same proof channel: projectStatus
  * (read-only canonical resolution for the registration offer) and projectInit (project-only
  * retention without any session — the silent empty-project initialization and the explicit
- * offer consent; a redemption of a later session can never register a new directory).
+ * offer consent; a redemption of a later session can never register a new directory), plus
+ * the Task E3 redeem hop the app's main boundary drives for every primary session it watches
+ * being created in an interface-registered project.
  * Credential material never appears in errors or replies. Every load-time failure degrades
  * to an absent RPC, never to a failed plugin load: breaking this serve's plugin load would
  * break the app's GUI bundle delivery through it. */
@@ -198,6 +201,107 @@ export async function projectStatusPlanner(root:string,serveDirectory:string,inp
   return {kind:"project-status",registered:value.registered,directory:value.directory,projectId:value.projectId}
 }
 
+/** The redemption counterpart of serviceMessage: PROJECT_UNREGISTERED is the service's honest
+ * "this directory was never retained by an interface act" answer, not a transport failure. */
+const redeemServiceMessage=(status:number,body:string):Error=>{
+  let code=""
+  try{
+    const parsed:unknown=JSON.parse(body)
+    if(typeof parsed==="object"&&parsed!==null&&typeof (parsed as {code?:unknown}).code==="string")
+      code=(parsed as {code:string}).code
+  }catch{/* transport-level bodies carry no registration code */}
+  if(code==="PROJECT_UNREGISTERED")return refused("проект не зарегистрирован")
+  return serviceMessage(status,body)
+}
+
+/** Task E3 redemption: bind a primary session the interface already registered the project
+ * for. The same proof channel, caller-supplied serve credentials and closed reply convention
+ * as registerPlannerSession; the service refuses an unretained directory with
+ * PROJECT_UNREGISTERED before any serve observation, so a redemption can never widen
+ * registration to a new directory. */
+export async function redeemPlannerSession(root:string,serveDirectory:string,input:unknown):Promise<PlannerRegistrationResult>{
+  const call=plannerRegistrationInput(input)
+  const channel=await serviceChannel(root,serveDirectory)
+  const response=await servicePost(channel,"/internal/redeem/v1",
+    {formatVersion:1,serve:call.serve,session:call.session})
+  if(response.status!==200)throw redeemServiceMessage(response.status,response.text)
+  let reply:Record<string,any>
+  try{reply=closedObject(JSON.parse(response.text),["formatVersion","kind","sessionID","projectId","directory"])}
+  catch{throw refused("некорректный ответ сервиса")}
+  if(reply.formatVersion!==1||reply.kind!=="planner-registered"||
+    reply.sessionID!==call.session.id||
+    typeof reply.projectId!=="string"||typeof reply.directory!=="string"||reply.directory!==call.session.directory)
+    throw refused("некорректный ответ сервиса")
+  return {kind:"planner-registered",sessionID:reply.sessionID,projectId:reply.projectId,directory:reply.directory}
+}
+
+/** Task E3 redemption coordination (measured on a scratch 2.4.2 serve: the serve learns a
+ * session through the session.created event 25-72ms before that session's first context
+ * assembly). The registered-session runtime begins a pending redemption when it watches a
+ * primary session start in a directory the service already retains as a project; the app's
+ * main boundary — the only credentialed caller on that side — completes it through the redeem
+ * RPC. The planner gate's context hook then waits bounded for exactly this entry, so the first
+ * message assembles against the binding the redemption is writing. One entry per session,
+ * removed when the redemption settles or the entry expires; a main boundary that never calls
+ * leaves only the bounded wait, never a broken chat. Nothing here carries or exposes a
+ * credential. */
+interface PendingRedemption { readonly settled:Promise<void>; readonly settle:()=>void; readonly expiresAt:number; started:boolean }
+const pendingRedemptions=new Map<string,PendingRedemption>()
+const pendingRedemptionCapMillis=10000
+/** The no-caller grace: a healthy main boundary's redeem RPC arrives within tens of
+ * milliseconds of session.created (measured ordering probe; the whole client round trip is
+ * ~15-40ms). An entry that no redeem RPC has marked started within this grace dissolves
+ * early, so a serve without its app's main boundary — a journey harness, a dead main —
+ * holds a first message for the grace, never the whole wait cap. */
+const pendingRedemptionNoCallerGraceMillis=750
+/** Begin the one-per-session pending redemption. Idempotent: a session already pending or
+ * already settled keeps its first outcome. */
+export function beginSessionRedemption(sessionID:string,capMillis:number=pendingRedemptionCapMillis,
+  noCallerGraceMillis:number=pendingRedemptionNoCallerGraceMillis):void{
+  if(pendingRedemptions.has(sessionID))return
+  let settle:()=>void=()=>{}
+  const settled=new Promise<void>(resolve=>{settle=resolve})
+  const entry:PendingRedemption={settled,settle,expiresAt:Date.now()+capMillis,started:false}
+  pendingRedemptions.set(sessionID,entry)
+  const dissolve=()=>{if(pendingRedemptions.get(sessionID)===entry){pendingRedemptions.delete(sessionID);entry.settle()}}
+  setTimeout(dissolve,capMillis).unref?.()
+  // No redeem RPC marked this entry started within the grace: this serve has no live main
+  // boundary driving the redemption, so the bounded wait ends at the grace, not the cap.
+  setTimeout(()=>{if(!entry.started)dissolve()},noCallerGraceMillis).unref?.()
+}
+/** The redeem RPC's alive signal: the entry survives its no-caller grace and now waits only
+ * for the redemption itself (bounded by the entry's own budget). An entry is created started
+ * when the caller arrived before the session watch did. */
+export function markSessionRedemptionStarted(sessionID:string):void{
+  const entry=pendingRedemptions.get(sessionID)
+  if(entry!==undefined){entry.started=true;return}
+  let settle:()=>void=()=>{}
+  const settled=new Promise<void>(resolve=>{settle=resolve})
+  pendingRedemptions.set(sessionID,{settled,settle,expiresAt:Date.now()+pendingRedemptionCapMillis,started:true})
+}
+/** Settle the pending redemption (the redeem RPC finished, whatever its outcome) and remove
+ * the entry: later messages of the session never wait again. */
+export function settleSessionRedemption(sessionID:string):void{
+  const entry=pendingRedemptions.get(sessionID)
+  if(entry===undefined)return
+  pendingRedemptions.delete(sessionID)
+  entry.settle()
+}
+/** The planner gate's bounded wait. Returns whether a pending redemption existed for the
+ * session (the caller then re-reads the binding); the wait itself never exceeds the entry's
+ * own remaining budget or the caller's cap. */
+export async function awaitSessionRedemption(sessionID:string,capMillis:number):Promise<boolean>{
+  const entry=pendingRedemptions.get(sessionID)
+  if(entry===undefined)return false
+  const remaining=Math.max(0,Math.min(capMillis,entry.expiresAt-Date.now()))
+  await Promise.race([entry.settled,new Promise<void>(resolve=>setTimeout(resolve,remaining))])
+  return true
+}
+/** Test isolation: drop every pending entry. */
+export function clearSessionRedemptions():void{
+  for(const [sessionID,entry] of pendingRedemptions){pendingRedemptions.delete(sessionID);entry.settle()}
+}
+
 /** Draft-first project-only registration: retains the project's enrollment custody without
  * any session. The canonical directory comes from the service, so the caller never names
  * where the project actually lands; re-initialization is idempotent service-side. */
@@ -230,5 +334,23 @@ export function registerPlannerRegistrationRpc(ctx:Plugin.Context):Effect.Effect
     register:(input:unknown)=>attempt(()=>registerPlannerSession(root,ctx.location.directory,input)),
     projectStatus:(input:unknown)=>attempt(()=>projectStatusPlanner(root,ctx.location.directory,input)),
     projectInit:(input:unknown)=>attempt(()=>projectInitPlanner(root,ctx.location.directory,input)),
+    // Task E3 redemption hop. A session that already carries a binding answers from that
+    // binding without any service round trip: the redeem endpoint is idempotent, so a
+    // redelivered session.created (a durable stream a restarted main boundary re-reads)
+    // must not turn into a reload of redemptions. The pending entry settles whatever the
+    // outcome, exactly once per session.
+    redeem:(input:unknown)=>attempt(async()=>{
+      const call=plannerRegistrationInput(input)
+      try{
+        markSessionRedemptionStarted(call.session.id)
+        try{
+          const existing=await registeredSessionBinding(root,call.session.id)
+          if(existing!==undefined)
+            return {kind:"planner-registered" as const,sessionID:existing.sessionId,
+              projectId:existing.projectId,directory:existing.directory}
+        }catch{/* an unreadable binding custody falls through to the authoritative service call */}
+        return await redeemPlannerSession(root,ctx.location.directory,input)
+      }finally{settleSessionRedemption(call.session.id)}
+    }),
   }).pipe(Effect.catch(()=>Effect.void))
 }

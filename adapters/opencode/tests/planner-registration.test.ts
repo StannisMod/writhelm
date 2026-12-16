@@ -9,7 +9,9 @@ import path from "node:path"
 import * as http from "node:http"
 import { randomBytes } from "node:crypto"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
-import { plannerRegistrationInput, registerPlannerSession, plannerProjectInput, projectStatusPlanner, projectInitPlanner } from "../src/planner-registration-server.js"
+import { plannerRegistrationInput, registerPlannerSession, plannerProjectInput, projectStatusPlanner, projectInitPlanner,
+  redeemPlannerSession, beginSessionRedemption, markSessionRedemptionStarted, settleSessionRedemption,
+  awaitSessionRedemption, clearSessionRedemptions } from "../src/planner-registration-server.js"
 
 const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
 
@@ -359,4 +361,140 @@ test("planner project init retries a rate-limited admission lane idempotently be
       assert.deepEqual(observed.body,{formatVersion:1,directory:fixture.serveDirectory})
     }
   }finally{server.close()}
+})
+
+test("planner redemption forwards serve credentials over the redeem proof channel and returns the binding",async()=>{
+  let replyDirectory=""
+  const {server,origin,seen}=await startService(()=>({status:200,body:{
+    formatVersion:1,kind:"planner-registered",sessionID:"ses_redeem_unit",
+    projectId:"00000000-0000-4000-a000-000000000004",directory:replyDirectory}}))
+  try{
+    const fixture=await prepare("redeem-channel",origin)
+    replyDirectory=fixture.serveDirectory
+    const result=await redeemPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_redeem_unit",fixture.serveDirectory))
+    assert.equal(result.kind,"planner-registered")
+    assert.equal(result.sessionID,"ses_redeem_unit")
+    assert.equal(result.projectId,"00000000-0000-4000-a000-000000000004")
+    assert.equal(result.directory,fixture.serveDirectory)
+    assert.equal(seen.length,1)
+    assert.equal(seen[0].url,"/internal/redeem/v1")
+    assert.equal(seen[0].proof,fixture.proof)
+    assert.equal(seen[0].authorization,undefined)
+    assert.deepEqual(seen[0].body,{formatVersion:1,
+      serve:{url:origin,password:"pw-123"},
+      session:{id:"ses_redeem_unit",directory:fixture.serveDirectory}})
+  }finally{server.close()}
+})
+
+test("planner redemption maps PROJECT_UNREGISTERED to its own honest refusal before any retry",async()=>{
+  const {server,origin,seen}=await startService(()=>({status:400,body:{
+    formatVersion:1,kind:"error",code:"PROJECT_UNREGISTERED"}}))
+  try{
+    const fixture=await prepare("redeem-unregistered",origin)
+    await refusal(redeemPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_redeem_unit",fixture.serveDirectory)),"проект не зарегистрирован")
+    assert.equal(seen.length,1)
+    assert.equal(seen[0].url,"/internal/redeem/v1")
+  }finally{server.close()}
+})
+
+test("planner redemption accepts only the service's exact closed reply convention",async()=>{
+  const good={formatVersion:1,kind:"planner-registered",sessionID:"ses_redeem_unit",
+    projectId:"00000000-0000-4000-a000-000000000004",directory:""}
+  let replyDirectory=""
+  const drift:Array<{status:number;body:unknown}>=[
+    {status:200,body:{formatVersion:1,kind:"planner-registered",sessionID:"ses_redeem_unit",
+      projectId:good.projectId}},
+    {status:200,body:{formatVersion:1,kind:"planner-registered",sessionID:"ses_other",
+      projectId:good.projectId,directory:"/canonical"}},
+    {status:200,body:{formatVersion:1,kind:"planner-registered",sessionID:"ses_redeem_unit",
+      projectId:7,directory:"/canonical"}},
+    {status:200,body:{formatVersion:2,kind:"planner-registered",sessionID:"ses_redeem_unit",
+      projectId:good.projectId,directory:"/canonical"}},
+    {status:200,body:{formatVersion:1,kind:"project-registered",sessionID:"ses_redeem_unit",
+      projectId:good.projectId,directory:"/canonical"}}]
+  let index=0
+  const {server,origin}=await startService(()=>index<drift.length?drift[index++]
+    :{status:200,body:{...good,directory:replyDirectory}})
+  try{
+    const fixture=await prepare("redeem-shape",origin)
+    replyDirectory=fixture.serveDirectory
+    for(let attempt=0;attempt<drift.length;attempt++)
+      await refusal(redeemPlannerSession(fixture.root,fixture.serveDirectory,
+        call(origin,"pw-123","ses_redeem_unit",fixture.serveDirectory)),"некорректный ответ сервиса")
+    const result=await redeemPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_redeem_unit",fixture.serveDirectory))
+    assert.deepEqual(result,{kind:"planner-registered",sessionID:"ses_redeem_unit",
+      projectId:"00000000-0000-4000-a000-000000000004",directory:fixture.serveDirectory})
+  }finally{server.close()}
+})
+
+test("planner redemption refuses malformed inputs before any service call",async()=>{
+  const {server,origin,seen}=await startService(()=>({status:200,body:{kind:"planner-registered"}}))
+  try{
+    const fixture=await prepare("redeem-invalid",origin)
+    const attempts:unknown[]=[
+      null,"text",{},
+      {serve:{url:origin,password:"pw-123"},session:{id:"not_a_session",directory:fixture.serveDirectory}},
+      {serve:{url:"http://10.0.0.5:1",password:"pw-123"},session:{id:"ses_redeem_unit",directory:fixture.serveDirectory}},
+      {serve:{url:origin,password:"pw-123"},session:{id:"ses_redeem_unit",directory:"relative/path"}}]
+    for(const attempt of attempts)
+      await refusal(redeemPlannerSession(fixture.root,fixture.serveDirectory,attempt),"некорректный запрос")
+    assert.equal(seen.length,0)
+  }finally{server.close()}
+})
+
+test("planner pending redemption settles exactly once per session and expires on its own budget",async()=>{
+  clearSessionRedemptions()
+  try{
+    // A waiter with a long cap still returns promptly when the redemption settles.
+    beginSessionRedemption("ses_redeem_unit",60000)
+    const waited=awaitSessionRedemption("ses_redeem_unit",60000)
+    settleSessionRedemption("ses_redeem_unit")
+    assert.equal(await waited,true)
+    // Settled: the entry is gone, so a later message never waits again.
+    assert.equal(await awaitSessionRedemption("ses_redeem_unit",60000),false)
+    // A second settle is a no-op, never an error.
+    settleSessionRedemption("ses_redeem_unit")
+    // A fresh entry expires on its own budget: the bounded wait never hangs.
+    beginSessionRedemption("ses_redeem_other",40)
+    const expiryStarted=Date.now()
+    assert.equal(await awaitSessionRedemption("ses_redeem_other",60000),true)
+    assert.ok(Date.now()-expiryStarted<450,"the entry's own expiry bounds the wait")
+    assert.equal(await awaitSessionRedemption("ses_redeem_other",60000),false)
+    // Begin is one per session: the first entry's budget and outcome stand.
+    beginSessionRedemption("ses_redeem_once",60000)
+    beginSessionRedemption("ses_redeem_once",5)
+    settleSessionRedemption("ses_redeem_once")
+    assert.equal(await awaitSessionRedemption("ses_redeem_once",5),false)
+    // No pending redemption: the gate's wait is an immediate no-op.
+    assert.equal(await awaitSessionRedemption("ses_redeem_absent",5),false)
+  }finally{clearSessionRedemptions()}
+})
+
+test("planner pending redemption dissolves at the no-caller grace and survives it once the redeem RPC arrives",async()=>{
+  clearSessionRedemptions()
+  try{
+    // No redeem RPC marks the entry started: a serve without its app's main boundary holds
+    // a first message for the grace, never the whole wait cap.
+    beginSessionRedemption("ses_redeem_nocaller",60000,40)
+    const graceStarted=Date.now()
+    assert.equal(await awaitSessionRedemption("ses_redeem_nocaller",60000),true)
+    assert.ok(Date.now()-graceStarted<450,"the no-caller grace bounds the wait")
+    assert.equal(await awaitSessionRedemption("ses_redeem_nocaller",5),false)
+    // The redeem RPC's alive signal: the entry survives its grace and settles only on the
+    // redemption's own outcome.
+    beginSessionRedemption("ses_redeem_caller",60000,40)
+    markSessionRedemptionStarted("ses_redeem_caller")
+    await new Promise(resolve=>setTimeout(resolve,120))
+    assert.equal(await awaitSessionRedemption("ses_redeem_caller",5),true)
+    settleSessionRedemption("ses_redeem_caller")
+    assert.equal(await awaitSessionRedemption("ses_redeem_caller",5),false)
+    // A caller that arrived before the session watch still gets its one entry, started.
+    markSessionRedemptionStarted("ses_redeem_early")
+    assert.equal(await awaitSessionRedemption("ses_redeem_early",5),true)
+    settleSessionRedemption("ses_redeem_early")
+    assert.equal(await awaitSessionRedemption("ses_redeem_early",5),false)
+  }finally{clearSessionRedemptions()}
 })

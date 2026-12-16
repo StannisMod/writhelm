@@ -21,7 +21,12 @@ const output={type:"object",additionalProperties:false,required:["kind","session
 /** Draft-first project surfaces (Task E): the window's main boundary names only a directory —
  * never a serve URL, credential or session. projectStatus is the read-only canonical
  * resolution the registration offer needs; projectInit retains the project without any
- * session (the silent empty-project initialization and the explicit offer consent). */
+ * session (the silent empty-project initialization and the explicit offer consent). redeem is
+ * the Task E3 redemption hop: the main boundary, told a primary session started in an
+ * interface-registered project, supplies this serve's credentials so the serve can bind that
+ * session through the service's redeem endpoint — which never widens registration to an
+ * unretained directory. The redemption is one per session; the caller is always the app's
+ * main process reacting to a session it watched being created, never a session or worker. */
 const projectInput={type:"object",additionalProperties:false,required:["directory"],properties:{
   directory:{type:"string",maxLength:4096}}} as const
 const projectStatusOutput={type:"object",additionalProperties:false,required:["kind","registered","directory","projectId"],properties:{
@@ -33,4 +38,5 @@ export const PlannerRegistration=Rpc.define({id:"writhelm-planner-registration",
   register:{input,output},
   projectStatus:{input:projectInput,output:projectStatusOutput},
   projectInit:{input:projectInput,output:projectInitOutput},
+  redeem:{input,output},
 },events:{}})

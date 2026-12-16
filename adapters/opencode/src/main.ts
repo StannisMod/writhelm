@@ -320,6 +320,72 @@ export const main: Plugin.MainSetup = async ctx => {
         directory:init.directory})})
     }),
   })
+  /** Task E3 redemption hop (E-d): the app's main boundary is the only credentialed caller on
+   * this side. It watches its own server for primary sessions being created and, for each one
+   * exactly once, asks that session's location to redeem it: the serve holds the service proof
+   * channel, and the service's redeem endpoint binds only into an interface-registered
+   * project. The planner gate's context hook on the serve waits bounded for the redemption
+   * this hop drives (measured on a scratch 2.4.2 serve: session.created reaches the serve
+   * 25-72ms before the session's first context assembly). Failures are logged once and never
+   * retried for the same session: the honest fallbacks — the offer paths and the E5 command —
+   * remain. */
+  const redeemedSessions=new Map<string,number>()
+  const redeemRpc=async(serve:{url:string;password:string},session:{id:string;directory:string},
+    locationDirectory:string):Promise<void>=>{
+    const deadline=Date.now()+30000
+    for(;;){
+      try{
+        await ctx.client.rpc(PlannerRegistration).redeem({serve,session},
+          {location:{directory:locationDirectory},signal:AbortSignal.timeout(30000)})
+        return
+      }catch(error){
+        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
+        await new Promise(resolve=>setTimeout(resolve,250))
+      }
+    }
+  }
+  /** The watch's own logging is best-effort: a background observer must never break the
+   * process (or a test's partial context) because a log sink is missing or rejects. */
+  const note=(level:"debug"|"warn",message:string,data:Record<string,unknown>)=>{
+    try{ctx.log?.write(level,message,data)}catch{/* never fatal */}
+  }
+  void (async()=>{
+    try{
+      for await (const event of ctx.client.event.subscribe<"session.created">({types:["session.created"]})){
+        if(event.type!=="session.created")continue
+        const sessionID=event.data.sessionID
+        const directory=event.data.location?.directory
+        if(event.data.parentID!==undefined||typeof sessionID!=="string"||typeof directory!=="string")continue
+        // A restarted main boundary re-reads a durable stream: never redeem a session older
+        // than this process could have watched being created.
+        if(typeof event.created==="number"&&Date.now()-event.created>120000)continue
+        if(redeemedSessions.has(sessionID))continue
+        redeemedSessions.set(sessionID,Date.now())
+        while(redeemedSessions.size>4096){
+          const oldest=redeemedSessions.keys().next().value
+          if(oldest===undefined)break
+          redeemedSessions.delete(oldest)
+        }
+        // One event's failure never ends the watch: the next session starts fresh.
+        try{
+          const serve=sidecarRegistrationServe()
+          if(serve===undefined||automaticRoot===undefined)continue
+          let real=directory
+          try{real=await fs.realpath(directory)}catch{/* the service resolves canonically anyway */}
+          await redeemRpc(serve,{id:sessionID,directory:real},directory)
+        }catch(error){
+          const message=String((error as {message?:unknown})?.message??error).slice(0,200)
+          // An unregistered project is the ordinary answer for chats outside Writhelm, not a
+          // fault; everything else is a real failure this installation should show.
+          const ordinary=message.includes("проект не зарегистрирован")
+          note(ordinary?"debug":"warn","planner session redemption refused",{session:sessionID,error:message})
+        }
+      }
+    }catch(error){
+      note("warn","planner session redemption watch ended",
+        {error:String((error as {message?:unknown})?.message??error).slice(0,200)})
+    }
+  })()
   const drafts=async(input:Input<"open">,caller:Parameters<Controller["dispatch"]>[2],writing=false)=>{
     await verify(input.session,caller.window);requireThat(automatic&&automaticRoot,"UNCONFIGURED")
     const client=await automatic.get(input.session,caller.window)

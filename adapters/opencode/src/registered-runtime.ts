@@ -20,6 +20,13 @@ import {
   registeredAssignmentResolver, registeredAssignmentRole, registeredStatus, satelliteRegisteredAssignment,
   waitForSatelliteWorkerContext, type RegisteredAssignment, type RegisteredWorkerContext
 } from "./registered-workers.js"
+import { projectStatusPlanner, beginSessionRedemption, awaitSessionRedemption } from "./planner-registration-server.js"
+
+/** Task E3 (E-d): the planner gate's bounded wait for a pending redemption. A healthy
+ * redemption (main event hop, redeem RPC, service call and binding write) settles within a
+ * few hundred milliseconds; the cap covers a slow service lane while never holding a first
+ * message hostage to a main boundary that never calls. */
+const redemptionWaitCapMillis = 2500
 
 /** Session-keyed runtime for chats registered through the human interface
  * (H1-PLANNER-REGISTRATION-001, A2). It loads in the satellite branch of nativePrimaryPlugin —
@@ -97,10 +104,22 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
           registeredAssignmentRole(event, assignment)
           return
         }
-        // Unregistered chats keep every ordinary tool and right; only the registered planner
-        // surface is cut from them.
-        for (const name of Object.keys(event.tools)) if (name.startsWith("writhelm_")) delete event.tools[name]
-        return
+        // Task E3 redemption (E-d): a pending redemption for exactly this session means the
+        // app's main boundary is binding it right now — the interface already registered this
+        // project, and this serve watched the session start in it. Wait bounded for the
+        // redemption so the FIRST message assembles against the binding. The entry is one per
+        // session and removed when the redemption settles or expires, so every later message,
+        // and every session without a pending redemption, keeps today's immediate cut.
+        if (await awaitSessionRedemption(event.sessionID, redemptionWaitCapMillis)) {
+          try { binding = await registeredSessionBinding(root, event.sessionID) }
+          catch { /* a custody transport failure keeps the honest cut below */ }
+        }
+        if (binding === undefined) {
+          // Unregistered chats keep every ordinary tool and right; only the registered planner
+          // surface is cut from them.
+          for (const name of Object.keys(event.tools)) if (name.startsWith("writhelm_")) delete event.tools[name]
+          return
+        }
       }
       // The binding names the exact registered chat. A live session that diverged from it —
       // another directory, a fork or a revert — is not that chat and gets the unregistered cut;
@@ -286,6 +305,34 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
     // Load-time recovery (D5): reconstruct retained worker contexts in the background so a
     // restarted serve re-attaches its assignments before they are needed. Failures stay holds.
     void recoverRegisteredWorkerContexts(ctx, root).catch(() => { /* held recovery never breaks the chat */ })
+    // Task E3 redemption sensor (E-d): this serve learns a primary session through
+    // session.created 25-72ms before that session's first context assembly (measured on a
+    // scratch 2.4.2 serve; receipts e-c-sensor-probe/*-ordering.json). When the new session
+    // starts in this location's directory and the service already retains that directory as
+    // a project, begin the one-per-session pending redemption: the app's main boundary — the
+    // only credentialed caller — completes it through the redeem RPC, and the planner gate's
+    // context hook above waits bounded for exactly that entry. Sessions with a parent
+    // (workers, subagents) and unregistered projects never begin one, so ordinary chats keep
+    // the zero-cost unregistered cut.
+    const redemptionWatch = new AbortController()
+    registrations.push({ dispose: async () => redemptionWatch.abort() })
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe<"session.created">({ types: ["session.created"], signal: redemptionWatch.signal })) {
+          if (event.type !== "session.created") continue
+          const sessionID = event.data.sessionID
+          const directory = event.data.location?.directory
+          if (event.data.parentID !== undefined || typeof sessionID !== "string" || typeof directory !== "string") continue
+          let own = false
+          try { own = await fs.realpath(directory) === serveDirectory } catch { continue }
+          if (!own) continue
+          try {
+            const status = await projectStatusPlanner(root, serveDirectory, { directory })
+            if (status.registered) beginSessionRedemption(sessionID)
+          } catch { /* no trusted project answer: no pending redemption, the gate keeps the honest cut */ }
+        }
+      } catch { /* the watch never breaks the runtime */ }
+    })()
     return { async dispose() { for (const registration of registrations.reverse()) await registration.dispose() } }
   } catch (error) {
     for (const registration of registrations.reverse()) await registration.dispose().catch(() => { /* partial teardown */ })
