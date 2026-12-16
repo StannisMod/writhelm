@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises"
 import { randomUUID, createHash } from "node:crypto"
 import { Schema } from "effect"
 import type { Plugin } from "@opencode/plugin/gui"
-import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, Inputs, reply, Fault, requireThat, type Session, type Reply, type Input } from "./contracts.js"
+import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, Inputs, reply, Fault, requireThat, type Session, type Reply, type Input } from "./contracts.js"
 import { Controller } from "./controller.js"
 import { openProtected } from "./protected.js"
 import { prepareSetup, PublicSetupRunner, type JavaRuntime } from "./helper.js"
@@ -212,6 +212,26 @@ export const main: Plugin.MainSetup = async ctx => {
     }
     return typeof password==="string"&&password.length>0?{url:endpoint.url,password}:undefined
   }
+  /** One draft-first project RPC hop to this app's own serve, which holds the service proof
+   * channel. OpenCode 2.4.2 can serve the first location-scoped request before the location's
+   * server plugin registered its RPC; the identical call is retried until the settled host
+   * registers it or the bounded deadline refuses (the same discipline the session
+   * registration hop uses). Any other error stays a hard failure. */
+  const projectRpc=async(method:"projectStatus"|"projectInit",directory:string):Promise<Record<string,any>>=>{
+    requireThat(automaticRoot!==undefined,"UNCONFIGURED")
+    const deadline=Date.now()+30000
+    for(;;){
+      try{
+        const result:unknown=await ctx.client.rpc(PlannerRegistration)[method]({directory},
+          {location:{directory},signal:AbortSignal.timeout(30000)})
+        requireThat(result!==null&&typeof result==="object"&&!Array.isArray(result),"UNAVAILABLE")
+        return result as Record<string,any>
+      }catch(error){
+        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
+        await new Promise(resolve=>setTimeout(resolve,250))
+      }
+    }
+  }
   ctx.provide(PlannerRegistrationIpc,{
     availability:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(PlannerRegistrationAvailability)(i)
@@ -252,6 +272,52 @@ export const main: Plugin.MainSetup = async ctx => {
         registered.directory===i.session.directory,"UNAVAILABLE")
       return reply("OK",{pageJSON:JSON.stringify({kind:"planner-registered",sessionID:registered.sessionID,
         projectId:registered.projectId,directory:registered.directory})})
+    }),
+    /** Draft-first project surfaces (Task E): the project-window sensor and the registration-
+     * offer consent. Both hop to this app's own serve — the process holding the service proof
+     * channel — naming only a directory; the RPC can be momentarily unavailable while the
+     * location's server plugin registers, so the identical call is retried on the same bounded
+     * budget the session registration uses. No serve credential is involved or crosses here:
+     * project registration never observes a serve. */
+    projectOpen:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(PlannerProjectInput)(i)
+      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
+      requireThat(path.isAbsolute(i.directory),"INVALID_INPUT")
+      const status=closedObject(await projectRpc("projectStatus",i.directory),
+        ["kind","registered","directory","projectId"])
+      requireThat(status.kind==="project-status"&&typeof status.registered==="boolean"&&
+        typeof status.directory==="string"&&path.isAbsolute(status.directory)&&
+        (status.registered?typeof status.projectId==="string":status.projectId===null),"UNAVAILABLE")
+      if(status.registered===true)
+        return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:true,initialized:false,
+          directory:status.directory,projectId:status.projectId})})
+      // E2: an unregistered project is silently retained only when its CANONICAL directory —
+      // the one registration would actually cover, not merely the one opened — is empty. A
+      // non-empty canonical directory (a cloned repository, a populated folder) is never
+      // initialized without the explicit offer; an unreadable canonical directory stays an
+      // honest refusal, never a silent init.
+      let empty=false
+      try{empty=(await fs.readdir(status.directory)).length===0}catch{throw new Fault("UNAVAILABLE")}
+      if(!empty)return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:false,
+        initialized:false,directory:status.directory})})
+      const init=closedObject(await projectRpc("projectInit",status.directory),["kind","projectId","directory"])
+      requireThat(init.kind==="project-registered"&&typeof init.projectId==="string"&&init.projectId.length>0&&
+        typeof init.directory==="string"&&path.isAbsolute(init.directory),"UNAVAILABLE")
+      return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:true,initialized:true,
+        directory:init.directory,projectId:init.projectId})})
+    }),
+    projectRegister:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(PlannerProjectInput)(i)
+      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
+      requireThat(path.isAbsolute(i.directory),"INVALID_INPUT")
+      // The explicit consent of the registration offer: the human act that retains the
+      // project. The service still resolves the canonical directory independently, so the
+      // consent covers exactly the project this directory belongs to.
+      const init=closedObject(await projectRpc("projectInit",i.directory),["kind","projectId","directory"])
+      requireThat(init.kind==="project-registered"&&typeof init.projectId==="string"&&init.projectId.length>0&&
+        typeof init.directory==="string"&&path.isAbsolute(init.directory),"UNAVAILABLE")
+      return reply("OK",{pageJSON:JSON.stringify({kind:"project-registered",projectId:init.projectId,
+        directory:init.directory})})
     }),
   })
   const drafts=async(input:Input<"open">,caller:Parameters<Controller["dispatch"]>[2],writing=false)=>{

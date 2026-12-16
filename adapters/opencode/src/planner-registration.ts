@@ -18,6 +18,19 @@ const input={type:"object",additionalProperties:false,required:["serve","session
 const output={type:"object",additionalProperties:false,required:["kind","sessionID","projectId","directory"],properties:{
   kind:{type:"string",enum:["planner-registered"]},sessionID:{type:"string"},
   projectId:{type:"string"},directory:{type:"string"}}} as const
+/** Draft-first project surfaces (Task E): the window's main boundary names only a directory —
+ * never a serve URL, credential or session. projectStatus is the read-only canonical
+ * resolution the registration offer needs; projectInit retains the project without any
+ * session (the silent empty-project initialization and the explicit offer consent). */
+const projectInput={type:"object",additionalProperties:false,required:["directory"],properties:{
+  directory:{type:"string",maxLength:4096}}} as const
+const projectStatusOutput={type:"object",additionalProperties:false,required:["kind","registered","directory","projectId"],properties:{
+  kind:{type:"string",enum:["project-status"]},registered:{type:"boolean"},
+  directory:{type:"string"},projectId:{type:["string","null"]}}} as const
+const projectInitOutput={type:"object",additionalProperties:false,required:["kind","projectId","directory"],properties:{
+  kind:{type:"string",enum:["project-registered"]},projectId:{type:"string"},directory:{type:"string"}}} as const
 export const PlannerRegistration=Rpc.define({id:"writhelm-planner-registration",methods:{
   register:{input,output},
+  projectStatus:{input:projectInput,output:projectStatusOutput},
+  projectInit:{input:projectInput,output:projectInitOutput},
 },events:{}})

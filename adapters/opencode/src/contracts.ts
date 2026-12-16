@@ -111,13 +111,21 @@ export const OwnerOrderPresentation=Ipc.define({id:"writhelm-opencode.owner-orde
  * exists, agent primary, directory matches) before any binding is written. Registration is only
  * reachable through this interface path; no writhelm_* tool can invoke it. availability is the
  * window's one-shot context probe: it reports whether this installation can register the app's
- * own serve at all (trusted automatic root plus that serve's credentials), never a grant. */
+ * own serve at all (trusted automatic root plus that serve's credentials), never a grant.
+ * Task E adds the draft-first project surfaces: projectOpen is the project-window sensor (the
+ * main boundary resolves the canonical project, silently retains an EMPTY unregistered one and
+ * reports an offer-needed state for a non-empty one — never the other way round), and
+ * projectRegister is the explicit registration-offer consent for the named directory. The
+ * window still names only a directory; no serve credential, URL or session crosses to it. */
 export const PlannerRegistrationInput=closed(Schema.Struct({session:Schema.Struct({
   id:text(132),directory:text(4096)})}))
 export const PlannerRegistrationAvailability=closed(Schema.Struct({}))
+export const PlannerProjectInput=closed(Schema.Struct({directory:text(4096)}))
 export const PlannerRegistrationIpc=Ipc.define({id:"writhelm-opencode.planner-registration",methods:{
   register:{input:PlannerRegistrationInput,output:Reply},
   availability:{input:PlannerRegistrationAvailability,output:Reply},
+  projectOpen:{input:PlannerProjectInput,output:Reply},
+  projectRegister:{input:PlannerProjectInput,output:Reply},
 }})
 export type Input<K extends keyof typeof Inputs> = (typeof Inputs)[K]["Type"]
 export const reply = (code: Code = "OK", fields: Partial<Reply> = {}): Reply => ({ ok: code === "OK", code, handle: "", bundleJSON: "", pageJSON: "", resultJSON: "", pending: false, ...fields })

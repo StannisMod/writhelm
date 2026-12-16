@@ -9,7 +9,7 @@ import path from "node:path"
 import * as http from "node:http"
 import { randomBytes } from "node:crypto"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
-import { plannerRegistrationInput, registerPlannerSession } from "../src/planner-registration-server.js"
+import { plannerRegistrationInput, registerPlannerSession, plannerProjectInput, projectStatusPlanner, projectInitPlanner } from "../src/planner-registration-server.js"
 
 const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
 
@@ -216,5 +216,147 @@ test("planner registration retries a rate-limited admission lane idempotently be
         session:{id:"ses_register_unit",directory:fixture.serveDirectory}})
     }
     assert.ok(Date.now()-started<10000,"bounded backoff stays fast")
+  }finally{server.close()}
+})
+
+test("planner project status forwards the directory over the proof channel and returns the resolution",async()=>{
+  // The fixture replies in the real endpoint's closed convention; the canonical directory can
+  // differ from the opened one (an empty subdirectory of a repository resolves to its root),
+  // so the handler must pass the service's canonical answer through untouched.
+  const {server,origin,seen}=await startService(()=>({status:200,body:{
+    formatVersion:1,kind:"project-status",registered:false,
+    directory:"/canonical/project",projectId:null}}))
+  try{
+    const fixture=await prepare("project-status-channel",origin)
+    const result=await projectStatusPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory})
+    assert.deepEqual(result,{kind:"project-status",registered:false,directory:"/canonical/project",projectId:null})
+    assert.equal(seen.length,1)
+    assert.equal(seen[0].url,"/internal/project-status/v1")
+    assert.equal(seen[0].proof,fixture.proof)
+    assert.equal(seen[0].authorization,undefined)
+    assert.deepEqual(seen[0].body,{formatVersion:1,directory:fixture.serveDirectory})
+  }finally{server.close()}
+})
+
+test("planner project init retains the project without any session or serve credential",async()=>{
+  const {server,origin,seen}=await startService(()=>({status:200,body:{
+    formatVersion:1,kind:"project-registered",
+    projectId:"00000000-0000-4000-a000-000000000003",directory:"/canonical/project"}}))
+  try{
+    const fixture=await prepare("project-init-channel",origin)
+    const result=await projectInitPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory})
+    assert.deepEqual(result,{kind:"project-registered",
+      projectId:"00000000-0000-4000-a000-000000000003",directory:"/canonical/project"})
+    assert.equal(seen.length,1)
+    assert.equal(seen[0].url,"/internal/project-init/v1")
+    assert.equal(seen[0].proof,fixture.proof)
+    assert.equal(seen[0].authorization,undefined)
+    assert.deepEqual(seen[0].body,{formatVersion:1,directory:fixture.serveDirectory})
+  }finally{server.close()}
+})
+
+test("planner project calls refuse malformed inputs before any service call",async()=>{
+  const {server,origin,seen}=await startService(()=>({status:200,body:{kind:"project-status"}}))
+  try{
+    const fixture=await prepare("project-invalid",origin)
+    const attempts:unknown[]=[null,"text",{},true,{directory:"relative/path"},
+      {directory:fixture.serveDirectory+"\0"},{directory:""}]
+    for(const attempt of attempts){
+      await refusal(projectStatusPlanner(fixture.root,fixture.serveDirectory,attempt),"некорректный запрос")
+      await refusal(projectInitPlanner(fixture.root,fixture.serveDirectory,attempt),"некорректный запрос")
+    }
+    assert.deepEqual(plannerProjectInput({directory:fixture.serveDirectory}),{directory:fixture.serveDirectory})
+    assert.equal(seen.length,0)
+  }finally{server.close()}
+})
+
+test("planner project calls map service rejections to honest refusals",async()=>{
+  const cases:Array<{reply:{status:number;body:unknown};detail:string}>= [
+    {reply:{status:400,body:{formatVersion:1,kind:"error",code:"INVALID_INPUT"}},detail:"каталог не подходит для регистрации проекта"},
+    {reply:{status:503,body:{formatVersion:1,kind:"error",code:"UNAVAILABLE"}},detail:"сервис Writhelm недоступен"},
+    {reply:{status:403,body:{formatVersion:1,kind:"error",code:"FORBIDDEN"}},detail:"канал регистрации отвергнут"},
+    {reply:{status:500,body:"gateway noise"},detail:"сервис Writhelm недоступен"}]
+  let index=0
+  const {server,origin}=await startService(()=>index<cases.length?cases[index++].reply:{status:200,body:{kind:"other"}})
+  try{
+    const fixture=await prepare("project-refusals",origin)
+    for(const item of cases)
+      await refusal(projectStatusPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory}),item.detail)
+    // A success status with a drifted reply body stays an honest refusal, never a binding.
+    await refusal(projectInitPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory}),"некорректный ответ сервиса")
+  }finally{server.close()}
+})
+
+test("planner project status accepts only the service's exact closed reply convention",async()=>{
+  const good={formatVersion:1,kind:"project-status",registered:true,
+    directory:"/canonical/project",projectId:"00000000-0000-4000-a000-000000000003"}
+  const drift:Array<{status:number;body:unknown}>=[
+    {status:200,body:{formatVersion:1,kind:"project-status",registered:false,directory:"/canonical/project"}},
+    {status:200,body:{formatVersion:1,kind:"project-status",registered:"no",directory:"/canonical/project",projectId:null}},
+    {status:200,body:{formatVersion:1,kind:"project-status",registered:false,directory:"relative",projectId:null}},
+    {status:200,body:{formatVersion:1,kind:"project-status",registered:false,directory:"/canonical/project",projectId:7}},
+    {status:200,body:{formatVersion:2,kind:"project-status",registered:false,directory:"/canonical/project",projectId:null}},
+    {status:200,body:{...good,extra:"field"}},
+    {status:200,body:{formatVersion:1,kind:"other",registered:true,directory:"/canonical/project",projectId:good.projectId}},
+    {status:200,body:{formatVersion:1,kind:"project-status",registered:true,directory:"/canonical/project",projectId:null}}]
+  let index=0
+  const {server,origin}=await startService(()=>index<drift.length?drift[index++]:{status:200,body:good})
+  try{
+    const fixture=await prepare("project-status-shape",origin)
+    for(let attempt=0;attempt<drift.length;attempt++)
+      await refusal(projectStatusPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory}),"некорректный ответ сервиса")
+    const result=await projectStatusPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory})
+    assert.deepEqual(result,{kind:"project-status",registered:true,
+      directory:"/canonical/project",projectId:"00000000-0000-4000-a000-000000000003"})
+  }finally{server.close()}
+})
+
+test("planner project init accepts only the service's exact closed reply convention",async()=>{
+  const good={formatVersion:1,kind:"project-registered",
+    projectId:"00000000-0000-4000-a000-000000000003",directory:"/canonical/project"}
+  const drift:Array<{status:number;body:unknown}>=[
+    {status:200,body:{formatVersion:1,kind:"project-registered",projectId:good.projectId}},
+    {status:200,body:{formatVersion:1,kind:"project-registered",projectId:7,directory:good.directory}},
+    {status:200,body:{formatVersion:1,kind:"project-registered",projectId:good.projectId,directory:"relative"}},
+    {status:200,body:{formatVersion:2,kind:"project-registered",projectId:good.projectId,directory:good.directory}},
+    {status:200,body:{...good,extra:"field"}},
+    {status:200,body:{formatVersion:1,kind:"project-status",projectId:good.projectId,directory:good.directory}}]
+  let index=0
+  const {server,origin}=await startService(()=>index<drift.length?drift[index++]:{status:200,body:good})
+  try{
+    const fixture=await prepare("project-init-shape",origin)
+    for(let attempt=0;attempt<drift.length;attempt++)
+      await refusal(projectInitPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory}),"некорректный ответ сервиса")
+    const result=await projectInitPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory})
+    assert.deepEqual(result,{kind:"project-registered",
+      projectId:"00000000-0000-4000-a000-000000000003",directory:"/canonical/project"})
+  }finally{server.close()}
+})
+
+test("planner project calls refuse without a trusted bootstrap channel",async()=>{
+  const {server,origin}=await startService(()=>({status:200,body:{kind:"project-status"}}))
+  try{
+    const empty=await prepare("project-nobootstrap",origin,()=>null)
+    await refusal(projectStatusPlanner(empty.root,empty.serveDirectory,{directory:empty.serveDirectory}),"сервисный bootstrap недоступен")
+    await refusal(projectInitPlanner(empty.root,empty.serveDirectory,{directory:empty.serveDirectory}),"сервисный bootstrap недоступен")
+  }finally{server.close()}
+})
+
+test("planner project init retries a rate-limited admission lane idempotently before succeeding",async()=>{
+  let calls=0
+  const {server,origin,seen}=await startService(()=>(++calls<3)
+    ?{status:429,body:{formatVersion:1,kind:"error",code:"RATE_LIMIT"}}
+    :{status:200,body:{formatVersion:1,kind:"project-registered",
+      projectId:"00000000-0000-4000-a000-000000000003",directory:"/canonical/project"}})
+  try{
+    const fixture=await prepare("project-rate-retry",origin)
+    const result=await projectInitPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory})
+    assert.equal(result.kind,"project-registered")
+    assert.equal(seen.length,3)
+    for(const observed of seen){
+      assert.equal(observed.url,"/internal/project-init/v1")
+      assert.equal(observed.proof,fixture.proof)
+      assert.deepEqual(observed.body,{formatVersion:1,directory:fixture.serveDirectory})
+    }
   }finally{server.close()}
 })
