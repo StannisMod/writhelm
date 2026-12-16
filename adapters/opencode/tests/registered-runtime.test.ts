@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Session-keyed satellite runtime layer (H1-PLANNER-REGISTRATION-001 A2): the context gate cuts
-// exactly writhelm_* from unregistered chats while leaving ordinary tools, rights and the system
-// prompt untouched, delivers the planner instructions plus projectId to registered chats, and
-// exposes work tools whose scoped-key dispatch re-verifies the binding on every call. The
-// service is a loopback fake this test owns; every credential is synthetic and minted here.
+// Session-keyed satellite runtime layer (H1-PLANNER-REGISTRATION-001 A2/E4): the context gate
+// cuts exactly writhelm_* from unregistered chats while leaving ordinary tools, rights and the
+// system prompt untouched, delivers the planner instructions plus projectId to registered
+// chats with the E4 planner tool surface (read-only ordinary tools plus every writhelm_*,
+// double-gated at execution), and exposes work tools whose scoped-key dispatch re-verifies the
+// binding on every call. The service is a loopback fake this test owns; every credential is
+// synthetic and minted here.
 import test from "node:test"
 import assert from "node:assert/strict"
 import * as fs from "node:fs/promises"
@@ -76,14 +78,16 @@ const prepare = async (prefix: string, origin: string): Promise<Fixture> => {
 }
 
 /** Promise-plugin context double: captures every context hook in registration order, the tools
- * added through the transform, and the sessions the layer looks up. The B2 per-event hook kinds
- * (prompt, model.request, title, generate, compaction, execute.before, permission.evaluate)
- * are accepted and disposed like the real context surface accepts them; only context hooks are
- * recorded, because the gate's observable contract is the context event. */
+ * added through the transform, the sessions the layer looks up, and the E4 execution-gate hooks
+ * (execute.before, permission.evaluate). The remaining B2 per-event hook kinds (prompt,
+ * model.request, title, generate, compaction) are accepted and disposed like the real context
+ * surface accepts them. */
 const harness = async (prefix: string) => {
   const serve = await fs.mkdtemp(path.join(base, prefix + "-"))
   const tools = new Map<string, { name: string; execute(input: unknown, actual: ToolContext): Promise<{ content?: unknown }> }>()
   const contextHooks: Array<(event: unknown) => Promise<void>> = []
+  const executeHooks: Array<(event: unknown) => Promise<void>> = []
+  const permissionHooks: Array<(event: unknown) => Promise<void>> = []
   const sessions = new Map<string, { location: { directory: string }; parentID?: string; fork?: boolean; revert?: boolean }>()
   const ctx = {
     location: { directory: serve },
@@ -100,7 +104,10 @@ const harness = async (prefix: string) => {
     },
     tool: {
       reload: async () => { },
-      hook: async (_name: string, _callback: (event: unknown) => Promise<void>) => ({ dispose: async () => { } }),
+      hook: async (name: string, callback: (event: unknown) => Promise<void>) => {
+        if (name === "execute.before") executeHooks.push(callback)
+        return { dispose: async () => { } }
+      },
       transform: async (callback: (editor: unknown) => void) => {
         callback({ add: (tool: { name: string; execute: (input: unknown, actual: ToolContext) => Promise<{ content?: unknown }> }) =>
           tools.set(tool.name, tool) })
@@ -108,10 +115,13 @@ const harness = async (prefix: string) => {
       },
     },
     permission: {
-      hook: async (_name: string, _callback: (event: unknown) => Promise<void>) => ({ dispose: async () => { } }),
+      hook: async (name: string, callback: (event: unknown) => Promise<void>) => {
+        if (name === "evaluate") permissionHooks.push(callback)
+        return { dispose: async () => { } }
+      },
     },
   } as unknown as Plugin.Context
-  return { serve, tools, contextHooks, sessions, ctx }
+  return { serve, tools, contextHooks, executeHooks, permissionHooks, sessions, ctx }
 }
 
 const event = (sessionID: string, extraTools: string[] = []) => ({
@@ -140,15 +150,19 @@ test("unregistered chats keep ordinary tools, rights and system; only writhelm_*
   } finally { await runtime.dispose() }
 })
 
-test("registered chats receive the planner instructions and projectId with tools intact", async () => {
+test("registered chats receive the planner instructions, projectId and the E4 planner tool surface", async () => {
   const fixture = await prepare("layer-registered", "http://127.0.0.1:18683")
   const double = await harness("layer-serve-registered")
   double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
   const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
   try {
-    const registered = event(fixture.sessionId, writhelm)
+    // Task E4: the model-visible surface of a registered planner chat is exactly the read-only
+    // ordinary tools plus every writhelm_*; the write-capable ordinary tools and the subagent
+    // spawner are cut from the list the model can name.
+    const registered = event(fixture.sessionId,
+      [...writhelm, "read", "glob", "grep", "question", "write", "patch", "shell", "subagent", "webfetch"])
     for (const hook of double.contextHooks) await hook(registered)
-    assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm, "bash", "edit"].sort())
+    assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm, "read", "glob", "grep", "question"].sort())
     assert.equal(registered.system.length, 2)
     assert.equal(registered.system[0].text, "base prompt")
     assert.ok(registered.system[1].text.startsWith(primaryInstructions), "exact planner instructions are delivered")
@@ -157,6 +171,57 @@ test("registered chats receive the planner instructions and projectId with tools
     // surface (prepare/start run the satellite machinery, status is read-only custody).
     assert.deepEqual([...double.tools.keys()].sort(), [...writhelm, "writhelm_prepare_worker",
       "writhelm_start_worker", "writhelm_status"].sort())
+  } finally { await runtime.dispose() }
+})
+
+test("smuggled executions of cut tools are refused at both E4 execution gates for registered planner chats", async () => {
+  const fixture = await prepare("layer-e4-gates", "http://127.0.0.1:18687")
+  const double = await harness("layer-serve-e4-gates")
+  double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+  const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
+  try {
+    const fireExecute = async (event: { sessionID: string; tool?: string }) => {
+      for (const hook of double.executeHooks) await hook(event)
+    }
+    const firePermission = async (event: { sessionID: string; action?: string; effect?: string; message?: string }) => {
+      for (const hook of double.permissionHooks) await hook(event)
+    }
+    // The context hook's cut bounds what the model can name; a smuggled call of a cut tool on
+    // the tool lane is the canonical planner refusal.
+    await assert.rejects(fireExecute({ sessionID: fixture.sessionId, tool: "shell" }),
+      (error: unknown) => error instanceof Error &&
+        error.message === "Writhelm planner cannot execute shell; use the governed task/worker workflow")
+    await assert.rejects(fireExecute({ sessionID: fixture.sessionId, tool: "edit" }), /governed task\/worker workflow/)
+    // The planner's own surface passes both gates untouched.
+    for (const tool of ["read", "glob", "grep", "question", ...writhelm])
+      await fireExecute({ sessionID: fixture.sessionId, tool })
+    // The permission lane carries the builtin action name: non-planner actions are denied with
+    // the canonical message, the planner's read-only surface keeps the native policies.
+    const denied: { sessionID: string; action?: string; effect?: string; message?: string } =
+      { sessionID: fixture.sessionId, action: "shell", effect: "allow" }
+    await firePermission(denied)
+    assert.equal(denied.effect, "deny")
+    assert.equal(denied.message, "Writhelm planner cannot execute project/OS actions; use the governed task/worker workflow")
+    for (const action of ["read", "glob", "grep", "question"]) {
+      const kept: { sessionID: string; action?: string; effect?: string; message?: string } =
+        { sessionID: fixture.sessionId, action, effect: "allow" }
+      await firePermission(kept)
+      assert.equal(kept.effect, "allow", action + " keeps the native policies")
+      assert.equal(kept.message, undefined)
+    }
+    // Ordinary chats and diverged registrations keep every ordinary right: the gates are the
+    // planner's, not the serve's.
+    await fireExecute({ sessionID: "ses_ordinary_e4", tool: "shell" })
+    const untouched: { sessionID: string; action?: string; effect?: string; message?: string } =
+      { sessionID: "ses_ordinary_e4", action: "shell", effect: "allow" }
+    await firePermission(untouched)
+    assert.equal(untouched.effect, "allow"); assert.equal(untouched.message, undefined)
+    double.sessions.set(fixture.sessionId, { location: { directory: "/somewhere/else/entirely" }, parentID: undefined, fork: false, revert: false })
+    await fireExecute({ sessionID: fixture.sessionId, tool: "shell" })
+    const diverged: { sessionID: string; action?: string; effect?: string; message?: string } =
+      { sessionID: fixture.sessionId, action: "shell", effect: "allow" }
+    await firePermission(diverged)
+    assert.equal(diverged.effect, "allow"); assert.equal(diverged.message, undefined)
   } finally { await runtime.dispose() }
 })
 
@@ -177,11 +242,13 @@ test("a live session diverging from its registration is cut like an unregistered
       assert.deepEqual(Object.keys(registered.tools).sort(), ["bash", "edit"], "diverged session is cut")
       assert.equal(registered.system.length, 1, "no planner instructions for a diverged session")
     }
-    // An unavailable live lookup never gates a registered chat (open degradation).
+    // An unavailable live lookup never gates a registered chat (open degradation): the chat
+    // keeps its planner treatment — instructions plus the E4 planner surface — because an
+    // unreadable live state must never widen the chat's tool rights.
     double.sessions.clear()
     const registered = event(fixture.sessionId, writhelm)
     for (const hook of double.contextHooks) await hook(registered)
-    assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm, "bash", "edit"].sort())
+    assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm].sort())
     assert.equal(registered.system.length, 2)
   } finally { await runtime.dispose() }
 })
@@ -315,11 +382,11 @@ test("the Effect shell loads the layer through the SDK promise bridge and degrad
     const fire = async (event: { sessionID: string; tools: Record<string, unknown> }) => {
       for (const hook of hooks) await Effect.runPromise(hook(event))
     }
-    const registered = event(fixture.sessionId, writhelm)
+    const registered = event(fixture.sessionId, [...writhelm, "read", "glob", "grep", "question", "write", "shell"])
     await fire(registered)
     assert.ok(registered.system.at(-1)!.text.startsWith(primaryInstructions))
     assert.ok(registered.system.at(-1)!.text.includes("Canonical projectId: " + fixture.projectId))
-    assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm, "bash", "edit"].sort())
+    assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm, "read", "glob", "grep", "question"].sort())
     const ordinary = event("ses_ordinary_shell", writhelm)
     await fire(ordinary)
     assert.deepEqual(Object.keys(ordinary.tools).sort(), ["bash", "edit"])

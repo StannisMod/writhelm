@@ -28,6 +28,18 @@ import { projectStatusPlanner, beginSessionRedemption, awaitSessionRedemption } 
  * message hostage to a main boundary that never calls. */
 const redemptionWaitCapMillis = 2500
 
+/** Task E4 planner tool surface (owner decision 2026-12-16): a registered chat's model sees
+ * the read-only ordinary tools plus every writhelm_*; the write-capable ordinary tools
+ * (edit/write/patch/bash/…) and the subagent spawner are cut from the model-visible list and
+ * double-gated at execution. Project files are created only through the Writhelm workflow.
+ * The set follows the canonical governor pattern (primary-policy's allow statements:
+ * question/read/glob/grep + writhelm_*; the E4 decision names read/grep/glob explicitly and
+ * question by the planner's dialogue role). Session permissions are never mutated by any of
+ * this — it is hook-level filtering, exactly like the governed primary's own planner. */
+const plannerOrdinaryTools = new Set(["question", "read", "glob", "grep"])
+const plannerToolAllowed = (name: string): boolean =>
+  name.startsWith("writhelm_") || plannerOrdinaryTools.has(name)
+
 /** Session-keyed runtime for chats registered through the human interface
  * (H1-PLANNER-REGISTRATION-001, A2). It loads in the satellite branch of nativePrimaryPlugin —
  * every serve that is not the registered native serve — and replaces the interim
@@ -82,6 +94,26 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
     reads = candidate
   } catch { process.stderr.write("Writhelm registered-session reads: reference custody unavailable\n") }
   const resolver = registeredWorkResolver(root, requests)
+  /** Shared registration-liveness discipline (E3/E4): the binding names the exact registered
+   * chat, and a live session that diverged from it — another directory, a parent, a fork or a
+   * revert — is not that chat. An unavailable live lookup never gates a registered chat
+   * (fence-style open degradation). */
+  const plannerLiveBinding = async (sessionID: string, binding: RegisteredSessionBinding):
+    Promise<RegisteredSessionBinding | undefined> => {
+    try {
+      const info = await ctx.session.get({ sessionID })
+      if (info.location.directory !== binding.directory || !!info.parentID || !!info.fork || !!info.revert) return undefined
+    } catch { /* an unavailable lookup never gates a registered chat */ }
+    return binding
+  }
+  /** The execution-gate lookup: the binding re-read from custody (a read failure is absence,
+   * the same open degradation the context gate documents) plus the shared liveness check. */
+  const plannerBoundSession = async (sessionID: string): Promise<RegisteredSessionBinding | undefined> => {
+    let bound: RegisteredSessionBinding | undefined
+    try { bound = await registeredSessionBinding(root, sessionID) } catch { return undefined }
+    if (bound === undefined) return undefined
+    return plannerLiveBinding(sessionID, bound)
+  }
   try {
     registrations.push(await ctx.session.hook("context", async event => {
       let binding: RegisteredSessionBinding | undefined
@@ -122,17 +154,17 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
         }
       }
       // The binding names the exact registered chat. A live session that diverged from it —
-      // another directory, a fork or a revert — is not that chat and gets the unregistered cut;
-      // an unavailable lookup never gates a registered chat (fence-style open degradation).
-      let diverged = false
-      try {
-        const info = await ctx.session.get({ sessionID: event.sessionID })
-        diverged = info.location.directory !== binding.directory || !!info.parentID || !!info.fork || !!info.revert
-      } catch { /* lookup failure never gates a registered chat */ }
-      if (diverged) {
+      // another directory, a parent, a fork or a revert — is not that chat and gets the
+      // unregistered cut; an unavailable lookup never gates a registered chat.
+      if (await plannerLiveBinding(event.sessionID, binding) === undefined) {
         for (const name of Object.keys(event.tools)) if (name.startsWith("writhelm_")) delete event.tools[name]
         return
       }
+      // Task E4: the planner's model-visible surface is cut here (read-only ordinary tools
+      // plus every writhelm_*); the execute.before and permission.evaluate hooks below
+      // double-gate the execution of anything that still reaches them. A cut tool the model
+      // cannot name is the first gate; the execution gates are the second.
+      for (const name of Object.keys(event.tools)) if (!plannerToolAllowed(name)) delete event.tools[name]
       event.system.push({ type: "text", text: primaryInstructions + "\nCanonical projectId: " + binding.projectId })
     }))
     // Assignment admission (B2): every location instance routes its own events for sessions a
@@ -212,6 +244,27 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
         event.effect = "deny"
         event.message = error instanceof Error ? error.message : "Writhelm registered worker admission held"
       }
+    }))
+    // Task E4 double gate, planner side: the context hook above already cut the model-visible
+    // list; these two gates refuse the execution of anything else that still reaches the
+    // machinery for a chat that is registered and still lives where it was registered (the
+    // shared plannerBoundSession lookup). The cheap surface check runs first, so allowed tools
+    // and ordinary chats never pay a custody read, and lookup failures degrade to no extra
+    // gating exactly like the context hook's own fence discipline. The permission lane carries
+    // the builtin action name (measured, B0 receipts; the canonical governed primary's hook
+    // reads the same field), so the surface check is the same set. Session permissions are
+    // never mutated by any of this.
+    registrations.push(await ctx.tool.hook("execute.before", async event => {
+      if (typeof event.tool !== "string" || plannerToolAllowed(event.tool)) return
+      if (await plannerBoundSession(event.sessionID) === undefined) return
+      throw new Error("Writhelm planner cannot execute " + event.tool +
+        "; use the governed task/worker workflow")
+    }))
+    registrations.push(await ctx.permission.hook("evaluate", async event => {
+      if (typeof event.action !== "string" || plannerToolAllowed(event.action)) return
+      if (await plannerBoundSession(event.sessionID) === undefined) return
+      event.effect = "deny"
+      event.message = "Writhelm planner cannot execute project/OS actions; use the governed task/worker workflow"
     }))
     // Tools still NOT registered on the satellite, each with the concrete channel/object it
     // lacks (full re-pointing is A4/B work with its own gates):

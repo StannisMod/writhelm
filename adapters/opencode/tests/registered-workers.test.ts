@@ -237,10 +237,11 @@ test("assignment role gate: executors keep work tools, reviewers keep the read/r
     assert.deepEqual(Object.keys(ordinary.tools).sort(), ["bash", "edit", "read"])
     double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
     // A registered chat's real surface carries exactly the tools this layer registers — the
-    // work tools plus the three B2 planner tools (prepare_task is never registered here).
+    // work tools plus the three B2 planner tools (prepare_task is never registered here) — on
+    // the E4 read-only builtin surface (write-capable ordinary tools are cut from the planner).
     const registered = contextEvent(fixture.sessionId, [...workTools, ...plannerTools.slice(0, 3)])
     assert.equal((await fireHeld(registered)).length, 0)
-    assert.deepEqual(Object.keys(registered.tools).sort(), ["bash", "edit", "read", ...workTools, ...plannerTools.slice(0, 3)].sort())
+    assert.deepEqual(Object.keys(registered.tools).sort(), ["read", ...workTools, ...plannerTools.slice(0, 3)].sort())
     assert.ok(registered.system.length === 2 && registered.system[1]!.text.includes("Canonical projectId"))
   } finally { await runtime.dispose() }
 })
