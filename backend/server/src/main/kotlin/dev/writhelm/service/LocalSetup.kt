@@ -166,6 +166,9 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
         require(it.storeId==storeId && it.projectId==anchorProject && it.scope==CredentialScope.Project && Capability.MANAGE in it.capabilities)
     }.principalId
     internal class Project internal constructor(val directory:Path,val projectId:UUID,internal val ownerToken:String)
+    /** Read-only draft-first resolution result: the canonical directory exactly as project()
+     * would resolve it, together with the retained project when its custody record exists. */
+    internal class RegisteredProject internal constructor(val directory:Path,internal val project:Project?)
     internal class Controller internal constructor(val workRoot:Path,val projectId:UUID,val controllerId:UUID,val principalId:UUID,
         val credentialId:UUID,internal val token:String,val nativeSessionId:String?=null)
     /** Provided by trusted native-client adapter, not a request-body owner/role assertion. The
@@ -319,6 +322,33 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
         val token=f.getValue("token").string();val access=app.inspectAccess(token)
         require(access.projectId==project && access.principalId==anchorOwner && access.scope==CredentialScope.Project)
         Project(canonical,project,token)
+    }
+    /** Read-only draft-first project resolution (H1-PLANNER-REGISTRATION-001 Task E): the
+     * canonical directory exactly as project() would resolve it, with the retained project
+     * only when its enrollment custody record already exists. Nothing is retained, nothing is
+     * published and Git is never created; absence of Git is valid input, like registration.
+     * The enrollment lock is held because custody records are written non-atomically. */
+    fun registeredProject(directory:Path):RegisteredProject=locked {
+        val requested=directory.toRealPath()
+        require(Files.isDirectory(requested) && !requested.startsWith(root) && !root.startsWith(requested))
+        val canonical=repositories.discover(requested)
+        require(!canonical.startsWith(root) && !root.startsWith(canonical))
+        val id=UUID.nameUUIDFromBytes(("writhelm.test-client.project.v1\u0000$storeId\u0000$canonical").toByteArray(Charsets.UTF_8))
+        val file=root.resolve("$id.command")
+        val f=if(Files.exists(file,LinkOption.NOFOLLOW_LINKS)) {
+            require(Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(file) && Files.size(file)<=16384 &&
+                Files.getAttribute(file,"unix:uid",LinkOption.NOFOLLOW_LINKS)==Files.getAttribute(root,"unix:uid") &&
+                (Files.getAttribute(file,"unix:mode",LinkOption.NOFOLLOW_LINKS) as Int) and 0x3f==0 &&
+                Files.getAttribute(file,"unix:nlink",LinkOption.NOFOLLOW_LINKS)==1)
+            (StrictJson.decode(Files.readAllBytes(file)) as JObject).entries
+        } else null
+        val retained=if(f==null)null else {
+            require(f.keys==setOf("formatVersion","kind","directory","projectId","credentialId","token","verifier") &&
+                f.getValue("formatVersion").long()==1L && f.getValue("kind").string()=="project" &&
+                f.getValue("directory").string()==canonical.toString())
+            Project(canonical,uuid(f.getValue("projectId")),f.getValue("token").string())
+        }
+        RegisteredProject(canonical,retained)
     }
     private fun controller(project:Project,nativeSessionId:String):Controller=locked {
         app.requireUnassignedEnrollmentSession(anchorOwnerToken,anchorProject,nativeSessionId)

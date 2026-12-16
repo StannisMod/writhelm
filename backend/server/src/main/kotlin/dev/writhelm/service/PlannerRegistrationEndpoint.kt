@@ -32,7 +32,17 @@ import java.util.UUID
  * used to trigger (B1): the supplied callback runs after enrollment and serve retention, so a
  * successfully registered planner is immediately reachable through the controller runtime.
  * The reply carries no credential material. The serve's credentials are retained protected,
- * keyed by the serve origin, for later control-plane observation of registered serves. */
+ * keyed by the serve origin, for later control-plane observation of registered serves.
+ *
+ * Task E (owner-approved 2026-12-16) adds the draft-first surfaces on the same proof channel:
+ * POST /internal/project-init/v1 registers a project without any session (an empty project
+ * opened in the interface becomes a writhelm project silently; a non-empty one is never
+ * initialized without the explicit registration offer), POST /internal/project-status/v1 is
+ * the read-only canonical resolution the interface surfaces use to keep that offer honest,
+ * and POST /internal/redeem/v1 binds a primary session in an already-registered project —
+ * the delayed effect of the interface act, never a way to register a new directory. None of
+ * these routes is exposed to any writhelm_* tool either, so no session, worker or subagent
+ * can reach them. */
 internal class PlannerRegistrationEndpoint(private val broker:LinuxTestClientEnrollment,
     private val serveCustody:Path,proof:ByteArray,
     private val observe:(origin:String,authorization:String,sessionId:String)->ObservedPlannerSession,
@@ -50,7 +60,17 @@ internal class PlannerRegistrationEndpoint(private val broker:LinuxTestClientEnr
         return try {supplied.size==32 && Base64.getUrlEncoder().withoutPadding().encodeToString(supplied)==raw &&
             java.security.MessageDigest.isEqual(proof,supplied)}finally{supplied.fill(0)}
     }
-    fun read(bytes:ByteArray):ServiceReply {
+    fun read(bytes:ByteArray):ServiceReply=bind(bytes,false)
+    /** Draft-first session redemption (Task E3): the same binding core as read(), reached from
+     * the serve plugin's context hook for a primary session a human started in an interface-
+     * registered project. The project must already be retained, so a redemption can never
+     * widen registration to a new directory: the interface act (project window, registration
+     * offer or command) retains the project, and the redemption is only its delayed effect on
+     * a later session. Every other guarantee of read() — independent serve observation, the
+     * primary-session gate, shared custody, serve retention and controller activation — is
+     * unchanged. */
+    fun redeem(bytes:ByteArray):ServiceReply=bind(bytes,true)
+    private fun bind(bytes:ByteArray,redemption:Boolean):ServiceReply {
         if(closed)stop("UNAVAILABLE",503)
         val request=StrictJson.decode(bytes,JsonLimits(bytes=8192,stringBytes=4096,collection=16,tokens=128))
         val f=request.fields("formatVersion","serve","session")
@@ -66,6 +86,10 @@ internal class PlannerRegistrationEndpoint(private val broker:LinuxTestClientEnr
         if(!sessionId.matches(Regex("ses_[A-Za-z0-9_-]{1,240}")))stop("INVALID_INPUT",400)
         if(!directory.isAbsolute)stop("INVALID_INPUT",400)
         val canonicalDirectory=try {directory.toRealPath()}catch(_:Exception){stop("INVALID_INPUT",400)}
+        // Redemption gate, before any serve observation: the canonical directory must already
+        // be a retained project. The later directory-match check forces the observed session
+        // into this same canonical directory, so a redemption can never create a project.
+        if(redemption && broker.registeredProject(canonicalDirectory).project==null)stop("PROJECT_UNREGISTERED",400)
         val authorization="Basic "+Base64.getEncoder().encodeToString(("opencode:"+password).toByteArray())
         val observed=try {observe(url,authorization,sessionId)}catch(fault:ServiceFault){throw fault}
             catch(_:java.io.IOException){stop("UNAVAILABLE",503)}
@@ -93,6 +117,41 @@ internal class PlannerRegistrationEndpoint(private val broker:LinuxTestClientEnr
         return ServiceReply(200,obj("formatVersion" to num(1),"kind" to str("planner-registered"),
             "sessionID" to str(sessionId),"projectId" to uuid(controller.projectId),
             "directory" to str(canonicalDirectory.toString())))
+    }
+    /** Draft-first project-only registration (Task E2): retains the project's enrollment
+     * custody without any session, so an empty project opened in the interface becomes a
+     * writhelm project silently and every later primary session can redeem into it. No serve
+     * observation and no credential retention happens here; the caller's serve credentials
+     * arrive with the first session binding (redeem) or the interface registration (read).
+     * Idempotent through the deterministic project custody record, with the usual Git store
+     * semantics: existing repository roots are reused, nothing is initialized or repaired. */
+    fun readProjectInit(bytes:ByteArray):ServiceReply {
+        if(closed)stop("UNAVAILABLE",503)
+        val project=broker.project(projectDirectory(bytes))
+        return ServiceReply(200,obj("formatVersion" to num(1),"kind" to str("project-registered"),
+            "projectId" to uuid(project.projectId),"directory" to str(project.directory.toString())))
+    }
+    /** Read-only draft-first project status (Tasks E1/E2): resolves the canonical directory
+     * exactly like registration — an empty subdirectory of a repository resolves to the
+     * repository root — and reports whether that project is already retained. The interface
+     * surfaces use this to keep the registration offer honest: no offer for a retained
+     * project, no silent initialization of a non-empty canonical directory. Nothing is
+     * retained, published or answered with credential material. */
+    fun readProjectStatus(bytes:ByteArray):ServiceReply {
+        if(closed)stop("UNAVAILABLE",503)
+        val resolution=broker.registeredProject(projectDirectory(bytes))
+        return ServiceReply(200,obj("formatVersion" to num(1),"kind" to str("project-status"),
+            "registered" to JBoolean(resolution.project!=null),
+            "directory" to str(resolution.directory.toString()),
+            "projectId" to (resolution.project?.let {uuid(it.projectId)} ?: JNull)))
+    }
+    private fun projectDirectory(bytes:ByteArray):Path {
+        val request=StrictJson.decode(bytes,JsonLimits(bytes=4096,stringBytes=4096,collection=8,tokens=64))
+            .fields("formatVersion","directory")
+        if(request.getValue("formatVersion").long()!=1L)stop("INVALID_INPUT",400)
+        val directory=try {Path.of(request.getValue("directory").string())}catch(_:Exception){stop("INVALID_INPUT",400)}
+        if(!directory.isAbsolute)stop("INVALID_INPUT",400)
+        return try {directory.toRealPath()}catch(_:Exception){stop("INVALID_INPUT",400)}
     }
     /** Protected serve-credential retention, keyed by the serve origin. Per-launch desktop
      * serves rotate ports and passwords, so an existing record for the same origin is replaced

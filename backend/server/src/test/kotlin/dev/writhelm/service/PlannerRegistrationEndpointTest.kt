@@ -58,6 +58,23 @@ class PlannerRegistrationEndpointTest {
         return value
     }
 
+    private fun projectBody(directory:Path,formatVersion:Int=1):ByteArray=
+        StrictJson.encode(obj("formatVersion" to num(formatVersion),"directory" to str(directory.toString())))
+
+    private fun initReply(reply:ServiceReply):Map<String,JsonValue> {
+        assertEquals(200,reply.status)
+        val value=assertIs<JObject>(StrictJson.decode(reply.bytes())).entries
+        assertEquals("project-registered",value.getValue("kind").string())
+        return value
+    }
+
+    private fun projectStatus(reply:ServiceReply):Map<String,JsonValue> {
+        assertEquals(200,reply.status)
+        val value=assertIs<JObject>(StrictJson.decode(reply.bytes())).entries
+        assertEquals("project-status",value.getValue("kind").string())
+        return value
+    }
+
     @Test fun primaryChatBindsToPlannerWithSharedCustodyAndIdempotentReRegistration() {
         val work=Files.createDirectory(root.resolve("source"))
         val configured=mutableListOf<String>()
@@ -167,6 +184,126 @@ class PlannerRegistrationEndpointTest {
             endpoint.close()
             assertEquals("UNAVAILABLE",assertFailsWith<ServiceFault>{endpoint.read(body(directory=work))}.code)
             assertFalse(endpoint.accepts(encoded))
+            // The draft-first surfaces refuse the same way once the endpoint is closed.
+            assertEquals("UNAVAILABLE",assertFailsWith<ServiceFault>{endpoint.readProjectInit(projectBody(work))}.code)
+            assertEquals("UNAVAILABLE",assertFailsWith<ServiceFault>{endpoint.readProjectStatus(projectBody(work))}.code)
+            assertEquals("UNAVAILABLE",assertFailsWith<ServiceFault>{endpoint.redeem(body(directory=work))}.code)
+        }
+    }
+
+    /** Task E2 contract: a project is retained silently, without any session, serve
+     * observation or credential retention; re-initialization is idempotent; the read-only
+     * status flips from unregistered to the retained project; a later primary session in the
+     * same project redeems into the planner with the shared approval-client custody. */
+    @Test fun projectInitRegistersEmptyProjectSilentlyAndIdempotently() {
+        val work=Files.createDirectory(root.resolve("empty-project"))
+        var observations=0
+        openFixture(work,{id->observations++;PlannerRegistrationEndpoint.ObservedPlannerSession(
+            LinuxTestClientEnrollment.ObservedTestClientSession(id,work,null,agent="build"),"all","2.4.2")}) {_,endpoint,privateRoot,_ ->
+            val before=projectStatus(endpoint.readProjectStatus(projectBody(work)))
+            assertFalse(assertIs<JBoolean>(before.getValue("registered")).value)
+            assertIs<JNull>(before.getValue("projectId"))
+            assertEquals(work.toRealPath().toString(),before.getValue("directory").string())
+            val init=initReply(endpoint.readProjectInit(projectBody(work)))
+            assertEquals(work.toRealPath().toString(),init.getValue("directory").string())
+            assertEquals(0,observations) // project-only registration never observes a serve
+            assertTrue(Files.notExists(privateRoot.resolve("registered-serves")))
+            // Idempotent re-initialization returns the same project.
+            val again=initReply(endpoint.readProjectInit(projectBody(work)))
+            assertEquals(init.getValue("projectId").string(),again.getValue("projectId").string())
+            assertEquals(0,observations)
+            val after=projectStatus(endpoint.readProjectStatus(projectBody(work)))
+            assertTrue(assertIs<JBoolean>(after.getValue("registered")).value)
+            assertEquals(init.getValue("projectId").string(),after.getValue("projectId").string())
+            // The delayed effect: a primary session redeems into the silently retained project.
+            val redeemed=registered(endpoint.redeem(body(directory=work)))
+            assertEquals(init.getValue("projectId").string(),redeemed.getValue("projectId").string())
+            assertEquals(1,observations)
+            assertTrue(Files.isRegularFile(privateRoot.resolve(
+                "enrollment/approval-clients/${Digest.of("ses_register_one".toByteArray(Charsets.UTF_8)).hex}/binding.json")))
+        }
+    }
+
+    /** The canonical resolution is the registration one: an empty subdirectory of an existing
+     * repository resolves to the repository root, so the interface emptiness check always
+     * applies to the directory registration would actually cover. */
+    @Test fun projectInitResolvesTheExistingRepositoryRootFromSubdirectories() {
+        val git=Path.of("/usr/bin/git").toRealPath()
+        LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git))).prepare(Files.createDirectory(root.resolve("repository")))
+        val repoRoot=root.resolve("repository").toRealPath()
+        val nested=Files.createDirectories(root.resolve("repository/nested/sub"))
+        openFixture(nested,{id->PlannerRegistrationEndpoint.ObservedPlannerSession(
+            LinuxTestClientEnrollment.ObservedTestClientSession(id,nested,null,agent="build"),"all","2.4.2")}) {_,endpoint,_,_ ->
+            val init=initReply(endpoint.readProjectInit(projectBody(nested)))
+            assertEquals(repoRoot.toString(),init.getValue("directory").string())
+            val status=projectStatus(endpoint.readProjectStatus(projectBody(nested)))
+            assertTrue(assertIs<JBoolean>(status.getValue("registered")).value)
+            assertEquals(repoRoot.toString(),status.getValue("directory").string())
+            assertEquals(init.getValue("projectId").string(),status.getValue("projectId").string())
+            // A directory with no repository in its ancestors stays itself, unregistered.
+            val standalone=Files.createDirectory(root.resolve("standalone"))
+            val other=projectStatus(endpoint.readProjectStatus(projectBody(standalone)))
+            assertFalse(assertIs<JBoolean>(other.getValue("registered")).value)
+            assertIs<JNull>(other.getValue("projectId"))
+            assertEquals(standalone.toRealPath().toString(),other.getValue("directory").string())
+        }
+    }
+
+    /** Task E3 contract: a redemption binds only in an already-retained project, is refused
+     * before any serve observation, custody write or activation when it is not, re-runs
+     * idempotently, keeps the shared primary-session gate, and never removes the honest
+     * interface command's ability to register a project itself (E5). */
+    @Test fun redemptionBindsPrimarySessionsInRegisteredProjectsOnly() {
+        val registeredDir=Files.createDirectory(root.resolve("registered"))
+        val unregisteredDir=Files.createDirectory(root.resolve("unregistered"))
+        var observedDirectory=registeredDir;var observations=0;var agentMode="all"
+        val configured=mutableListOf<String>()
+        openFixture(registeredDir,{id->observations++;PlannerRegistrationEndpoint.ObservedPlannerSession(
+            LinuxTestClientEnrollment.ObservedTestClientSession(id,observedDirectory,null,agent="build"),agentMode,"2.4.2")},
+            configure={binding->configured.add(requireNotNull(binding.nativeSessionId));obj()}) {_,endpoint,privateRoot,_ ->
+            observedDirectory=unregisteredDir
+            assertEquals("PROJECT_UNREGISTERED",assertFailsWith<ServiceFault>{endpoint.redeem(body(directory=unregisteredDir))}.code)
+            assertEquals(0,observations);assertTrue(configured.isEmpty())
+            assertTrue(Files.notExists(privateRoot.resolve("registered-serves")))
+            assertTrue(Files.notExists(privateRoot.resolve("enrollment/approval-clients")))
+            val unregistered=projectStatus(endpoint.readProjectStatus(projectBody(unregisteredDir)))
+            assertFalse(assertIs<JBoolean>(unregistered.getValue("registered")).value)
+            // The silent interface act retains the project; the redemption is its delayed effect.
+            observedDirectory=registeredDir
+            val init=initReply(endpoint.readProjectInit(projectBody(registeredDir)))
+            val redeemed=registered(endpoint.redeem(body(directory=registeredDir)))
+            assertEquals(init.getValue("projectId").string(),redeemed.getValue("projectId").string())
+            assertEquals(1,observations);assertEquals(listOf("ses_register_one"),configured)
+            assertTrue(Files.isRegularFile(privateRoot.resolve(
+                "enrollment/approval-clients/${Digest.of("ses_register_one".toByteArray(Charsets.UTF_8)).hex}/binding.json")))
+            assertTrue(Files.isRegularFile(privateRoot.resolve(
+                "registered-serves/${Digest.of("http://127.0.0.1:18680".toByteArray(Charsets.UTF_8)).hex}.serve")))
+            // Re-redemption of the same session is idempotent and re-triggers activation (B1).
+            val again=registered(endpoint.redeem(body(directory=registeredDir)))
+            assertEquals(init.getValue("projectId").string(),again.getValue("projectId").string())
+            assertEquals(listOf("ses_register_one","ses_register_one"),configured)
+            // The shared primary gate refuses subagent redemption exactly like registration.
+            agentMode="subagent"
+            assertEquals("INVALID_INPUT",assertFailsWith<ServiceFault>{endpoint.redeem(body(sessionId="ses_register_sub",directory=registeredDir))}.code)
+            // E5: the honest interface command still registers a project the redemption refused.
+            agentMode="all";observedDirectory=unregisteredDir
+            val command=registered(endpoint.read(body(sessionId="ses_register_two",directory=unregisteredDir)))
+            val after=projectStatus(endpoint.readProjectStatus(projectBody(unregisteredDir)))
+            assertTrue(assertIs<JBoolean>(after.getValue("registered")).value)
+            assertEquals(command.getValue("projectId").string(),after.getValue("projectId").string())
+        }
+    }
+
+    @Test fun projectOperationsRefuseMalformedDirectories() {
+        val work=Files.createDirectory(root.resolve("source"))
+        openFixture(work,{id->PlannerRegistrationEndpoint.ObservedPlannerSession(
+            LinuxTestClientEnrollment.ObservedTestClientSession(id,work,null,agent="build"),"all","2.4.2")}) {_,endpoint,_,_ ->
+            assertEquals("INVALID_INPUT",assertFailsWith<ServiceFault>{endpoint.readProjectInit(projectBody(work,formatVersion=2))}.code)
+            assertEquals("INVALID_INPUT",assertFailsWith<ServiceFault>{endpoint.readProjectStatus(projectBody(work,formatVersion=2))}.code)
+            assertEquals("INVALID_INPUT",assertFailsWith<ServiceFault>{endpoint.readProjectInit(projectBody(root.resolve("missing")))}.code)
+            assertEquals("INVALID_INPUT",assertFailsWith<ServiceFault>{endpoint.readProjectStatus(projectBody(root.resolve("missing")))}.code)
+            assertEquals("INVALID_INPUT",assertFailsWith<ServiceFault>{endpoint.readProjectInit(projectBody(Path.of("relative/path")))}.code)
+            assertEquals("INVALID_INPUT",assertFailsWith<ServiceFault>{endpoint.readProjectStatus(projectBody(Path.of("relative/path")))}.code)
         }
     }
 
@@ -241,6 +378,94 @@ class PlannerRegistrationEndpointTest {
                 assertEquals(400,send().statusCode())
                 endpoint.close()
                 assertEquals(403,send().statusCode())
+            } finally {
+                server.stop(0,5000);runBlocking {adapter.mcp.close()};endpoint.close();reader.close();serve.stop(0)
+            }
+        }
+    }
+
+    /** The draft-first routes are wired through the same proof channel as registration: every
+     * route refuses an unproven caller before any body parsing, status is read-only,
+     * initialization retains the project, redemption binds a session and is refused for an
+     * unregistered directory before the named serve is observed, and a closed endpoint stops
+     * answering. */
+    @Test fun projectRoutesAreProofGatedAndServeTheDraftFirstOperationsOverHttp() {
+        val work=Files.createDirectory(root.resolve("source"))
+        val elsewhere=Files.createDirectory(root.resolve("elsewhere"))
+        val serve=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
+        var sessionCalls=0
+        fun respond(exchange:com.sun.net.httpserver.HttpExchange,payload:JsonValue) {
+            val bytes=StrictJson.encode(payload)
+            exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use {it.write(bytes)}
+        }
+        serve.createContext("/api/session/") {exchange ->
+            sessionCalls++
+            val id=exchange.requestURI.path.substringAfterLast('/')
+            respond(exchange,obj("data" to obj("id" to str(id),"location" to obj("directory" to str(work.toString())),
+                "agent" to str("build"))))
+        }
+        serve.createContext("/api/info") {exchange ->respond(exchange,obj("version" to str("2.4.2")))}
+        serve.createContext("/api/agent") {exchange ->
+            respond(exchange,obj("data" to JArray(listOf(obj("name" to str("build"),"mode" to str("all"))))))
+        }
+        serve.start()
+        val git=Path.of("/usr/bin/git").toRealPath()
+        val privateRoot=root.resolve("private")
+        LinuxTestClientInstance.open(privateRoot.resolve("instance"),
+            H1Options(CanonicalTaskDecisionFacts(UnavailableH1RuntimeFacts),workModelVersion=4)).use {instance->
+            val broker=LinuxTestClientEnrollment(instance.app,privateRoot.resolve("enrollment"),instance.storeId,
+                instance.anchorProjectId,instance.ownerToken,LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git))),
+                "http://127.0.0.1:18679") {LinuxTestClientEnrollment.ObservedTestClientSession(it,work,null)}
+            val proof=ByteArray(32).also {SecureRandom().nextBytes(it)}
+            val encoded=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(proof)
+            val reader=TestClientPlannerServeReader()
+            val endpoint=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,reader::observe,
+                {obj()})
+            val port=java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1")).use {it.localPort}
+            val origin="http://127.0.0.1:$port"
+            val adapter=HttpAdapter(WrithelmService(instance.app),HttpProfile(origin),registrationEndpoint=endpoint)
+            val server=embeddedServer(CIO,host="127.0.0.1",port=port){adapter.install(this)}.start(wait=false)
+            val client=java.net.http.HttpClient.newHttpClient()
+            fun post(path:String,bytes:ByteArray,secret:String?=encoded):java.net.http.HttpResponse<String> {
+                val request=java.net.http.HttpRequest.newBuilder(java.net.URI("$origin$path"))
+                    .header("Content-Type","application/json")
+                if(secret!=null)request.header("X-Writhelm-Register-Proof",secret)
+                return client.send(request.POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(bytes)).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString())
+            }
+            fun reply(response:java.net.http.HttpResponse<String>):Map<String,JsonValue> =
+                assertIs<JObject>(StrictJson.decode(response.body().toByteArray())).entries
+            val serveOrigin="http://127.0.0.1:${serve.address.port}"
+            try {
+                // Every draft-first route checks the registration proof before anything else.
+                assertEquals(403,post("/internal/project-status/v1",projectBody(work),secret=null).statusCode())
+                assertEquals(403,post("/internal/project-init/v1",projectBody(work),secret=null).statusCode())
+                assertEquals(403,post("/internal/redeem/v1",body(url=serveOrigin,directory=work),secret=null).statusCode())
+                assertEquals(0,sessionCalls)
+                // Read-only status: unregistered, then retained by the silent initialization.
+                val before=reply(post("/internal/project-status/v1",projectBody(work)))
+                assertEquals("project-status",before.getValue("kind").string())
+                assertFalse(assertIs<JBoolean>(before.getValue("registered")).value)
+                val init=reply(post("/internal/project-init/v1",projectBody(work)))
+                assertEquals("project-registered",init.getValue("kind").string())
+                val after=reply(post("/internal/project-status/v1",projectBody(work)))
+                assertTrue(assertIs<JBoolean>(after.getValue("registered")).value)
+                assertEquals(init.getValue("projectId").string(),after.getValue("projectId").string())
+                // Redemption binds through the same proof channel with real serve observation.
+                val redeemed=reply(post("/internal/redeem/v1",body(url=serveOrigin,directory=work)))
+                assertEquals("planner-registered",redeemed.getValue("kind").string())
+                assertEquals("ses_register_one",redeemed.getValue("sessionID").string())
+                assertTrue(sessionCalls>=1)
+                // An unregistered directory is refused before the named serve is observed.
+                val observed=sessionCalls
+                assertEquals(400,post("/internal/redeem/v1",body(url=serveOrigin,sessionId="ses_elsewhere",directory=elsewhere)).statusCode())
+                assertEquals(observed,sessionCalls)
+                assertTrue(Files.notExists(privateRoot.resolve(
+                    "enrollment/approval-clients/${Digest.of("ses_elsewhere".toByteArray(Charsets.UTF_8)).hex}")))
+                // The old registration route keeps its own contract unchanged.
+                assertEquals(200,post("/internal/register/v1",body(url=serveOrigin,sessionId="ses_register_two",directory=work)).statusCode())
+                endpoint.close()
+                assertEquals(403,post("/internal/project-status/v1",projectBody(work)).statusCode())
             } finally {
                 server.stop(0,5000);runBlocking {adapter.mcp.close()};endpoint.close();reader.close();serve.stop(0)
             }

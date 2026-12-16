@@ -121,6 +121,41 @@ internal class HttpAdapter(private val service: WrithelmService,val profile: Htt
                 val reply=service.guarded({endpoint.read(bytes)},{it})
                 return freeze(wire(reply),lease,65536)
             }
+            if(path=="/internal/project-init/v1") {
+                boundary(call,false)
+                val endpoint=registrationEndpoint ?: stop("NOT_FOUND",404)
+                if(method!=HttpMethod.Post)stop("INVALID_INPUT",405)
+                if(call.request.headers.contains(HttpHeaders.Authorization))stop("FORBIDDEN",403)
+                val proof=call.request.headers.getAll("X-Writhelm-Register-Proof")
+                if(proof==null || proof.size!=1 || !endpoint.accepts(proof.single()))stop("FORBIDDEN",403)
+                val bytes=body(call,4096,lease)
+                mayPublish=true // project initialization may have published before a transport/adapter exception
+                val reply=service.guarded({endpoint.readProjectInit(bytes)},{it})
+                return freeze(wire(reply),lease,65536)
+            }
+            if(path=="/internal/project-status/v1") {
+                boundary(call,false)
+                val endpoint=registrationEndpoint ?: stop("NOT_FOUND",404)
+                if(method!=HttpMethod.Post)stop("INVALID_INPUT",405)
+                if(call.request.headers.contains(HttpHeaders.Authorization))stop("FORBIDDEN",403)
+                val proof=call.request.headers.getAll("X-Writhelm-Register-Proof")
+                if(proof==null || proof.size!=1 || !endpoint.accepts(proof.single()))stop("FORBIDDEN",403)
+                val bytes=body(call,4096,lease)
+                val reply=service.guarded({endpoint.readProjectStatus(bytes)},{it})
+                return freeze(wire(reply),lease,65536)
+            }
+            if(path=="/internal/redeem/v1") {
+                boundary(call,false)
+                val endpoint=registrationEndpoint ?: stop("NOT_FOUND",404)
+                if(method!=HttpMethod.Post)stop("INVALID_INPUT",405)
+                if(call.request.headers.contains(HttpHeaders.Authorization))stop("FORBIDDEN",403)
+                val proof=call.request.headers.getAll("X-Writhelm-Register-Proof")
+                if(proof==null || proof.size!=1 || !endpoint.accepts(proof.single()))stop("FORBIDDEN",403)
+                val bytes=body(call,8192,lease)
+                mayPublish=true // redemption may have published before a transport/adapter exception
+                val reply=service.guarded({endpoint.redeem(bytes)},{it})
+                return freeze(wire(reply),lease,65536)
+            }
             val t=checkNotNull(boundary(call,true))
             if(path in setOf("/internal/native/v1","/internal/native/receipt/v1","/internal/native/candidate/v1")) {
                 if(nativeEndpoint==null && nativeEndpoints==null)stop("NOT_FOUND",404)
