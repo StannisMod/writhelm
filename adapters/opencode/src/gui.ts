@@ -244,13 +244,20 @@ export default Plugin.define({ main, stores:{
       run:()=>{const current=ctx.sessions.current()
         if(!current||current.server.id!=="sidecar"||current.pending)return
         void registerPlanner({id:current.id,directory:current.directory})}}})
-  // A NEW chat created while this window runs is offered registration once, as the owner required:
-  // the offer is a real notification with a choice (the SDK toast carries action buttons), shown
-  // only while the installation context is known (the one-shot availability boundary answered that
-  // this app's own serve can actually be registered), at most once per session key (bounded set,
-  // the landing pattern), and only for chats on the app's own serve. Restored tabs predate this
-  // window's start and are not offered — the palette/slash command remains their honest path. A
-  // chat whose freshness cannot be read is never offered.
+  // A NEW chat on the app's own serve is offered registration exactly when its PROJECT is
+  // unregistered and non-empty (owner decision B, 2026-12-16): the per-open sensor the design
+  // wanted is not observable on SDK 2.4.2, so the offer recurs per first session of every new
+  // chat — «Не сейчас» dismisses this chat's offer and the next new chat in the same project
+  // offers again. The window asks its main boundary's projectOpen hop, which resolves the
+  // canonical directory and silently retains an EMPTY unregistered project (E2: no offer, a
+  // progress notification instead); a registered project never offers — its chats are already
+  // planners through the serve's redemption. The offer is a real notification with a choice
+  // (the SDK toast carries action buttons), shown only while the installation context is known
+  // (the one-shot availability boundary answered that this app's own serve can actually be
+  // registered), at most once per session key (bounded set, the landing pattern), and only for
+  // chats on the app's own serve. Restored tabs predate this window's start and are not
+  // offered — the palette/slash command remains their honest path, available at any moment on
+  // any chat of the app's own serve. A chat whose freshness cannot be read is never offered.
   const [registrationAvailable,setRegistrationAvailable]=createSignal(false)
   void ctx.main(PlannerRegistrationIpc).availability({}).then(result=>{
     if(!result.ok||!result.pageJSON)return
@@ -276,9 +283,29 @@ export default Plugin.define({ main, stores:{
           if(closed||!ctx.sessions.list().some(s=>s.key===session.key))continue
           if(typeof created?.time.created!=="number"||created.time.created<registrationBaseline)continue
           const folder=directory.split("/").filter(Boolean).pop()??directory
+          // Rule B's project gate: the main boundary resolves the canonical project this chat
+          // lives in. An unavailable answer never offers — the command remains the honest
+          // path — and a failure never leaves partial state to retry silently.
+          let open:unknown
+          try{
+            const result=await ctx.main(PlannerRegistrationIpc).projectOpen({directory})
+            if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
+            open=JSON.parse(result.pageJSON)
+          }catch{continue}
+          if(closed||!ctx.sessions.list().some(s=>s.key===session.key))continue
+          const view=open as {kind?:string;registered?:boolean;initialized?:boolean}
+          if(view?.kind!=="project-open")continue
+          if(view.registered===true){
+            // E2: an empty project the main boundary just retained silently gets its progress
+            // notification here, never an offer.
+            if(view.initialized===true)
+              ctx.toast.show({variant:"success",title:"Проект зарегистрирован как планировщик Writhelm",
+                description:"Пустой проект ("+folder+") зарегистрирован; этот чат уже работает как планировщик."})
+            continue
+          }
           ctx.toast.show({variant:"default",duration:60000,
             title:"Зарегистрировать как планировщика Writhelm?",
-            description:"Новый чат ("+folder+") можно сделать планировщиком Writhelm; проект будет зарегистрирован при необходимости.",
+            description:"Проект ("+folder+") не зарегистрирован; этот чат можно сделать планировщиком Writhelm, проект будет зарегистрирован.",
             actions:[{label:"Зарегистрировать",run:()=>{void registerPlanner({id:session.id,directory})}},
               {label:"Не сейчас",run:()=>{}}]})
         }

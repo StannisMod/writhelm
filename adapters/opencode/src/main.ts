@@ -386,6 +386,83 @@ export const main: Plugin.MainSetup = async ctx => {
         {error:String((error as {message?:unknown})?.message??error).slice(0,200)})
     }
   })()
+  /** Task E2 first-open retention (E-c, owner decision B 2026-12-16): the app's serve learns a
+   * project the moment a window opens it — the open calls location.get, which creates the
+   * project and emits project.updated before any session exists (measured on a scratch 2.4.2
+   * serve; a repeated location.get of an existing directory stays silent). Watching that
+   * stream lets this boundary retain an EMPTY unregistered project before its first chat
+   * starts, which is exactly what makes that chat a planner from its first message: the
+   * serve's redemption pre-check reads the project status at session.created. A non-empty
+   * project is never touched here — its registration is the offer's explicit consent, shown
+   * per first session by the window that owns the chat (rule B). The baseline this process
+   * observes at subscribe time plus the event age bound keep a restarted main boundary from
+   * re-reading the durable stream as fresh openings — the serve's own boot project is
+   * baseline by construction. Availability is the same honest gate as register; failures are
+   * logged once per project and never retried by this watch. */
+  const seenProjects=new Map<string,number>()
+  void (async()=>{
+    try{
+      const baseline=new Set<string>()
+      try{
+        for(const project of await ctx.client.project.list())
+          if(project&&typeof project.id==="string")baseline.add(project.id)
+      }catch{/* an unreadable baseline never retains anything: no silent init on uncertain ground */}
+      for await (const event of ctx.client.event.subscribe<"project.updated">({types:["project.updated"]})){
+        if(event.type!=="project.updated")continue
+        const projectID=event.data.id,canonical=event.data.canonical
+        if(typeof projectID!=="string"||typeof canonical!=="string"||!path.isAbsolute(canonical))continue
+        // A restarted main boundary re-reads a durable stream: never treat a project older
+        // than this process could have watched being opened as a fresh opening.
+        if(typeof event.created==="number"&&Date.now()-event.created>120000)continue
+        if(baseline.has(projectID)||seenProjects.has(projectID))continue
+        seenProjects.set(projectID,Date.now())
+        while(seenProjects.size>1024){
+          const oldest=seenProjects.keys().next().value
+          if(oldest===undefined)break
+          seenProjects.delete(oldest)
+        }
+        if(automaticRoot===undefined||sidecarRegistrationServe()===undefined)continue
+        // The watch's business is only EMPTY projects, so the emptiness of the event's canonical
+        // directory — the same git-discovery canonical the service resolves (measured: the
+        // serve's location.get resolves subdirectories to the repository root exactly like the
+        // service's registration) — is checked on the local filesystem BEFORE any service hop.
+        // A non-empty project never asks the service anything from this watch: its registration
+        // is the offer's explicit consent, and the projects a busy installation opens must not
+        // pay a service round trip each.
+        let empty=false
+        try{empty=(await fs.readdir(canonical)).length===0}catch{continue}
+        if(!empty)continue
+        // One event's failure never ends the watch: the next project opens fresh. The project
+        // hop names only a directory; no serve credential is involved or crosses here.
+        try{
+          const status=closedObject(await projectRpc("projectStatus",canonical),
+            ["kind","registered","directory","projectId"])
+          requireThat(status.kind==="project-status"&&typeof status.registered==="boolean"&&
+            typeof status.directory==="string"&&path.isAbsolute(status.directory)&&
+            (status.registered?typeof status.projectId==="string":status.projectId===null),"UNAVAILABLE")
+          if(status.registered===true)continue
+          // E2: only an EMPTY canonical directory — the one registration would actually cover —
+          // is retained silently, re-checked against the service's own resolution. An unreadable
+          // canonical directory stays untouched, exactly like the window-driven projectOpen:
+          // never a silent init on uncertain ground.
+          let canonicalEmpty=false
+          try{canonicalEmpty=(await fs.readdir(status.directory)).length===0}catch{continue}
+          if(!canonicalEmpty)continue
+          const init=closedObject(await projectRpc("projectInit",status.directory),["kind","projectId","directory"])
+          requireThat(init.kind==="project-registered"&&typeof init.projectId==="string"&&init.projectId.length>0&&
+            typeof init.directory==="string"&&path.isAbsolute(init.directory),"UNAVAILABLE")
+          note("debug","planner project retained before its first session",
+            {project:projectID,directory:init.directory})
+        }catch(error){
+          note("warn","planner project retention refused",
+            {project:projectID,error:String((error as {message?:unknown})?.message??error).slice(0,200)})
+        }
+      }
+    }catch(error){
+      note("warn","planner project watch ended",
+        {error:String((error as {message?:unknown})?.message??error).slice(0,200)})
+    }
+  })()
   const drafts=async(input:Input<"open">,caller:Parameters<Controller["dispatch"]>[2],writing=false)=>{
     await verify(input.session,caller.window);requireThat(automatic&&automaticRoot,"UNCONFIGURED")
     const client=await automatic.get(input.session,caller.window)
