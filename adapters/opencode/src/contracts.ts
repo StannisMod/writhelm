@@ -127,6 +127,44 @@ export const PlannerRegistrationIpc=Ipc.define({id:"writhelm-opencode.planner-re
   projectOpen:{input:PlannerProjectInput,output:Reply},
   projectRegister:{input:PlannerProjectInput,output:Reply},
 }})
+/** E-g-1 single bridge channel (H1-PLANNER-REGISTRATION-001): every gui→main call that used to
+ * cross its own Ipc token now crosses one versioned envelope — {v, method, payload} — over one
+ * Ipc id. The method string is `<token>.<method>` of the former per-contract surface; the payload
+ * keeps the ORIGINAL per-method input schema, validated by our own dispatch on the main side and
+ * our own wrapper on the gui side instead of per-token host codecs: a host that renames, adds or
+ * drops one surface now breaks one row of one table instead of a schema wired into the bridge,
+ * and `v` migrates the envelope shape without ever opening a second channel. */
+export const BridgeVersion=1
+export const BridgeEnvelope=closed(Schema.Struct({
+  v:Schema.Literals([BridgeVersion]),
+  method:text(96).check(Schema.isPattern(/^[a-z][a-z0-9-]{0,63}\.[a-zA-Z][a-zA-Z0-9]{0,63}$/)),
+  payload:Schema.Unknown}))
+export type BridgeEnvelope=typeof BridgeEnvelope.Type
+export const Bridge=Ipc.define({id:"writhelm-opencode.bridge",methods:{
+  call:{input:BridgeEnvelope,output:Reply}}})
+/** The one runtime table of envelope methods — the whole wire surface after the E-g-1 collapse.
+ * Rows are the former per-contract input schemas; the main-side dispatch and the gui-side wrapper
+ * both validate against the same row, and main's registration refuses any handler without one,
+ * so a method can never exist on one side of the bridge and not the other. */
+type BridgeInputCodec=Parameters<typeof Schema.decodeUnknownSync>[0]
+export const BridgeMethods:Readonly<Record<string,BridgeInputCodec>>={
+  "review.status":Inputs.status,"review.connect":Inputs.connect,"review.pending":Inputs.pending,
+  "review.open":Inputs.open,"review.answer":Inputs.answer,"review.reconcile":Inputs.reconcile,
+  "review.rotate":Inputs.rotate,"review.setup":Inputs.setup,"review.dismiss":Inputs.dismiss,
+  "review.workList":Inputs.workList,"review.workOpen":Inputs.workOpen,"review.workBody":Inputs.workBody,
+  "import.view":ImportInputs.view,"import.start":ImportInputs.start,"import.answer":ImportInputs.answer,
+  "import.cleanup":ImportInputs.cleanup,"import.checkpoint":ImportInputs.checkpoint,
+  "import.recoverCheckpoint":ImportInputs.checkpoint,"import.decline":ImportInputs.decline,
+  "import.freeze":ImportInputs.freeze,"import.activate":ImportInputs.activate,
+  "approval-presentation.requested":PresentationRequest,"approval-presentation.shown":PresentationShown,
+  "planner-incident.report":PlannerIncidentInput,
+  "review-drafts.load":DraftInputs.load,"review-drafts.save":DraftInputs.save,
+  "owner-order.view":OwnerOrderInputs.view,"owner-order.select":OwnerOrderInputs.select,
+  "planner-registration.register":PlannerRegistrationInput,
+  "planner-registration.availability":PlannerRegistrationAvailability,
+  "planner-registration.projectOpen":PlannerProjectInput,
+  "planner-registration.projectRegister":PlannerProjectInput,
+}
 export type Input<K extends keyof typeof Inputs> = (typeof Inputs)[K]["Type"]
 export const reply = (code: Code = "OK", fields: Partial<Reply> = {}): Reply => ({ ok: code === "OK", code, handle: "", bundleJSON: "", pageJSON: "", resultJSON: "", pending: false, ...fields })
 export class Fault extends Error { constructor(readonly code: Code) { super(code) } }

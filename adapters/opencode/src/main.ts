@@ -4,8 +4,8 @@ import path from "node:path"
 import * as fs from "node:fs/promises"
 import { randomUUID, createHash } from "node:crypto"
 import { Schema } from "effect"
-import type { Plugin } from "@opencode/plugin/gui"
-import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, Inputs, reply, Fault, requireThat, type Session, type Reply, type Input } from "./contracts.js"
+import type { Caller, Ipc, IpcImpl, IpcSpec, Plugin } from "@opencode/plugin/gui"
+import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, Inputs, reply, Fault, requireThat, Bridge, BridgeEnvelope, BridgeMethods, type Session, type Reply, type Input } from "./contracts.js"
 import { Controller } from "./controller.js"
 import { openProtected } from "./protected.js"
 import { prepareSetup, PublicSetupRunner, type JavaRuntime } from "./helper.js"
@@ -46,6 +46,21 @@ export const main: Plugin.MainSetup = async ctx => {
   }
   const projects = async (s: Session) => [...new Set([s.directory, s.projectRoot, ...(await ctx.client.project.list()).flatMap(p => [p.canonical, ...p.sandboxes])])]
   const controller = new Controller({ verify })
+  /** E-g-1: the single bridge channel's registration table. Each row is a former per-contract
+   * ctx.provide impl, byte-for-byte; only the wiring collapsed — one ctx.provide(Bridge) below
+   * dispatches every envelope by its method string and validates the payload against the same
+   * BridgeMethods row the gui-side wrapper used. A handler without a table row (or a duplicate)
+   * fails this startup loudly, before any window can call anything. */
+  type BridgeHandler = (input: unknown, caller: Caller) => Promise<Reply>
+  const bridgeHandlers = new Map<string, BridgeHandler>()
+  const provideBridge = <S extends IpcSpec>(contract: Ipc<S>, impl: IpcImpl<S>): void => {
+    const token = contract.id.replace(/^writhelm-opencode\./, "")
+    for (const [name, run] of Object.entries(impl)) {
+      const method = token + "." + name
+      requireThat(bridgeHandlers.has(method) === false && BridgeMethods[method] !== undefined, "INVALID_INPUT")
+      bridgeHandlers.set(method, run as unknown as BridgeHandler)
+    }
+  }
   const automaticRoot=process.env.WRITHELM_PRIMARY_ROOT
   if(automaticRoot!==undefined)requireThat(path.isAbsolute(automaticRoot),"PROTECTION_FAILED")
   const automatic=automaticRoot?new AutomaticApprovalClients(automaticRoot,{verify},projects):undefined
@@ -60,7 +75,7 @@ export const main: Plugin.MainSetup = async ctx => {
     await custody.initialize()
     return new ApprovalDelivery(custody)
   }
-  ctx.provide(PlannerIncident,{
+  provideBridge(PlannerIncident,{
     report:async(i,c)=>{
       let phase="input"
       try{
@@ -127,7 +142,7 @@ export const main: Plugin.MainSetup = async ctx => {
       admitted.sessionID===session.id&&admitted.projectId===bound.projectId,"UNAVAILABLE")
     return automatic.importer(session,window) // Recheck binding after the asynchronous native boundary.
   }
-  ctx.provide(ImportPresentation,{
+  provideBridge(ImportPresentation,{
     view:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(ImportInputs.view)(i);requireThat(automatic,"UNCONFIGURED")
       return reply("OK",{pageJSON:contextJSON(await (await importOwner(i.session,c.window)).view())})
@@ -232,7 +247,7 @@ export const main: Plugin.MainSetup = async ctx => {
       }
     }
   }
-  ctx.provide(PlannerRegistrationIpc,{
+  provideBridge(PlannerRegistrationIpc,{
     availability:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(PlannerRegistrationAvailability)(i)
       requireThat(ctx.windows.get(c.window),"FORBIDDEN")
@@ -473,7 +488,7 @@ export const main: Plugin.MainSetup = async ctx => {
       controllerId:client.controllerId,sessionID:input.session.id,requestId:input.requestId,
       requestDigest:input.requestDigest,packetDigest:input.packetDigest}}
   }
-  ctx.provide(ReviewDrafts,{
+  provideBridge(ReviewDrafts,{
     load:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(DraftInputs.load)(i)
       const d=await drafts(i,c)
@@ -503,7 +518,7 @@ export const main: Plugin.MainSetup = async ctx => {
     }
     return {order,pending,records}
   }
-  ctx.provide(OwnerOrderPresentation,{
+  provideBridge(OwnerOrderPresentation,{
     view:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(OwnerOrderInputs.view)(i)
       await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
@@ -535,7 +550,7 @@ export const main: Plugin.MainSetup = async ctx => {
     }
     return result
   })
-  ctx.provide(ApprovalPresentation,{
+  provideBridge(ApprovalPresentation,{
     requested:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(PresentationRequest)(i);await verify(i.session,c.window)
       requireThat(automatic,"UNCONFIGURED")
@@ -572,7 +587,7 @@ export const main: Plugin.MainSetup = async ctx => {
       return reply()
     }),
   })
-  ctx.provide(Review, {
+  provideBridge(Review, {
     status: (i, c) => dispatch("status",i,c),
     connect: (i, c) => safe(async () => {
       Schema.decodeUnknownSync(Inputs.connect)(i); await verify(i.session, c.window);requireThat(!automatic,"FORBIDDEN")
@@ -612,6 +627,21 @@ export const main: Plugin.MainSetup = async ctx => {
     workList: (i,c) => dispatch("workList",i,c),
     workOpen: (i,c) => dispatch("workOpen",i,c),
     workBody: (i,c) => dispatch("workBody",i,c),
+  })
+  /** E-g-1: the ONE Ipc this main entry provides. Every former per-contract call arrives here as
+   * a versioned envelope; the dispatch validates the envelope, resolves the method row, decodes
+   * the payload with that row's schema and runs the registered handler with the original caller.
+   * An unknown method or an undecodable payload is an INVALID_INPUT reply, never a reject — the
+   * only rejects left on this channel are bridge-level ones (main off/failed), which the gui-side
+   * wrapper already retries and surfaces. */
+  ctx.provide(Bridge, {
+    call: (envelope, caller) => safe(async () => {
+      Schema.decodeUnknownSync(BridgeEnvelope)(envelope)
+      const input = BridgeMethods[envelope.method], handler = bridgeHandlers.get(envelope.method)
+      requireThat(input !== undefined && handler !== undefined, "INVALID_INPUT")
+      Schema.decodeUnknownSync(input)(envelope.payload)
+      return await handler(envelope.payload, caller)
+    }),
   })
   ctx.windows.on("close", window => {controller.closeWindow(window.id);automatic?.closeWindow(window.id)})
   return async() => {await automatic?.close();await controller.close()}

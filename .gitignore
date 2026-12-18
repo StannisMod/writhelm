@@ -97,12 +97,12 @@
 !/adapters/opencode/build-schemas.mjs
 !/adapters/opencode/package-lock.json
 !/adapters/opencode/package.json
+!/adapters/opencode/src/bridge.ts
 !/adapters/opencode/src/connected-catalogue.ts
 !/adapters/opencode/src/connected-native.ts
 !/adapters/opencode/src/connected-tools.ts
 !/adapters/opencode/src/contracts.ts
-!/adapters/opencode/src/controller.ts
-!/adapters/opencode/src/generated/profile.cjs
+!/adapters/opencode/src/controller.ts!/adapters/opencode/src/generated/profile.cjs
 !/adapters/opencode/src/generated/profile.d.cts
 !/adapters/opencode/src/generated/service.cjs
 !/adapters/opencode/src/generated/service.d.cts

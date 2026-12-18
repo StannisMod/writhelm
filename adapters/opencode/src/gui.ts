@@ -8,6 +8,7 @@ import { nativePanel } from "./panel.js"
 import { workPanel } from "./work-panel.js"
 import { approvalReference, exactLink, ownsReviewReference, type ExactLink } from "./link.js"
 import { main } from "./main.js"
+import { bridgeMain } from "./bridge.js"
 // The desktop app's main process runs the bundle's `main` export (its windows run the default
 // export below). Without this re-export the whole main half — governed entry, import and approval
 // IPC — silently never ran in any desktop: the window clients would wait forever.
@@ -23,6 +24,8 @@ export default Plugin.define({ main, stores:{
     reference:Schema.optional(Schema.String)}))}),{pending:[]})
 },setup(ctx) {
   if (ctx.app.platform !== "desktop" || !["2.2.5","2.4.2"].includes(ctx.app.version)) return
+  // E-g-1: every former per-contract ctx.main call crosses the single versioned bridge channel.
+  const writhelmMain = bridgeMain(ctx)
   const [links, setLinks] = createSignal<Record<string, ExactLink>>({})
   const report=async(session:ReturnType<typeof ctx.sessions.current>,stage?:IncidentStage,code="UNAVAILABLE",reference?:string)=>{
     if(!session)return
@@ -38,7 +41,7 @@ export default Plugin.define({ main, stores:{
       const bound:Session={key:session.key,id:session.id,server:session.server.id,directory:session.directory,
         projectRoot:session.project?.worktree??session.directory}
       let result
-      try{result=await ctx.main(PlannerIncident).report({session:bound,stage:incident.stage as IncidentStage,code:incident.code,
+      try{result=await writhelmMain(PlannerIncident).report({session:bound,stage:incident.stage as IncidentStage,code:incident.code,
         ...(incident.reference?{reference:incident.reference}:{})})}
       catch{held=true;continue}
       if(!result.ok){held=true;continue}
@@ -70,7 +73,7 @@ export default Plugin.define({ main, stores:{
       if(closed||busy||ctx.sessions.current()?.key!==current.key)return
       busy=true
       try{
-        const result=await ctx.main(ImportPresentation).view({session:{key:current.key,id:current.id,server:current.server.id,
+        const result=await writhelmMain(ImportPresentation).view({session:{key:current.key,id:current.id,server:current.server.id,
           directory:current.directory,projectRoot:current.project?.worktree??current.directory}})
         if(closed||ctx.sessions.current()?.key!==current.key||!result.ok)return
         const view=JSON.parse(result.pageJSON)
@@ -90,7 +93,7 @@ export default Plugin.define({ main, stores:{
       try{
         const session:Session={key:current.key,id:current.id,server:current.server.id,directory:current.directory,
           projectRoot:current.project?.worktree??current.directory}
-        const result=await observed(ctx.main(OwnerOrderPresentation),current,"owner-order").view({session})
+        const result=await observed(writhelmMain(OwnerOrderPresentation),current,"owner-order").view({session})
         if(closed||ctx.sessions.current()?.key!==current.key||!result.ok||!result.pageJSON)return
         const view=JSON.parse(result.pageJSON)
         if(!view.selected&&view.proposalDigest!==last){last=view.proposalDigest;ctx.layout.open(`${ctx.id}:owner-order`,current)}
@@ -112,7 +115,7 @@ export default Plugin.define({ main, stores:{
       try{
         const bound:Session={key:session.key,id:session.id,server:session.server.id,directory:session.directory,
           projectRoot:session.project?.worktree??session.directory}
-         const result=await ctx.main(ApprovalPresentation).requested({session:bound,language:ctx.locale?.locale()||"ru"})
+         const result=await writhelmMain(ApprovalPresentation).requested({session:bound,language:ctx.locale?.locale()||"ru"})
         try{await report(session);incidentHeld=false}catch{
           if(!incidentHeld){
             incidentHeld=true
@@ -167,15 +170,15 @@ export default Plugin.define({ main, stores:{
       }
       return label
     }}
-  ctx.add(Panel, { id: "review", region: "side", wide: true, list: input => input.open.includes("review") ? [tab] : [], render: props => nativePanel((): Session => ({ key: props.session.key, id: props.session.id, server: props.session.server.id, directory: props.session.directory, projectRoot: props.session.project?.worktree ?? props.session.directory }), ctx.main(Review), () => {
+  ctx.add(Panel, { id: "review", region: "side", wide: true, list: input => input.open.includes("review") ? [tab] : [], render: props => nativePanel((): Session => ({ key: props.session.key, id: props.session.id, server: props.session.server.id, directory: props.session.directory, projectRoot: props.session.project?.worktree ?? props.session.directory }), writhelmMain(Review), () => {
     // A session-scoped UI pointer restores only the exact previously loaded packet. The native
     // controller still reauthorizes its source and digests; this is neither a planner nor assent.
     return links()[props.session.key]??exactLink(ctx.stores?.reviewLink(props.session).value?.reference??"")
   },
     async(session,ref)=>{
       ctx.stores?.reviewLink(props.session).set({reference:approvalReference(ref)})
-       const result=await ctx.main(ApprovalPresentation).shown({session,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest,language:ctx.locale?.locale()||"ru"});if(!result.ok)throw Error("approval rendering acknowledgement held")
-      },observed(ctx.main(ReviewDrafts),props.session,"review-operation"),()=>ctx.locale?.locale()||"ru",async(session,ref,message)=>{
+       const result=await writhelmMain(ApprovalPresentation).shown({session,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest,language:ctx.locale?.locale()||"ru"});if(!result.ok)throw Error("approval rendering acknowledgement held")
+      },observed(writhelmMain(ReviewDrafts),props.session,"review-operation"),()=>ctx.locale?.locale()||"ru",async(session,ref,message)=>{
       const mounted=props.session
       if(mounted.key!==session.key||mounted.id!==session.id)return
       ctx.layout.close(`${ctx.id}:review`,mounted)
@@ -193,12 +196,12 @@ export default Plugin.define({ main, stores:{
   ctx.add(Panel,{id:"owner-order",region:"side",wide:true,
     list:input=>input.open.includes("owner-order")?[{id:"owner-order",title:"Порядок запуска Writhelm",closable:"compact",fallback:true}]:[],
     render:props=>ownerOrderPanel(()=>({key:props.session.key,id:props.session.id,server:props.session.server.id,
-      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),observed(ctx.main(OwnerOrderPresentation),props.session,"owner-order"))})
+      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),observed(writhelmMain(OwnerOrderPresentation),props.session,"owner-order"))})
   const importTab:PanelTab={id:"import",title:"Импорт знаний · Writhelm",closable:"compact",fallback:true}
   ctx.add(Panel,{id:"import",region:"side",wide:true,
     list:input=>input.open.includes("import")?[importTab]:[],
     render:props=>importPanel(()=>({key:props.session.key,id:props.session.id,server:props.session.server.id,
-      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),ctx.main(ImportPresentation))})
+      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),writhelmMain(ImportPresentation))})
   ctx.add(Command,()=>({id:"import",title:"Импорт агентских знаний · Writhelm",enabled:!!ctx.sessions.current(),
     run:()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:import`,session)}}))
   ctx.add(Command,()=>({id:"owner-order",title:"Порядок запуска Writhelm",enabled:!!ctx.sessions.current(),
@@ -206,7 +209,7 @@ export default Plugin.define({ main, stores:{
   const workTab: PanelTab = { id:"work",title:"Writhelm governed work",closable:"compact",fallback:true }
   ctx.add(Panel,{ id:"work",region:"side",wide:true,list:input=>input.open.includes("work")?[workTab]:[],render:props=>workPanel(():Session=>({
     key:props.session.key,id:props.session.id,server:props.session.server.id,directory:props.session.directory,
-    projectRoot:props.session.project?.worktree??props.session.directory }),observed(ctx.main(Review),props.session,"review-operation")) })
+    projectRoot:props.session.project?.worktree??props.session.directory }),observed(writhelmMain(Review),props.session,"review-operation")) })
   ctx.add(Command,()=>({ id:"work",title:"Writhelm tasks and governed workflow",enabled:!!ctx.sessions.current(),
     run:()=>{const s=ctx.sessions.current();if(s)ctx.layout.open(`${ctx.id}:work`,s)} }))
   // Human planner registration on the user's own serve (H1-PLANNER-REGISTRATION-001): the slash
@@ -227,7 +230,7 @@ export default Plugin.define({ main, stores:{
     if(plannerRegisterPending)return
     plannerRegisterPending=true
     try{
-      const result=await ctx.main(PlannerRegistrationIpc).register({session})
+      const result=await writhelmMain(PlannerRegistrationIpc).register({session})
       if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
       const view=JSON.parse(result.pageJSON)
       if(view?.kind!=="planner-registered"||typeof view.projectId!=="string")throw Error("UNAVAILABLE")
@@ -259,7 +262,7 @@ export default Plugin.define({ main, stores:{
   // offered — the palette/slash command remains their honest path, available at any moment on
   // any chat of the app's own serve. A chat whose freshness cannot be read is never offered.
   const [registrationAvailable,setRegistrationAvailable]=createSignal(false)
-  void ctx.main(PlannerRegistrationIpc).availability({}).then(result=>{
+  void writhelmMain(PlannerRegistrationIpc).availability({}).then(result=>{
     if(!result.ok||!result.pageJSON)return
     const view=JSON.parse(result.pageJSON)
     if(view?.kind==="planner-registration-availability"&&view.available===true)setRegistrationAvailable(true)
@@ -288,7 +291,7 @@ export default Plugin.define({ main, stores:{
           // path — and a failure never leaves partial state to retry silently.
           let open:unknown
           try{
-            const result=await ctx.main(PlannerRegistrationIpc).projectOpen({directory})
+            const result=await writhelmMain(PlannerRegistrationIpc).projectOpen({directory})
             if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
             open=JSON.parse(result.pageJSON)
           }catch{continue}

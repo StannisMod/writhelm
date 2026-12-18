@@ -107,7 +107,7 @@ import {app,BrowserWindow,ipcMain} from 'electron';
 import fs from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import {main} from ${JSON.stringify(new URL("../src/main.js",import.meta.url).href)};
-import {ImportPresentation} from ${JSON.stringify(new URL("../src/contracts.js",import.meta.url).href)};
+import {Bridge} from ${JSON.stringify(new URL("../src/contracts.js",import.meta.url).href)};
 const root=${JSON.stringify(root)};
 app.setPath('userData',root+'/electron-user');app.setPath('sessionData',root+'/electron-session');
 process.env.WRITHELM_PRIMARY_ROOT=root+'/private';
@@ -126,11 +126,13 @@ void (async()=>{try{
      project:{list:async()=>[{canonical:root+'/work',sandboxes:[]}]}},
    windows:{get:id=>id===win.id?win:undefined,on:()=>{}},
    storage:{store:()=>({value:{root:''},set(){}})},provide:(token,value)=>provided.set(token,value)});
- const service=provided.get(ImportPresentation);
+ // E-g-1: the main entry provides exactly one Ipc — the bridge channel; the import surface is
+ // reached through its envelope exactly the way the gui-side wrapper does.
+ const service=provided.get(Bridge);
  ipcMain.handle('owner-probe',async(event,method,input)=>{
    assert.ok(['view','start','freeze','activate'].includes(method));calls++;
    const caller=BrowserWindow.fromWebContents(event.sender);
-   return service[method](input,{window:caller.id,signal:new AbortController().signal});
+   return service.call({v:1,method:'import.'+method,payload:input},{window:caller.id,signal:new AbortController().signal});
  });
  const session={key:'sidecar\\nses_owner_probe',id:'ses_owner_probe',server:'sidecar',directory:root+'/work',projectRoot:root+'/work'};
  const html='data:text/html,<meta http-equiv="Content-Security-Policy" content="default-src \\'none\\'"><body>isolated owner IPC probe</body>';

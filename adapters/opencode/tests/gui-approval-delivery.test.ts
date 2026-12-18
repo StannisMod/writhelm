@@ -27,33 +27,39 @@ function fixture(delayed=false,journal?:ApprovalDelivery,retained=new Map<string
   const original={key:"sidecar\nses_gui_a",id:"ses_gui_a",server:{id:"sidecar"},directory:"/synthetic/project",project:{worktree:"/synthetic/project"}}
   const opens:any[]=[],closes:any[]=[],toggles:any[]=[],requests:any[]=[],acks:any[]=[],reads:any[]=[],incidents:any[]=[],contributions:any[]=[],timers=new Set<()=>void>()
   let resolve!:(value:any)=>void,dispose=()=>{},disposePanel=()=>{},change!:(s:typeof original)=>void,answers=0,ackFails=false,heldCode=""
-  const bridge={
-    requested:async(input:any)=>{requests.push(input)
+  // E-g-1: the fixture's ctx.main serves the single bridge channel; method strings replace the
+  // former merged per-name facade. Poll-only surfaces answer the same empty pageJSON the old
+  // merged object did (import/owner-order polls used to hit a missing name and swallow).
+  const bridgeHandlers:Record<string,(payload:any)=>Promise<any>>={
+    "approval-presentation.requested":async(input:any)=>{requests.push(input)
       if(journal){
         const selected=await journal.selected(input.session.id,ref.project)
         return reply("OK",{pageJSON:selected&&!await journal.shown(input.session.id,selected)?JSON.stringify(selected):""})
       }
       return delayed&&input.session.id===original.id?
       new Promise(r=>{resolve=r}):reply("OK",{pageJSON:input.session.id===original.id?JSON.stringify(ref):""})},
-    shown:async(input:any)=>{acks.push(input)
+    "approval-presentation.shown":async(input:any)=>{acks.push(input)
       if(journal)await journal.acknowledge(input.session.id,{...ref,requestId:input.requestId,requestDigest:input.requestDigest,packetDigest:input.packetDigest})
       return reply(ackFails?"UNAVAILABLE":"OK")},
-    status:async()=>reply("OK",{pageJSON:JSON.stringify({formatVersion:1,kind:"read",basis:{algorithm:"sha1",hex:"a".repeat(40)},
+    "review.status":async()=>reply("OK",{pageJSON:JSON.stringify({formatVersion:1,kind:"read",basis:{algorithm:"sha1",hex:"a".repeat(40)},
       operation:"list_projects",data:{complete:true,nextCursor:null,snapshotId:"00000000-0000-0000-0000-000000000777",items:[{projectId:ref.project}]}})}),
-    open:async(input:any)=>{reads.push(input);return reply("OK",{handle:"00000000-0000-0000-0000-000000000899",bundleJSON:raw,
+    "review.open":async(input:any)=>{reads.push(input);return reply("OK",{handle:"00000000-0000-0000-0000-000000000899",bundleJSON:raw,
       pageJSON:JSON.stringify({formatVersion:1,language:"en",scope:{storeId:"00000000-0000-0000-0000-000000000001",
         projectId:ref.project,sessionID:input.session.id,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest}})})},
-    report:async(input:any)=>{incidents.push(input);return reply(input.code===heldCode?"FORBIDDEN":"OK")},
-    pending:async()=>reply(),answer:async()=>{answers++;return reply()},dismiss:async()=>reply(),
-    reconcile:async()=>reply(),rotate:async()=>reply(),setup:async()=>reply(),connect:async()=>reply(),
-    load:async()=>reply("OK",{pageJSON:JSON.stringify({digest:"",comments:[],reason:""})}),
-    save:async()=>reply("OK",{pageJSON:JSON.stringify({digest:"a".repeat(64)})}),
+    "planner-incident.report":async(input:any)=>{incidents.push(input);return reply(input.code===heldCode?"FORBIDDEN":"OK")},
+    "review.pending":async()=>reply(),"review.answer":async()=>{answers++;return reply()},"review.dismiss":async()=>reply(),
+    "review.reconcile":async()=>reply(),"review.rotate":async()=>reply(),"review.setup":async()=>reply(),"review.connect":async()=>reply(),
+    "review-drafts.load":async()=>reply("OK",{pageJSON:JSON.stringify({digest:"",comments:[],reason:""})}),
+    "review-drafts.save":async()=>reply("OK",{pageJSON:JSON.stringify({digest:"a".repeat(64)})}),
     // H1-PLANNER-REGISTRATION-001 A4: setup now makes a one-shot PlannerRegistrationIpc
     // .availability probe (the interim PlannerSession.nativeServer signal is demolished). This
     // fixture exercises approval delivery, not the registration offer, so the boundary answers
     // not-available and the offer effect stays dormant (no sessions.list/servers are mocked).
-    availability:async()=>reply("OK",{pageJSON:JSON.stringify({kind:"planner-registration-availability",available:false})}),
+    "import.view":async()=>reply("OK",{pageJSON:""}),
+    "owner-order.view":async()=>reply("OK",{pageJSON:""}),
+    "planner-registration.availability":async()=>reply("OK",{pageJSON:JSON.stringify({kind:"planner-registration-availability",available:false})}),
   }
+  const bridge={call:async(envelope:any)=>bridgeHandlers[envelope.method](envelope.payload)}
   // No process global: renderer evaluation must not initialize Node custody imported by main.
   const sandbox:any={console,Buffer,URL,TextDecoder,TextEncoder,document,window,setTimeout,clearTimeout,
     setInterval:(fn:()=>void)=>{timers.add(fn);return fn},clearInterval:(fn:()=>void)=>timers.delete(fn),module:{exports:{}},exports:{}}

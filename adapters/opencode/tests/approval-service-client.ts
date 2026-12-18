@@ -108,8 +108,13 @@ try{
   // Exact fresh native chat, not yet enrolled: idle delivery polling must not demand owner keys.
   // A retained real delivery, however, must still expose missing enrollment as an error.
   const fresh={...session,id:"ses_fresh_approval_poll",key:"sidecar\nses_fresh_approval_poll"}
-  const presentation=[...provided.values()].find(value=>typeof value.requested==="function")
-  const incidentBridge=[...provided.values()].find(value=>typeof value.report==="function")
+  // E-g-1: the main entry provides exactly one Ipc — the bridge channel; these surfaces are
+  // reached through its envelope exactly the way the gui-side wrapper does.
+  const bridgeImpl=[...provided.values()].find(value=>typeof value.call==="function")
+  assert.ok(bridgeImpl,"the single bridge channel was provided")
+  const bridgeCall=(method:string)=>async(value:any,c:any=caller)=>bridgeImpl.call({v:1,method,payload:value},c)
+  const presentation={requested:bridgeCall("approval-presentation.requested")}
+  const incidentBridge={report:bridgeCall("planner-incident.report")}
   // Real IPC decodes into the receiving realm. Do not pass host-prototype objects directly to
   // sandboxed native-main and weaken the strict context codec to accommodate this fixture.
   const incidentWire=(value:unknown)=>runInNewContext("JSON.parse("+JSON.stringify(JSON.stringify(value))+")",sandbox)
@@ -151,21 +156,27 @@ try{
           if(method==="state")return()=>undefined
         if(method==="on")return()=>()=>{}
          return async(value:any)=>{
-           if(method==="requested"&&displayLanguage==="en"){
+           // E-g-1: every former per-contract call crosses as one bridge envelope; these hooks
+           // key on the envelope's method string now.
+           const requested=method==="call"&&value?.method==="approval-presentation.requested"
+           const opened=method==="call"&&value?.method==="review.open"
+           const shown=method==="call"&&value?.method==="approval-presentation.shown"
+           const answered=method==="call"&&value?.method==="review.answer"
+           if(requested&&displayLanguage==="en"){
              const selected=await delivery.selected(session.id,input.projectId)
              if(selected)await displayCustody.retainSourceLanguage({storeId:profile.storeId,projectId:input.projectId,
                sessionID:session.id,requestId:selected.requestId,requestDigest:selected.requestDigest,packetDigest:selected.packetDigest},"en")
            }
-           if(method==="open"&&displayLanguage==="en"){
+           if(opened&&displayLanguage==="en"){
              // These legacy synthetic source revisions were authored in English. Provision their
              // exact declaration, exercising the actual main custody path rather than raw fallback.
              await displayCustody.retainSourceLanguage({storeId:profile.storeId,projectId:input.projectId,
-               sessionID:session.id,requestId:value.requestId,requestDigest:value.requestDigest,packetDigest:value.packetDigest},"en")
+               sessionID:session.id,requestId:value.payload.requestId,requestDigest:value.payload.requestDigest,packetDigest:value.payload.packetDigest},"en")
            }
            const result=await provided.get(token)[method](value,caller)
-          if(method==="open")ownerBundleRaw=result.bundleJSON
-          if(method==="shown"&&result.ok)loaded=true
-          if(method==="answer"){answerResult={code:result.code,pending:result.pending};answerRaw=result}
+          if(opened)ownerBundleRaw=result.bundleJSON
+          if(shown&&result.ok)loaded=true
+          if(answered){answerResult={code:result.code,pending:result.pending};answerRaw=result}
           return result
         }
       }}),layout:{open:(key:any,s:any)=>opens.push({key,session:s}),close:(key:any,s:any)=>closes.push({key,session:s})},

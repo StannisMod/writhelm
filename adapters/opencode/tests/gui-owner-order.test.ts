@@ -80,7 +80,11 @@ test("built owner panel requires explicit exact native selection; same persisted
             sessionID:"ses_wrong_import_chat",projectId:id(2)})+")",sandbox)
         }})},
       windows:{get:()=>({}),on:()=>{}},storage:{store:()=>({value:{root:""},set(){}})},provide:(token:any,value:any)=>provided.set(token,value)})
-    const imports=[...provided.values()].find(p=>p.start&&p.freeze&&p.activate&&p.view)
+    // E-g-1: the main entry provides exactly one Ipc — the bridge channel; the import surface
+    // is reached through its envelope exactly the way the gui-side wrapper does.
+    const bridgeImpl=[...provided.values()].find(p=>typeof p.call==="function")
+    assert.ok(bridgeImpl,"the single bridge channel was provided")
+    const imports={view:(input:any,caller:any)=>bridgeImpl.call({v:1,method:"import.view",payload:input},caller)}
     // Match structured RPC/IPC decoding into the plugin realm, not foreign VM prototypes.
     const importInput=runInNewContext("("+JSON.stringify({session:{key:session.key,id:session.id,server:"sidecar",directory:work,projectRoot:work}})+")",sandbox)
     const rejectedImport=await imports.view(importInput,caller)
@@ -92,9 +96,12 @@ test("built owner panel requires explicit exact native selection; same persisted
       definition.setup({app:{platform:"desktop",version:"2.2.5"},id:"writhelm-opencode",sessions:{current:()=>session},
         add:(token:any,item:any)=>{if(token===sdk.Panel)panels.push(item)},
         main:(token:any)=>new Proxy({},{get:(_target,method)=>async(input:any)=>{
-          if(method==="select")selects++
+          // E-g-1: every former per-contract call crosses as one bridge envelope; the owner-order
+          // select counter hooks the envelope's method string now.
+          const selection=method==="call"&&input?.method==="owner-order.select"
+          if(selection)selects++
           const result=await provided.get(token)[method](input,caller)
-          if(method==="select")selectedReply=result.ok
+          if(selection)selectedReply=result.ok
           return result
         }}),layout:{open:(key:any)=>opens.push(key)},toast:{show:()=>({dismiss(){}})}})
     })
@@ -117,7 +124,8 @@ test("built owner panel requires explicit exact native selection; same persisted
     assert.equal((await order.pending())!.selection.proposalId,proposal.proposalId)
     // Revoke this synthetic view's source access: it cannot publish another owner choice.
     allowRead=false
-    const native= [...provided.values()].find(p=>p.select&&p.view)
+    const native={select:(input:any,caller:any)=>bridgeImpl.call({v:1,method:"owner-order.select",payload:input},caller),
+      view:(input:any,caller:any)=>bridgeImpl.call({v:1,method:"owner-order.view",payload:input},caller)}
     const rejected=await native.select({session:{key:session.key,id:session.id,server:"sidecar",directory:work,projectRoot:work},proposalId:proposal.proposalId,
       proposalDigest:proposal.proposalDigest,expectedDecision:(await order.current()).decisionDigest},caller)
     assert.equal(rejected.ok,false)

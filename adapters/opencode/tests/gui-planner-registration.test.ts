@@ -22,6 +22,20 @@ import { reply } from "../src/contracts.js"
 
 const require=createRequire(import.meta.url)
 const tick=async()=>{for(let n=0;n<12;n++)await new Promise(resolve=>setImmediate(resolve))}
+/** E-g-1 measurement repair: the watch's real async chain (event wake → readdir → service hop →
+ * readdir → init hop) does not settle within a fixed count of setImmediate turns — under suite
+ * load even its first hop outlasts 24 turns, and a fixed turn budget made negative assertions
+ * vacuously true (the watch had not even started). Positive claims now wait bounded for their
+ * condition; negative claims wait a real-time grace that demonstrably covers the whole chain
+ * (measured: full chain <1s under load, ~30ms idle). The exact-sequence assertions are unchanged. */
+const settle=async(condition:()=>boolean,boundMs=2000,what="watch condition")=>{
+  const start=Date.now()
+  while(!condition()){
+    assert.ok(Date.now()-start<boundMs,"bounded "+what+" timed out")
+    await new Promise(resolve=>setTimeout(resolve,10))
+  }
+}
+const grace=async(ms=400)=>{await new Promise(resolve=>setTimeout(resolve,ms))}
 const bundle=()=>readFileSync(new URL("../../dist/gui-experimental.cjs",import.meta.url),"utf8")
 
 /** GUI-side fixture: the built bundle in synthetic DOM with a controllable availability answer.
@@ -39,15 +53,17 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
     directory:"/synthetic/offer-project",location:{directory:"/synthetic/offer-project"}})
   const registrations:any[]=[],toasts:any[]=[],contributions:any[]=[],timers=new Set<()=>void>()
   const project=()=>options.project??"unregistered"
-  const bridge={
-    availability:async()=>reply("OK",{pageJSON:JSON.stringify({kind:"planner-registration-availability",
+  // E-g-1: the fixture's ctx.main serves the single bridge channel. Every surface the bundle's
+  // polls, offers and commands use is keyed by its envelope method string, payload unchanged.
+  const bridgeHandlers:Record<string,(payload:any)=>Promise<any>>={
+    "planner-registration.availability":async()=>reply("OK",{pageJSON:JSON.stringify({kind:"planner-registration-availability",
       available:options.available})}),
-    register:async(input:any)=>{registrations.push(input)
+    "planner-registration.register":async(input:any)=>{registrations.push(input)
       return options.registerOk===false?reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-registration-unavailable",
         reason:"no-sidecar-serve-credentials"})}):
         reply("OK",{pageJSON:JSON.stringify({kind:"planner-registered",sessionID:input.session.id,
         projectId:"00000000-0000-4000-a000-000000000002",directory:input.session.directory})})},
-    projectOpen:async(input:any)=>{
+    "planner-registration.projectOpen":async(input:any)=>{
       const state=project()
       return reply("OK",{pageJSON:JSON.stringify(state==="unregistered"
         ?{kind:"project-open",registered:false,initialized:false,directory:input.directory}
@@ -56,8 +72,12 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
           projectId:"00000000-0000-4000-a000-000000000002"}
         :{kind:"project-open",registered:true,initialized:false,directory:input.directory,
           projectId:"00000000-0000-4000-a000-000000000002"})})},
-    view:async()=>reply("OK",{pageJSON:""}),requested:async()=>reply("OK",{pageJSON:""}),report:async()=>reply(),
+    "import.view":async()=>reply("OK",{pageJSON:""}),
+    "owner-order.view":async()=>reply("OK",{pageJSON:""}),
+    "approval-presentation.requested":async()=>reply("OK",{pageJSON:""}),
+    "planner-incident.report":async()=>reply(),
   }
+  const bridge={call:async(envelope:any)=>bridgeHandlers[envelope.method](envelope.payload)}
   // No process global: renderer evaluation must not initialize Node custody imported by main.
   const sandbox:any={console,Buffer,URL,TextDecoder,TextEncoder,document,window,setTimeout,clearTimeout,
     setInterval:(fn:()=>void)=>{timers.add(fn);return fn},clearInterval:(fn:()=>void)=>timers.delete(fn),module:{exports:{}},exports:{}}
@@ -257,8 +277,17 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
     windows:{get:(id:number)=>id===1?{}:undefined,on:()=>{}},storage:{store:()=>({value:{root:""},set(){}})},
     serverEndpoints:{get:(id:string)=>id==="sidecar"?context.sidecar:undefined},
     provide:(token:any,value:any)=>provided.set(token,value)})
-  const registration=[...provided.values()].find(value=>typeof value.availability==="function"&&typeof value.register==="function")
-  assert.ok(registration,"PlannerRegistrationIpc handlers were provided")
+  // E-g-1: the main entry provides exactly one Ipc — the bridge channel. The registration
+  // surface is reached through its envelope, exactly the way the gui-side wrapper does.
+  const bridgeImpl=[...provided.values()].find(value=>typeof value.call==="function")
+  assert.ok(bridgeImpl,"the single bridge channel was provided")
+  const bridgeCall=bridgeImpl.call as (envelope:unknown,caller:unknown)=>Promise<any>
+  const registration={
+    availability:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.availability",payload:input},caller),
+    register:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.register",payload:input},caller),
+    projectOpen:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.projectOpen",payload:input},caller),
+    projectRegister:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.projectRegister",payload:input},caller),
+  }
   return {registration,rpcCalls,pushEvent,
     close:async()=>{stopEvents();await close()},
     // Real IPC decodes into the receiving realm (the incidentWire pattern): build inputs inside
@@ -314,7 +343,7 @@ test("the project watch retains a new empty unregistered project before its firs
   try{
     probe.pushEvent({type:"project.updated",created:Date.now(),
       data:{id:"prj_fresh_empty",canonical:emptyDir}})
-    await tick();await tick()
+    await settle(()=>probe.rpcCalls.length>=2,2000,"empty-project retention")
     assert.deepEqual(probe.rpcCalls,[{method:"projectStatus",directory:emptyDir},
       {method:"projectInit",directory:emptyDir}],
       "the watch resolves the canonical project and silently retains exactly the empty canonical directory")
@@ -330,7 +359,7 @@ test("a non-empty project is never asked about and never retained: retention is 
   try{
     probe.pushEvent({type:"project.updated",created:Date.now(),
       data:{id:"prj_fresh_full",canonical:fullDir}})
-    await tick();await tick()
+    await grace()
     assert.equal(probe.rpcCalls.length,0,
       "the local emptiness check runs before any service hop, so a non-empty project costs nothing")
   }finally{await probe.close()}
@@ -346,7 +375,7 @@ test("baseline and stale projects are never treated as fresh openings",async()=>
     await tick()
     probe.pushEvent({type:"project.updated",created:Date.now()-300000,
       data:{id:"prj_stale_replay",canonical:"/synthetic/replayed/project"}})
-    await tick();await tick()
+    await grace()
     assert.equal(probe.rpcCalls.length,0,
       "the serve's boot project is baseline by construction and a replayed durable event is not a fresh opening")
   }finally{await probe.close()}
@@ -358,7 +387,7 @@ test("without the installation's availability the project watch never calls the 
   try{
     probe.pushEvent({type:"project.updated",created:Date.now(),
       data:{id:"prj_no_creds",canonical:"/synthetic/opened/no-creds"}})
-    await tick();await tick()
+    await grace()
     assert.equal(probe.rpcCalls.length,0,"the same honest availability gate as register")
   }finally{await probe.close()}
 })
@@ -371,7 +400,8 @@ test("a project the service already retains is never re-initialized by the watch
   try{
     probe.pushEvent({type:"project.updated",created:Date.now(),
       data:{id:"prj_already_registered",canonical:emptyDir}})
-    await tick();await tick()
+    await settle(()=>probe.rpcCalls.length>=1,2000,"registered-project status hop")
+    await grace()
     assert.deepEqual(probe.rpcCalls,[{method:"projectStatus",directory:emptyDir}])
   }finally{await probe.close()}
 })
