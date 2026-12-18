@@ -16,7 +16,9 @@ export { main } from "./main.js"
 import {PlannerIncident} from "./contracts.js"
 import type {IncidentStage} from "./planner-incidents.js"
 import {ImportPresentation} from "./contracts.js"
+import {PlannerServiceIpc} from "./contracts.js"
 import {importPanel} from "./import-panel.js"
+import {servicePanel} from "./service-panel.js"
 
 /** E-g-3 (owner directive 2026-12-17, the toast-storm postmortem): one toast per error class
  * per process for the automatic surfaces. The storm measured on a booting serve came from
@@ -239,6 +241,16 @@ export default Plugin.define({ main, stores:{
     run:()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:import`,session)}}))
   ctx.add(Command,()=>({id:"owner-order",title:"Порядок запуска Writhelm",enabled:!!ctx.sessions.current(),
     run:()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:owner-order`,session)}}))
+  // E-g-6 (owner-approved 2026-12-18): the lifecycle section — a settings-styled service panel
+  // plus its command. One instance row today (the installation's primary); the actions carry
+  // exactly the closed enum and the main process owns the pinned CLI and the fixed argv.
+  ctx.add(Panel,{id:"planner-service",region:"side",wide:true,
+    list:input=>input.open.includes("planner-service")?[{id:"planner-service",title:"Writhelm · Сервис",closable:"compact",fallback:true}]:[],
+    render:props=>servicePanel(():Session=>({key:props.session.key,id:props.session.id,server:props.session.server.id,
+      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),
+      writhelmMain(PlannerServiceIpc),toast)})
+  ctx.add(Command,()=>({id:"planner-service",title:"Writhelm · Сервис",enabled:!!ctx.sessions.current(),
+    run:()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:planner-service`,session)}}))
   const workTab: PanelTab = { id:"work",title:"Writhelm governed work",closable:"compact",fallback:true }
   ctx.add(Panel,{ id:"work",region:"side",wide:true,list:input=>input.open.includes("work")?[workTab]:[],render:props=>workPanel(():Session=>({
     key:props.session.key,id:props.session.id,server:props.session.server.id,directory:props.session.directory,

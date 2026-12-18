@@ -2,10 +2,11 @@
 import { dialog } from "electron"
 import path from "node:path"
 import * as fs from "node:fs/promises"
+import { spawn } from "node:child_process"
 import { randomUUID, createHash } from "node:crypto"
 import { Schema } from "effect"
 import type { Caller, Ipc, IpcImpl, IpcSpec, Plugin } from "@opencode/plugin/gui"
-import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, Inputs, reply, Fault, requireThat, Bridge, BridgeEnvelope, BridgeMethods, type Session, type Reply, type Input } from "./contracts.js"
+import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, PlannerServiceIpc, PlannerServiceStatusInput, PlannerServiceActionInput, Inputs, reply, Fault, requireThat, Bridge, BridgeEnvelope, BridgeMethods, type Session, type Reply, type Input } from "./contracts.js"
 import { Controller } from "./controller.js"
 import { openProtected } from "./protected.js"
 import { prepareSetup, PublicSetupRunner, type JavaRuntime } from "./helper.js"
@@ -743,6 +744,107 @@ export const main: Plugin.MainSetup = async ctx => {
     workList: (i,c) => dispatch("workList",i,c),
     workOpen: (i,c) => dispatch("workOpen",i,c),
     workBody: (i,c) => dispatch("workBody",i,c),
+  })
+  /** E-g-6 (owner-approved 2026-12-18): the lifecycle surface's main-side authority. Only this
+   * process may reach the installation's management CLI: the pinned executable path comes from
+   * the installation's own environment manifest (WRITHELM_SERVICE_CLI — set by the installer,
+   * never by a window), the argv is exactly one fixed flag out of the closed action set, the
+   * spawn carries no shell, and every call is logged with its outcome — the mitigations the
+   * approved design demands for this new trusted surface. The renderer only ever sends the
+   * enum; it cannot name an executable, a path or an argument. */
+  const serviceCli=process.env.WRITHELM_SERVICE_CLI
+  if(serviceCli!==undefined)requireThat(path.isAbsolute(serviceCli),"PROTECTION_FAILED")
+  const serviceCliFlags:Readonly<Record<"status"|"stop"|"retry"|"recover",string>>={
+    status:"--service-status",stop:"--stop-service",retry:"--retry-service",recover:"--recover-service"}
+  interface ServiceCliOutcome{readonly ok:boolean;readonly stdout:string;readonly exit:string}
+  const serviceCliCall=async(action:"status"|"stop"|"retry"|"recover"):Promise<ServiceCliOutcome>=>{
+    requireThat(serviceCli!==undefined,"UNCONFIGURED")
+    const started=Date.now()
+    const outcome=await new Promise<ServiceCliOutcome>(resolve=>{
+      let stdout="",settled=false
+      const settle=(result:ServiceCliOutcome)=>{if(!settled){settled=true;clearTimeout(timer);resolve(result)}}
+      let child:ReturnType<typeof spawn>
+      try{child=spawn(serviceCli,[serviceCliFlags[action]],{
+        stdio:["ignore","pipe","pipe"],env:{PATH:process.env.PATH??"/usr/bin:/bin"}})}
+      catch{resolve({ok:false,stdout:"",exit:"spawn-error"});return}
+      const timer=setTimeout(()=>{child.kill();settle({ok:false,stdout:"",exit:"timeout"})},
+        action==="stop"?180000:60000)
+      child.on("error",()=>settle({ok:false,stdout:"",exit:"spawn-error"}))
+      child.stdout?.on("data",(chunk:Buffer)=>{
+        if(stdout.length+chunk.length>4097){child.kill();settle({ok:false,stdout:"",exit:"overflow"});return}
+        stdout+=chunk.toString("utf8")})
+      child.stderr?.on("data",()=>{/* service-side diagnostics never surface across the boundary */})
+      child.on("close",code=>settle({ok:code===0,stdout,exit:String(code??"signal")}))
+    })
+    // Every call is logged — the measurable audit trail of the trusted surface.
+    console.info("[writhelm-service] action="+action+" exit="+outcome.exit+" ok="+outcome.ok+
+      " ms="+(Date.now()-started))
+    if(!outcome.ok)ctx.log?.write("warn","service-cli-call-failed",{action,exit:outcome.exit})
+    return outcome
+  }
+  /** E-g-2 health over this app's own serve, with the same first-request retry budget the other
+   * location-scoped RPC hops use. Health never carries credential material. */
+  const serviceHealth=async(directory:string):Promise<{state:string;causeClass?:string}>=>{
+    const deadline=Date.now()+30000
+    for(;;){
+      try{
+        const result:unknown=await ctx.client.rpc(PlannerRegistration).health({},
+          {location:{directory},signal:AbortSignal.timeout(30000)})
+        requireThat(result!==null&&typeof result==="object"&&!Array.isArray(result),"UNAVAILABLE")
+        const value=result as Record<string,unknown>
+        requireThat(value.kind==="service-health"&&(value.state==="healthy"||value.state==="unhealthy"||value.state==="unknown"),"UNAVAILABLE")
+        requireThat(value.causeClass===undefined||typeof value.causeClass==="string","UNAVAILABLE")
+        return {state:value.state as string,causeClass:typeof value.causeClass==="string"?value.causeClass:undefined}
+      }catch(error){
+        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))
+          return {state:"unknown",causeClass:"channel-unavailable"}
+        await new Promise(resolve=>setTimeout(resolve,250))
+      }
+    }
+  }
+  provideBridge(PlannerServiceIpc,{
+    status:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(PlannerServiceStatusInput)(i)
+      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
+      requireThat(path.isAbsolute(i.directory),"INVALID_INPUT")
+      const health=await serviceHealth(i.directory)
+      // One instance today (the installation's primary service); the shape keeps the id and
+      // kind fields the dedicated-assignment model will grow, never a guessed second row.
+      const instance:{id:string;kind:string;health:string;healthCause:string|null;cliConfigured:boolean;
+        phase:string;stage:string|null;attempt:number|null;problem:string|null;resourcesPending:boolean|null}=
+        {id:"primary",kind:"primary",health:health.state,healthCause:health.causeClass??null,
+        cliConfigured:serviceCli!==undefined,phase:"unknown",stage:null,attempt:null,problem:null,resourcesPending:null}
+      if(serviceCli!==undefined){
+        const outcome=await serviceCliCall("status")
+        if(outcome.ok){
+          const parsed:unknown=JSON.parse(outcome.stdout)
+          requireThat(parsed!==null&&typeof parsed==="object"&&!Array.isArray(parsed),"UNAVAILABLE")
+          const value=parsed as Record<string,unknown>
+          requireThat(value.formatVersion===1&&(value.phase==="IDLE"||value.phase==="STARTING"||
+            value.phase==="READY"||value.phase==="FAILED"||value.phase==="STOPPING"||value.phase==="CLOSED")&&
+            typeof value.stage==="string"&&typeof value.attempt==="number"&&
+            (value.problem===null||typeof value.problem==="string")&&typeof value.resourcesPending==="boolean","UNAVAILABLE")
+          instance.phase=value.phase;instance.stage=value.stage;instance.attempt=value.attempt
+          instance.problem=typeof value.problem==="string"?value.problem:null
+          instance.resourcesPending=value.resourcesPending
+        }
+        // A non-zero exit is the CLI's honest "no managed service" (or held management) answer:
+        // the row stays with phase unknown and the health column still answers E-g-2's probe.
+      }
+      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-service-status",instances:[instance]})})
+    }),
+    action:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(PlannerServiceActionInput)(i)
+      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
+      // The renderer sent exactly the enum; the fixed argv is this side's own decision.
+      const outcome=await serviceCliCall(i.action)
+      if(!outcome.ok)return reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-service-action",
+        action:i.action,applied:false,exit:outcome.exit})})
+      let phase="unknown"
+      if(i.action!=="stop"&&outcome.stdout.length>0){
+        try{const parsed=JSON.parse(outcome.stdout);if(parsed&&typeof parsed.phase==="string")phase=parsed.phase}catch{/* a non-JSON success stays phase-unknown, never a guessed fact */}}
+      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-service-action",action:i.action,applied:true,phase})})
+    }),
   })
   /** E-g-1: the ONE Ipc this main entry provides. Every former per-contract call arrives here as
    * a versioned envelope; the dispatch validates the envelope, resolves the method row, decodes

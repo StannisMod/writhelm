@@ -53,7 +53,7 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
   const current=()=>({key:"sidecar\n"+chats[0]!.id,id:chats[0]!.id,server:{id:"sidecar"},pending:false,
     directory:"/synthetic/offer-project",location:{directory:"/synthetic/offer-project"}})
   const registrations:any[]=[],toasts:any[]=[],contributions:any[]=[],timers=new Set<()=>void>()
-  const statusCalls:any[]=[],retries:any[]=[],incidentReports:any[]=[]
+  const statusCalls:any[]=[],retries:any[]=[],incidentReports:any[]=[],serviceActions:any[]=[]
   const incidentStores=new Map<string,{value:{pending:Array<{stage:string;code:string;reference?:string}>}}>()
   const project=()=>options.project??"unregistered"
   let bridgeRefused=options.bridgeRefused??false,bridgeCalls=0,dismissedToasts=0
@@ -82,6 +82,13 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
     "planner-registration.redeemRetry":async(input:any)=>{retries.push(input)
       return reply("OK",{pageJSON:JSON.stringify({kind:"planner-redeem-retry",
         state:options.redeemRetryState??"planner"})})},
+    "planner-service.status":async()=>reply("OK",{pageJSON:JSON.stringify({kind:"planner-service-status",
+      instances:[{id:"primary",kind:"primary",health:"healthy",healthCause:null,cliConfigured:true,
+        phase:"READY",stage:"ready",attempt:1,problem:null,resourcesPending:false}]})}),
+    "planner-service.action":async(input:any)=>{serviceActions.push(input)
+      return input.action==="stop"?reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-service-action",
+        action:input.action,applied:false})}):
+        reply("OK",{pageJSON:JSON.stringify({kind:"planner-service-action",action:input.action,applied:true})})},
     "import.view":async()=>reply("OK",{pageJSON:""}),
     "owner-order.view":async()=>reply("OK",{pageJSON:""}),
     "approval-presentation.requested":async()=>options.approvalResult==="refused"
@@ -130,8 +137,15 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
     const item=contribution.item()
     if(item.id==="planner-register")return item as {enabled:boolean;slash:{name:string};run:()=>void}
   }
-  assert.fail("planner-register command was not contributed")}
-  return {registrations,toasts,command,statusCalls,retries,incidentReports,
+    assert.fail("planner-register command was not contributed")}
+  const commandById=(id:string)=>{
+    for(const contribution of contributions.filter(entry=>entry.token===sdk.Command)){
+      const item=contribution.item()
+      if(item.id===id)return item as {id:string;title:string;enabled:boolean;run:()=>void}
+    }
+    assert.fail(id+" command was not contributed")}
+  const panels=()=>contributions.filter(entry=>entry.token===sdk.Panel).map(entry=>entry.item)
+  return {registrations,toasts,command,commandById,panels,statusCalls,retries,incidentReports,serviceActions,
     bridgeCalls:()=>bridgeCalls,dismissedToasts:()=>dismissedToasts,setBridgeRefused:(down:boolean)=>{bridgeRefused=down},
     setCurrent:(chat:{id:string})=>{chats.unshift({id:chat.id,created:Date.now()+1000})},
     rescan(){for(const timer of timers)timer()},
@@ -340,7 +354,7 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
   projects?:Array<{id:string}>;status?:(directory:string)=>Record<string,unknown>;
   init?:(directory:string)=>Record<string,unknown>;
   redeem?:(sessionID:string)=>Promise<Record<string,unknown>>|Record<string,unknown>;
-  race?:{window:number;delay:number}}){
+  race?:{window:number;delay:number};serviceCli?:string;health?:{kind?:string;state:string;causeClass?:string}}){
   const {document,window}=parseHTML("<html><body></body></html>")
   Object.assign(globalThis,{document,window})
   const provided=new Map<any,any>()
@@ -350,6 +364,8 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
   const env={...process.env}
   if(context.primaryRoot===undefined)delete env.WRITHELM_PRIMARY_ROOT
   else env.WRITHELM_PRIMARY_ROOT=context.primaryRoot
+  if(context.serviceCli===undefined)delete env.WRITHELM_SERVICE_CLI
+  else env.WRITHELM_SERVICE_CLI=context.serviceCli
   if(context.race!==undefined){
     env.WRITHELM_REDEMPTION_RACE_WINDOW=String(context.race.window)
     env.WRITHELM_REDEMPTION_RACE_DELAY=String(context.race.delay)
@@ -405,6 +421,10 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
           const behavior=context.redeem??(() => ({kind:"planner-registered"} as Record<string,unknown>))
           return await behavior(input.session.id)
         },
+        health:async()=>{
+          rpcCalls.push({method:"health",directory:""})
+          return context.health??{kind:"service-health",state:"healthy"}
+        },
       }),
     },
     windows:{get:(id:number)=>id===1?{}:undefined,on:()=>{}},storage:{store:()=>({value:{root:""},set(){}})},
@@ -423,6 +443,8 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
     projectRegister:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.projectRegister",payload:input},caller),
     sessionStatus:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.sessionStatus",payload:input},caller),
     redeemRetry:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.redeemRetry",payload:input},caller),
+    serviceStatus:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-service.status",payload:input},caller),
+    serviceAction:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-service.action",payload:input},caller),
   }
   return {registration,rpcCalls,pushEvent,notes,
     close:async()=>{stopEvents();await close()},
@@ -843,4 +865,142 @@ test("a refused background approval preparation never toasts; the incident repor
     for(const report of f.incidentReports)
       assert.equal(report.stage,"approval-poll","the incident names the background stage that saw it")
   }finally{f.close()}
+})
+
+test("the service panel renders the installation's instances and carries only the closed action enum",async()=>{
+  // E-g-6: the lifecycle section opens through its command, reads the status once per open (never
+  // a background poll) and its buttons send exactly the enum — the renderer cannot name an
+  // executable, a path or an argument. The status row shows the pinned CLI's supervisor facts
+  // and the E-g-2 health column.
+  const f=guiFixture({available:true})
+  try{
+    const panels=f.panels()
+    const service=panels.find(item=>item.id==="planner-service")
+    assert.ok(service,"the planner-service panel is contributed")
+    const tabs=service.list({open:["planner-service"]})
+    assert.equal(tabs.length,1)
+    assert.equal(tabs[0].title,"Writhelm · Сервис")
+    assert.equal(service.list({open:[]}).length,0,"the tab exists only when opened")
+    const root=service.render({session:{key:"sidecar\nses_service",id:"ses_service",server:{id:"sidecar"},
+      directory:"/synthetic/offer-project",project:{worktree:"/synthetic/offer-project"}}}) as HTMLElement
+    await settle(()=>root.textContent!.includes("здоров"),2000,"the instance row settles")
+    assert.ok(root.textContent!.includes("READY"),"the supervisor phase is visible")
+    assert.ok(root.textContent!.includes("здоров"),"the E-g-2 health column is visible")
+    const buttons=[...root.querySelectorAll("button")].map(button=>button.textContent)
+    assert.deepEqual(buttons,["Обновить состояние","Повторить запуск","Восстановить после сбоя","Остановить сервис"])
+    const retry=[...root.querySelectorAll("button")].find(button=>button.textContent==="Повторить запуск")!
+    retry.click()
+    await settle(()=>f.serviceActions.length===1,2000,"the retry action crossed the bridge")
+    assert.equal(JSON.stringify(f.serviceActions[0]),JSON.stringify({action:"retry"}),"only the enum crosses — no paths, no arguments")
+    await settle(()=>f.toasts.some(toast=>toast.title==="Действие с сервисом Writhelm выполнено"),2000,"owner-action toast")
+    const stop=[...root.querySelectorAll("button")].find(button=>button.textContent==="Остановить сервис")!
+    stop.click()
+    await settle(()=>f.serviceActions.length===2,2000,"the stop action crossed the bridge")
+    assert.equal(JSON.stringify(f.serviceActions[1]),JSON.stringify({action:"stop"}))
+    await settle(()=>f.toasts.some(toast=>toast.title==="Действие с сервисом Writhelm не выполнено"),2000,"refused owner action toasts honestly")
+  }finally{f.close()}
+})
+
+test("the service command opens the lifecycle section like every other Writhelm panel",async()=>{
+  const f=guiFixture({available:true})
+  try{
+    const command=f.commandById("planner-service")
+    assert.equal(command.title,"Writhelm · Сервис")
+    assert.equal(command.enabled,true)
+    command.run()
+    assert.equal(command.enabled,true,"the command stays available after opening")
+  }finally{f.close()}
+})
+
+test("the service status answers health and the pinned CLI's supervisor facts",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"service-status-"))
+  const argvLog=path.join(area,"argv.log")
+  const cli=path.join(area,"writhelm-cli-stub")
+  await fs.writeFile(cli,"#!/bin/sh\nprintf '%s\\n' \"$@\" > "+JSON.stringify(argvLog)+
+    "\nprintf '%s\\n' '{\"formatVersion\":1,\"generation\":\"g\",\"phase\":\"READY\",\"attempt\":1,\"stage\":\"ready\",\"problem\":null,\"resourcesPending\":false}'\nexit 0\n",{mode:0o755})
+  const probe=await mainProbe({primaryRoot:area,serviceCli:cli,health:{kind:"service-health",state:"unhealthy",causeClass:"http-500"}})
+  try{
+    const result=await probe.registration.serviceStatus(probe.wire({directory:"/synthetic/project"}),probe.caller)
+    assert.equal(result.ok,true)
+    const view=JSON.parse(result.pageJSON)
+    assert.equal(view.kind,"planner-service-status")
+    assert.equal(view.instances.length,1)
+    const instance=view.instances[0]
+    assert.deepEqual({id:instance.id,kind:instance.kind,phase:instance.phase,stage:instance.stage,
+      attempt:instance.attempt,problem:instance.problem,resourcesPending:instance.resourcesPending,
+      health:instance.health,healthCause:instance.healthCause,cliConfigured:instance.cliConfigured},
+      {id:"primary",kind:"primary",phase:"READY",stage:"ready",attempt:1,problem:null,
+        resourcesPending:false,health:"unhealthy",healthCause:"http-500",cliConfigured:true})
+    const argv=(await fs.readFile(argvLog,"utf8")).trim().split("\n")
+    assert.deepEqual(argv,["--service-status"],"the pinned CLI is spawned with exactly the fixed status flag")
+    assert.equal(view.instances[0].id,"primary")
+  }finally{await probe.close()}
+})
+
+test("the service status stays honest without a configured installation CLI",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"service-status-none-"))
+  const probe=await mainProbe({primaryRoot:area,health:{kind:"service-health",state:"unknown"}})
+  try{
+    const result=await probe.registration.serviceStatus(probe.wire({directory:"/synthetic/project"}),probe.caller)
+    assert.equal(result.ok,true)
+    const view=JSON.parse(result.pageJSON)
+    const instance=view.instances[0]
+    assert.equal(instance.cliConfigured,false)
+    assert.equal(instance.phase,"unknown")
+    assert.equal(instance.health,"unknown","the serve's own honest unknown passes through, never a guess")
+    assert.ok(!JSON.stringify(result).includes(area),"no installation path crosses to the window")
+  }finally{await probe.close()}
+})
+
+test("the service status refuses foreign windows and relative directories",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"service-status-gate-"))
+  const probe=await mainProbe({primaryRoot:area})
+  try{
+    const foreign=await probe.registration.serviceStatus(probe.wire({directory:"/synthetic/project"}),probe.foreign)
+    assert.equal(foreign.ok,false);assert.equal(foreign.code,"FORBIDDEN")
+    const relative=await probe.registration.serviceStatus(probe.wire({directory:"relative/path"}),probe.caller)
+    assert.equal(relative.ok,false);assert.equal(relative.code,"INVALID_INPUT")
+  }finally{await probe.close()}
+})
+
+test("the service action spawns the pinned CLI with exactly the fixed enum flag and refuses smuggled actions",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"service-action-"))
+  const argvLog=path.join(area,"argv.log")
+  const cli=path.join(area,"writhelm-cli-stub")
+  await fs.writeFile(cli,"#!/bin/sh\nprintf '%s\\n' \"$@\" > "+JSON.stringify(argvLog)+"\nexit 0\n",{mode:0o755})
+  const probe=await mainProbe({primaryRoot:area,serviceCli:cli})
+  try{
+    const stop=await probe.registration.serviceAction(probe.wire({action:"stop"}),probe.caller)
+    assert.equal(stop.ok,true)
+    assert.equal(JSON.parse(stop.pageJSON).applied,true)
+    const argv=(await fs.readFile(argvLog,"utf8")).trim().split("\n")
+    assert.deepEqual(argv,["--stop-service"],"the renderer's enum becomes exactly the fixed CLI flag")
+    const smuggled=await probe.registration.serviceAction(probe.wire({action:"restart"}),probe.caller)
+    assert.equal(smuggled.ok,false,"a non-enum action never reaches the CLI")
+    const foreign=await probe.registration.serviceAction(probe.wire({action:"retry"}),probe.foreign)
+    assert.equal(foreign.ok,false);assert.equal(foreign.code,"FORBIDDEN")
+  }finally{await probe.close()}
+})
+
+test("a failing CLI call is an honest refusal with the failure logged",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"service-action-fail-"))
+  const argvLog=path.join(area,"argv.log")
+  const cli=path.join(area,"writhelm-cli-stub")
+  await fs.writeFile(cli,"#!/bin/sh\nprintf '%s\\n' \"$@\" > "+JSON.stringify(argvLog)+"\nexit 2\n",{mode:0o755})
+  const probe=await mainProbe({primaryRoot:area,serviceCli:cli})
+  try{
+    const stop=await probe.registration.serviceAction(probe.wire({action:"stop"}),probe.caller)
+    assert.equal(stop.ok,false,"a held CLI refusal is an honest UNAVAILABLE")
+    assert.equal(JSON.parse(stop.pageJSON).applied,false)
+    const status=await probe.registration.serviceStatus(probe.wire({directory:"/synthetic/project"}),probe.caller)
+    assert.equal(status.ok,true,"status stays answerable when the CLI reports no managed service")
+    assert.equal(JSON.parse(status.pageJSON).instances[0].phase,"unknown")
+    assert.ok(probe.notes.some(note=>note.message==="service-cli-call-failed"),
+      "every failed trusted-surface call is logged")
+  }finally{await probe.close()}
 })

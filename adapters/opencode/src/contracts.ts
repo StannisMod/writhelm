@@ -129,6 +129,17 @@ export const PlannerRegistrationIpc=Ipc.define({id:"writhelm-opencode.planner-re
   sessionStatus:{input:PlannerRegistrationInput,output:Reply},
   redeemRetry:{input:PlannerRegistrationInput,output:Reply},
 }})
+/** E-g-6 lifecycle surface (owner-approved 2026-12-18): the renderer reads the installation's
+ * managed-service instances and may request exactly the pinned installation CLI's fixed
+ * management actions. The renderer never names an executable, a path or arguments — only this
+ * enum crosses for actions; the main process owns the pinned CLI path (from the installation's
+ * own environment manifest) and the fixed argv, spawns without a shell and logs every call. */
+export const PlannerServiceStatusInput=closed(Schema.Struct({directory:text(4096)}))
+export const PlannerServiceActionInput=closed(Schema.Struct({action:Schema.Literals(["stop","retry","recover"])}))
+export const PlannerServiceIpc=Ipc.define({id:"writhelm-opencode.planner-service",methods:{
+  status:{input:PlannerServiceStatusInput,output:Reply},
+  action:{input:PlannerServiceActionInput,output:Reply},
+}})
 /** E-g-1 single bridge channel (H1-PLANNER-REGISTRATION-001): every gui→main call that used to
  * cross its own Ipc token now crosses one versioned envelope — {v, method, payload} — over one
  * Ipc id. The method string is `<token>.<method>` of the former per-contract surface; the payload
@@ -168,6 +179,8 @@ export const BridgeMethods:Readonly<Record<string,BridgeInputCodec>>={
   "planner-registration.projectRegister":PlannerProjectInput,
   "planner-registration.sessionStatus":PlannerRegistrationInput,
   "planner-registration.redeemRetry":PlannerRegistrationInput,
+  "planner-service.status":PlannerServiceStatusInput,
+  "planner-service.action":PlannerServiceActionInput,
 }
 export type Input<K extends keyof typeof Inputs> = (typeof Inputs)[K]["Type"]
 export const reply = (code: Code = "OK", fields: Partial<Reply> = {}): Reply => ({ ok: code === "OK", code, handle: "", bundleJSON: "", pageJSON: "", resultJSON: "", pending: false, ...fields })
