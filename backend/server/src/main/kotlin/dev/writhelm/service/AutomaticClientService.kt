@@ -205,8 +205,8 @@ internal object LinuxAutomaticClientService {
         check(!Files.exists(marker(profile),LinkOption.NOFOLLOW_LINKS) && !Files.exists(ready(profile),LinkOption.NOFOLLOW_LINKS) &&
             !Files.exists(profile.root.resolve("state/opencode/service.json"),LinkOption.NOFOLLOW_LINKS)){"Normal service stop remains held"}
     }
-    fun run(profile:LinuxAutomaticClientProfile,recoverStartup:Boolean=false){
-        LinuxSupervisedClient.run(profile,recoverStartup)
+    fun run(profile:LinuxAutomaticClientProfile,recoverStartup:Boolean=false,traceDebug:Boolean=false){
+        LinuxSupervisedClient.run(profile,recoverStartup,traceDebug)
     }
 
 }
@@ -215,9 +215,11 @@ internal object LinuxAutomaticClientService {
 object AutomaticTestClientService {
     @JvmStatic fun main(args:Array<String>){
         try{
-            val recover=args.contentEquals(arrayOf("--recover-startup"))
-            require(args.isEmpty() || recover)
-            LinuxAutomaticClientService.run(automaticClientProfile(false),recover)
+            val recover=args.contains("--recover-startup")
+            val traceDebug=args.contains("--trace-debug")
+            // Fixed start flags only: original recovery, optional bounded trace debug.
+            require(args.all {it=="--recover-startup"||it=="--trace-debug"}&&args.size<=(if(recover)1 else 0)+(if(traceDebug)1 else 0)&&args.size<=2)
+            LinuxAutomaticClientService.run(automaticClientProfile(false),recover,traceDebug)
         }
         catch(e:Exception){
             val code=(e as? dev.writhelm.core.store.StoreFault)?.problem?.name?.takeIf {it.startsWith("GIT_")}

@@ -69,11 +69,14 @@ internal object LinuxSupervisedClient {
             InstalledImportRuntime(auditPrivateRoot.resolve("imports")),auditPrivateRoot.resolve("controllers")).options()).use {}
     }
 
-    fun run(profile:LinuxAutomaticClientProfile,recoverStartup:Boolean){
+    fun run(profile:LinuxAutomaticClientProfile,recoverStartup:Boolean,traceDebug:Boolean=false){
         val directory=profile.root.resolve("lifecycle");LinuxConnectedCustody(directory)
         val events=directory.resolve("events");LinuxConnectedCustody(events)
         val owner=directory.resolve("service-owner.json");val ready=directory.resolve("service-ready.json")
         val descriptor=Path.of(requireNotNull(System.getenv("WRITHELM_TEST_CLIENT_PROFILE"))).toRealPath()
+        // E-g-4: the bounded installation trace — supervisor transitions, stops and management
+        // RPC refusals become visible in private/logs without any unbounded growth.
+        val trace=ServiceTrace.open(profile.root,debug=traceDebug)
         check(!Files.exists(ready,LinkOption.NOFOLLOW_LINKS)){"Existing ready service requires its original normal control"}
         val retained=if(recoverStartup)LinuxAutomaticClientService.metadata(owner) else null
         val old=retained?.let {StrictJson.decode(it).fields("formatVersion","origin","capability","generation","profile")}
@@ -115,6 +118,7 @@ internal object LinuxSupervisedClient {
                     previous.stage in setOf("application-contracts","profile-validation"))
             },
             {status->
+                trace.transition(status)
                 val encoded=statusBytes(status)
                 LinuxAutomaticClientService.retain(events.resolve("${UUID.randomUUID()}.json"),StrictJson.encode(
                     obj("formatVersion" to num(1),"kind" to str("supervisor-state-intent"),"state" to StrictJson.decode(encoded))))
@@ -141,6 +145,7 @@ internal object LinuxSupervisedClient {
                 (e.requestHeaders.getFirst("Authorization")?:"").toByteArray(),("Bearer "+capability).toByteArray()) &&
                 e.requestHeaders.getFirst("X-Writhelm-Generation")==generation
             if(!authenticated || e.requestMethod!="POST"){e.sendResponseHeaders(403,-1);return@use}
+            trace.debug("control","${e.requestURI} authenticated")
             try{
                 val response=when(e.requestURI.toString()){
                     "/control/status" -> statusBytes(supervisor.status())
@@ -150,25 +155,30 @@ internal object LinuxSupervisedClient {
                     }
                     "/control/retry" -> {
                         check(LinuxAutomaticClientService.metadata(owner).contentEquals(bytes))
-                        supervisor.start();bytes
+                        trace.info("control","retry requested");supervisor.start();bytes
                     }
                     "/control/stop" -> {
+                        trace.info("stop","control-stop requested")
                         check(supervisor.stop().get(120,TimeUnit.SECONDS).phase==SupervisorPhase.CLOSED)
-                        retire();bytes
+                        retire();trace.info("stop","retired generation=$generation");bytes
                     }
                     else -> {e.sendResponseHeaders(404,-1);return@use}
                 }
                 e.sendResponseHeaders(200,response.size.toLong());e.responseBody.write(response)
                 if(e.requestURI.toString()=="/control/stop")stopped.countDown()
-            }catch(_:Exception){e.sendResponseHeaders(503,-1)}
+            }catch(_:Exception){e.sendResponseHeaders(503,-1);trace.defect("control","CONTROL_REFUSED")}
         }}
         val hook=Thread({
             try{
+                trace.info("stop","shutdown hook beginning")
                 check(supervisor.stop().get(120,TimeUnit.SECONDS).phase==SupervisorPhase.CLOSED)
                 if(Files.exists(owner,LinkOption.NOFOLLOW_LINKS))retire()
-            }catch(_:Exception){System.err.println("Managed recovery remains pending; original logical witness retained")}
+                trace.info("stop","shutdown hook closed the service")
+            }catch(_:Exception){System.err.println("Managed recovery remains pending; original logical witness retained")
+                trace.defect("stop","SHUTDOWN_RECOVERY_PENDING")}
         },"writhelm-supervisor-stop")
         Runtime.getRuntime().addShutdownHook(hook)
+        trace.info("service","start generation=$generation origin=http://127.0.0.1:${server.address.port} controlPlaneOnly=${profile.controlPlaneOnly} recoverStartup=$recoverStartup")
         supervisor.start()
         server.start()
         listening.countDown() // Management is live before any application/native effect.
@@ -176,5 +186,6 @@ internal object LinuxSupervisedClient {
         supervisor.close()
         Runtime.getRuntime().removeShutdownHook(hook)
         server.stop(1);executor.shutdown()
+        trace.info("service","closed generation=$generation")
     }
 }
