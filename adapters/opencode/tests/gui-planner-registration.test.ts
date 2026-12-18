@@ -45,15 +45,18 @@ const bundle=()=>readFileSync(new URL("../../dist/gui-experimental.cjs",import.m
  * project state rule B gates the offer on: "unregistered" (offer-needed), "registered" (never
  * offered) or "initialized" (an empty project the boundary just retained silently). */
 function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:string;created:number}[];
-  project?:"unregistered"|"registered"|"initialized";sessionStatus?:string;redeemRetryState?:string}){
+  project?:"unregistered"|"registered"|"initialized";sessionStatus?:string;redeemRetryState?:string;
+  bridgeRefused?:boolean;approvalResult?:"refused";clock?:()=>number}){
   const {document,window}=parseHTML("<html><body></body></html>")
   Object.assign(globalThis,{document,window})
   const chats=options.chats??[{id:"ses_offer",created:Date.now()+1000}]
   const current=()=>({key:"sidecar\n"+chats[0]!.id,id:chats[0]!.id,server:{id:"sidecar"},pending:false,
     directory:"/synthetic/offer-project",location:{directory:"/synthetic/offer-project"}})
   const registrations:any[]=[],toasts:any[]=[],contributions:any[]=[],timers=new Set<()=>void>()
-  const statusCalls:any[]=[],retries:any[]=[]
+  const statusCalls:any[]=[],retries:any[]=[],incidentReports:any[]=[]
+  const incidentStores=new Map<string,{value:{pending:Array<{stage:string;code:string;reference?:string}>}}>()
   const project=()=>options.project??"unregistered"
+  let bridgeRefused=options.bridgeRefused??false,bridgeCalls=0,dismissedToasts=0
   // E-g-1: the fixture's ctx.main serves the single bridge channel. Every surface the bundle's
   // polls, offers and commands use is keyed by its envelope method string, payload unchanged.
   const bridgeHandlers:Record<string,(payload:any)=>Promise<any>>={
@@ -81,13 +84,22 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
         state:options.redeemRetryState??"planner"})})},
     "import.view":async()=>reply("OK",{pageJSON:""}),
     "owner-order.view":async()=>reply("OK",{pageJSON:""}),
-    "approval-presentation.requested":async()=>reply("OK",{pageJSON:""}),
-    "planner-incident.report":async()=>reply(),
+    "approval-presentation.requested":async()=>options.approvalResult==="refused"
+      ?reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"approval-preparation-error",blockers:["PROJECT_MISSING"]})})
+      :reply("OK",{pageJSON:""}),
+    "planner-incident.report":async(payload:any)=>{incidentReports.push(payload);return reply()},
   }
-  const bridge={call:async(envelope:any)=>bridgeHandlers[envelope.method](envelope.payload)}
+  const bridge={call:async(envelope:any)=>{bridgeCalls++
+    if(bridgeRefused)throw Error("the bridge channel is off")
+    return bridgeHandlers[envelope.method](envelope.payload)}}
   // No process global: renderer evaluation must not initialize Node custody imported by main.
   const sandbox:any={console,Buffer,URL,TextDecoder,TextEncoder,document,window,setTimeout,clearTimeout,
     setInterval:(fn:()=>void)=>{timers.add(fn);return fn},clearInterval:(fn:()=>void)=>timers.delete(fn),module:{exports:{}},exports:{}}
+  if(options.clock!==undefined){
+    // E-g-3: the bridge backoff window is measured with Date.now inside the bundle's VM realm;
+    // every other Date use (including construction) stays the real one.
+    sandbox.Date=class extends Date{static now(){return options.clock!()}}
+  }
   sandbox.exports=sandbox.module.exports
   sandbox.require=(id:string)=>id==="@opencode/plugin/gui"?sdk:id==="@opencode/plugin/rpc"?rpc:id==="solid-js"?solid:id==="effect"?effect:
     id==="electron"?{dialog:{}}:require(id)
@@ -98,21 +110,30 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
     dispose=d
     definition.setup({app:{platform:"desktop",version:"2.2.5"},id:"writhelm-opencode",
       stores:{reviewLink:()=>({get value(){return {reference:""}},set(){}}),
-        incidents:()=>({get value(){return {pending:[]}},set(){}})},
+        incidents:(session:any)=>{
+          // A per-session retained outbox (the real SDK retains one store per session): a
+          // recorded incident stays until its delivery answer removes it, so a background
+          // refusal is observable as exactly one planner-incident delivery.
+          let store=incidentStores.get(session.key)
+          if(store===undefined){store={value:{pending:[]}};incidentStores.set(session.key,store)}
+          return {get value(){return store.value},set(next:{pending:Array<{stage:string;code:string;reference?:string}>}){store.value=next}}
+        }},
       locale:{locale:()=>"en"},
       sessions:{current,list:()=>chats.map(chat=>({key:"sidecar\n"+chat.id,id:chat.id,server:{id:"sidecar"},
         pending:false,location:{directory:"/synthetic/offer-project"}}))},
       servers:{get:(id:string)=>id==="sidecar"?{client:{session:{get:async({sessionID}:any)=>
         ({id:sessionID,time:{created:chats.find(chat=>chat.id===sessionID)!.created}})}}}:undefined},
       add:(token:any,item:any)=>contributions.push({token,item}),main:()=>bridge,
-      layout:{open:()=>{},close:()=>{},toggle:()=>{}},toast:{show:(options:any)=>{toasts.push(options);return {dismiss(){}}}}})
+      layout:{open:()=>{},close:()=>{},toggle:()=>{}},toast:{show:(options:any)=>{toasts.push(options);return {dismiss(){dismissedToasts++}}}}})
   })
   const command=()=>{for(const contribution of contributions.filter(entry=>entry.token===sdk.Command)){
     const item=contribution.item()
     if(item.id==="planner-register")return item as {enabled:boolean;slash:{name:string};run:()=>void}
   }
   assert.fail("planner-register command was not contributed")}
-  return {registrations,toasts,command,statusCalls,retries,setCurrent:(chat:{id:string})=>{chats.unshift({id:chat.id,created:Date.now()+1000})},
+  return {registrations,toasts,command,statusCalls,retries,incidentReports,
+    bridgeCalls:()=>bridgeCalls,dismissedToasts:()=>dismissedToasts,setBridgeRefused:(down:boolean)=>{bridgeRefused=down},
+    setCurrent:(chat:{id:string})=>{chats.unshift({id:chat.id,created:Date.now()+1000})},
     rescan(){for(const timer of timers)timer()},
     close(){dispose()}}
 }
@@ -739,4 +760,87 @@ test("the status and retry surfaces refuse foreign windows",async()=>{
       probe.wire({session:{id:"ses_foreign",directory:"/synthetic/status/project"}}),probe.foreign)
     assert.equal(retry.ok,false);assert.equal(retry.code,"FORBIDDEN")
   }finally{await probe.close()}
+})
+
+test("a bridge outage shows exactly one status toast and silences every background poll",async()=>{
+  // E-g-3 (owner directive 2026-12-17, the run-3 toast storm): a bridge-level reject means the
+  // call never reached a handler; the whole outage is ONE persistent status toast, and every
+  // background poll backs off to one attempt per 30 seconds instead of hammering a dead
+  // channel. A settled refusal over a live bridge is a different class and never enters here.
+  const f=guiFixture({available:true,bridgeRefused:true,chats:[{id:"ses_outage_old",created:Date.now()-100000}]})
+  try{
+    await settle(()=>f.toasts.length===1,3000,"single bridge status toast")
+    assert.equal(f.toasts.length,1,"one status toast for the whole outage, never a storm")
+    assert.equal(f.toasts[0].title,"Writhelm UI недоступен в этой версии приложения")
+    assert.equal(f.toasts[0].variant,"error")
+    assert.equal(f.toasts[0].persistent,true)
+    assert.equal(f.toasts[0].actions,undefined,"the quiet status carries no actions: recovery is automatic")
+    const silenced=f.bridgeCalls()
+    for(let scan=0;scan<3;scan++){f.rescan();await tick()}
+    assert.equal(f.bridgeCalls(),silenced,"every background poll stays in its 30s backoff while the bridge is down")
+    assert.equal(f.toasts.length,1,"no poll failure ever adds a toast of its own")
+  }finally{f.close()}
+})
+
+test("the bridge recovers after the backoff window and a later outage is one new status toast",async()=>{
+  // E-g-3: recovery is automatic — the first settled answer dismisses the status toast and
+  // restores the polling cadence; a later outage is a new event with its own single toast.
+  // The 30s window is measured through the bundle's own Date.now (clock-shaped fixture).
+  let clockNow=Date.now()
+  const f=guiFixture({available:true,chats:[{id:"ses_recover_old",created:Date.now()-100000}],clock:()=>clockNow})
+  try{
+    await grace(300)
+    assert.equal(f.toasts.length,0)
+    const healthyCalls=f.bridgeCalls()
+    f.setBridgeRefused(true)
+    f.rescan()
+    await settle(()=>f.toasts.length===1,3000,"single outage toast after a dead scan")
+    clockNow+=31000
+    f.setBridgeRefused(false)
+    f.rescan();await tick();await grace(100)
+    assert.ok(f.bridgeCalls()>healthyCalls,"the recovered cadence resumes through the live bridge")
+    assert.equal(f.dismissedToasts(),1,"the status toast was dismissed on recovery")
+    assert.equal(f.toasts.length,1,"no new toast appeared on recovery")
+    f.setBridgeRefused(true)
+    f.rescan()
+    await settle(()=>f.toasts.length===2,3000,"a later outage is a new single status toast")
+    assert.equal(f.toasts[1].title,"Writhelm UI недоступен в этой версии приложения")
+    assert.equal(f.toasts.length,2,"the later outage adds exactly one toast")
+  }finally{f.close()}
+})
+
+test("every toast the plugin shows is logged to the renderer console",async()=>{
+  // E-g-3: the toast show itself is the measurable event — every one of them is logged to
+  // the renderer console with its variant and title, owner-action results included.
+  const logged:string[]=[]
+  const realInfo=console.info
+  console.info=(...parts:unknown[])=>{logged.push(parts.map(part=>String(part)).join(" "))}
+  try{
+    const f=guiFixture({available:true})
+    await settle(()=>f.toasts.length===1,2000,"offer toast")
+    f.toasts[0].actions[0].run()
+    await settle(()=>f.toasts.length===2,2000,"registration result toast")
+    assert.equal(f.toasts[1].title,"Сессия зарегистрирована как планировщик Writhelm")
+    assert.ok(logged.some(line=>line.includes("[writhelm-toast]")&&line.includes("default")
+      &&line.includes("Зарегистрировать как планировщика Writhelm?")),
+      "the offer toast show was logged with its variant and title")
+    assert.ok(logged.some(line=>line.includes("[writhelm-toast]")&&line.includes("success")
+      &&line.includes("Сессия зарегистрирована как планировщик Writhelm")),
+      "the owner-action result toast show was logged too")
+  }finally{console.info=realInfo}
+})
+
+test("a refused background approval preparation never toasts; the incident report carries it",async()=>{
+  // E-g-3: background polls never toast. A refused preparation stays on the honest status
+  // surfaces — the retained planner incident — while the toast count stays at zero, the
+  // exact inversion of the run-3 storm's per-poll error toasts.
+  const f=guiFixture({available:false,approvalResult:"refused",chats:[{id:"ses_quiet_old",created:Date.now()-100000}]})
+  try{
+    await settle(()=>f.incidentReports.length>0,2000,"the refused preparation reaches the incident outbox")
+    await grace(400)
+    assert.equal(f.toasts.length,0,"a background refusal is never a toast")
+    assert.ok(f.incidentReports.length>0,"the refusal is retained as a planner incident")
+    for(const report of f.incidentReports)
+      assert.equal(report.stage,"approval-poll","the incident names the background stage that saw it")
+  }finally{f.close()}
 })

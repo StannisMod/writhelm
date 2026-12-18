@@ -2,7 +2,7 @@
 // Server-side planner registration handler (H1-PLANNER-REGISTRATION-001): trusted-bootstrap
 // proof channel, bounded input validation, honest refusal mapping and credential secrecy.
 // The service side is a fixture HTTP endpoint; no model is called, no real credentials exist.
-import test from "node:test"
+import test,{beforeEach} from "node:test"
 import assert from "node:assert/strict"
 import * as fs from "node:fs/promises"
 import path from "node:path"
@@ -11,7 +11,8 @@ import { randomBytes } from "node:crypto"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { plannerRegistrationInput, registerPlannerSession, plannerProjectInput, projectStatusPlanner, projectInitPlanner,
   redeemPlannerSession, beginSessionRedemption, markSessionRedemptionStarted, settleSessionRedemption,
-  awaitSessionRedemption, clearSessionRedemptions } from "../src/planner-registration-server.js"
+  awaitSessionRedemption, clearSessionRedemptions, serviceHealthSnapshot, resetServiceHealth,
+  probeServiceHealth } from "../src/planner-registration-server.js"
 
 const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
 
@@ -79,6 +80,11 @@ const refusal=async(promise:Promise<unknown>,detail:string)=>{
   })
 }
 
+// E-g-2: the service health state is module-scoped per service origin; every test starts from
+// a clean deployment state so each case measures its own refusal mapping, never a fail-fast
+// left by an earlier case. The sequential unhealthy behavior has its own dedicated tests below.
+beforeEach(()=>resetServiceHealth())
+
 test("planner registration forwards serve credentials over the bootstrap proof channel and returns the binding",async()=>{
   // The fixture replies in the real endpoint's closed convention: formatVersion plus the
   // registration fields, with the directory echoing the canonical directory the endpoint
@@ -140,9 +146,12 @@ test("planner registration maps service rejections to honest refusals without cr
   const {server,origin}=await startService(()=>index<cases.length?cases[index++].reply:{status:200,body:{kind:"other"}})
   try{
     const fixture=await prepare("register-refusals",origin)
-    for(const item of cases)
+    for(const item of cases){
+      resetServiceHealth()
       await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
         call(origin,"pw-123","ses_register_unit",fixture.serveDirectory)),item.detail)
+    }
+    resetServiceHealth()
     await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
       call(origin,"pw-123","ses_register_unit",fixture.serveDirectory)),"некорректный ответ сервиса")
   }finally{server.close()}
@@ -282,9 +291,12 @@ test("planner project calls map service rejections to honest refusals",async()=>
   const {server,origin}=await startService(()=>index<cases.length?cases[index++].reply:{status:200,body:{kind:"other"}})
   try{
     const fixture=await prepare("project-refusals",origin)
-    for(const item of cases)
+    for(const item of cases){
+      resetServiceHealth()
       await refusal(projectStatusPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory}),item.detail)
+    }
     // A success status with a drifted reply body stays an honest refusal, never a binding.
+    resetServiceHealth()
     await refusal(projectInitPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory}),"некорректный ответ сервиса")
   }finally{server.close()}
 })
@@ -497,4 +509,132 @@ test("planner pending redemption dissolves at the no-caller grace and survives i
     settleSessionRedemption("ses_redeem_early")
     assert.equal(await awaitSessionRedemption("ses_redeem_early",5),false)
   }finally{clearSessionRedemptions()}
+})
+
+test("planner service health fails every later registration-family call fast with one status",async()=>{
+  // E-g-2 (owner directive 2026-12-17): after one sick exchange every later call of the
+  // registration family refuses fast with the single unified status — never a fresh 15s
+  // transport attempt per call. The shared probe cycle, not a per-call retry, re-checks.
+  const {server,origin,seen}=await startService(()=>({status:503,body:{formatVersion:1,kind:"error",code:"UNAVAILABLE"}}))
+  try{
+    const fixture=await prepare("health-failfast",origin)
+    await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_failfast",fixture.serveDirectory)),"сервис Writhelm недоступен")
+    assert.equal(seen.length,1,"the sick exchange happened exactly once")
+    const started=Date.now()
+    await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_failfast",fixture.serveDirectory)),"сервис Writhelm недоступен")
+    await refusal(projectStatusPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory}),
+      "сервис Writhelm недоступен")
+    await refusal(projectInitPlanner(fixture.root,fixture.serveDirectory,{directory:fixture.serveDirectory}),
+      "сервис Writhelm недоступен")
+    assert.ok(Date.now()-started<1000,"the whole fail-fast family refusal is immediate")
+    assert.equal(seen.length,1,"no later call crossed to the service while unhealthy")
+  }finally{server.close()}
+})
+
+test("planner service health recovers automatically through the shared probe cycle",async()=>{
+  // E-g-2: recovery is the probe cycle's job. With the cycle's timings collapsed through the
+  // explicit overrides, one probe on the service's own enrollment route heals the state and
+  // the next call succeeds — with exactly one exchange per call, never a per-call retry.
+  const probes:ServiceCall[]=[]
+  let registerSick=true,goodDirectory=""
+  const {server,origin,seen}=await startService(call=>{
+    if(call.url==="/internal/enrollment/v1"){probes.push(call);return {status:200,body:{}}}
+    return registerSick?(registerSick=false,{status:503,body:{formatVersion:1,kind:"error",code:"UNAVAILABLE"}}):
+      {status:200,body:{formatVersion:1,kind:"planner-registered",sessionID:"ses_probe_recover",
+        projectId:"00000000-0000-4000-a000-000000000005",directory:goodDirectory}}
+  })
+  const savedStart=process.env.WRITHELM_SERVICE_PROBE_START_MS,savedMax=process.env.WRITHELM_SERVICE_PROBE_MAX_MS,
+    savedTimeout=process.env.WRITHELM_SERVICE_PROBE_TIMEOUT_MS
+  process.env.WRITHELM_SERVICE_PROBE_START_MS="1"
+  process.env.WRITHELM_SERVICE_PROBE_MAX_MS="1"
+  process.env.WRITHELM_SERVICE_PROBE_TIMEOUT_MS="1000"
+  resetServiceHealth()
+  try{
+    const fixture=await prepare("health-recover",origin)
+    goodDirectory=fixture.serveDirectory
+    await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_probe_recover",fixture.serveDirectory)),"сервис Writhelm недоступен")
+    // The probe cycle fires within a millisecond; wait bounded for the recovery to settle.
+    const recoveredAt=Date.now()
+    while(Date.now()-recoveredAt<2000){
+      if(probes.length>0)break
+      await new Promise(resolve=>setTimeout(resolve,5))
+    }
+    assert.ok(probes.length>0,"the shared probe cycle re-checked the service origin")
+    const result=await registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_probe_recover",fixture.serveDirectory))
+    assert.equal(result.kind,"planner-registered")
+    assert.equal(result.sessionID,"ses_probe_recover")
+    assert.deepEqual(seen.map(call=>call.url),["/internal/register/v1","/internal/enrollment/v1","/internal/register/v1"],
+      "exactly one exchange per registration call plus one shared probe, never a per-call retry")
+    assert.equal(probes[0]!.proof,undefined,"the probe carries no register-proof header")
+  }finally{
+    if(savedStart===undefined)delete process.env.WRITHELM_SERVICE_PROBE_START_MS;else process.env.WRITHELM_SERVICE_PROBE_START_MS=savedStart
+    if(savedMax===undefined)delete process.env.WRITHELM_SERVICE_PROBE_MAX_MS;else process.env.WRITHELM_SERVICE_PROBE_MAX_MS=savedMax
+    if(savedTimeout===undefined)delete process.env.WRITHELM_SERVICE_PROBE_TIMEOUT_MS;else process.env.WRITHELM_SERVICE_PROBE_TIMEOUT_MS=savedTimeout
+    resetServiceHealth()
+    server.close()
+  }
+})
+
+test("planner service health probe classifies the cause of unavailability",async()=>{
+  // E-g-2: the unified status carries a cause class in the log. The probe classifies the
+  // service's own failure modes: a refused transport, a hung exchange, a sick process (5xx)
+  // and state drift (any other status).
+  const proof=proofOf()
+  const silent=http.createServer(()=>{/* never answers */})
+  const broken=await new Promise<http.Server>(resolve=>{silent.listen(0,"127.0.0.1",()=>resolve(silent))})
+  try{
+    const silentAddress=broken.address()
+    assert.ok(silentAddress&&typeof silentAddress==="object")
+    assert.equal(await probeServiceHealth({serviceOrigin:`http://127.0.0.1:${silentAddress.port}`,enrollmentProof:proof},150),"timeout")
+  }finally{broken.closeAllConnections?.();broken.close()}
+  const refusedPort=await new Promise<number>(resolve=>{
+    const probe=http.createServer(()=>{})
+    probe.listen(0,"127.0.0.1",()=>{
+      const address=probe.address()
+      assert.ok(address&&typeof address==="object")
+      const port=address.port
+      probe.close(()=>resolve(port))
+    })
+  })
+  assert.equal(await probeServiceHealth({serviceOrigin:`http://127.0.0.1:${refusedPort}`,enrollmentProof:proof},1000),"connection-refused")
+  const statuses:Array<{status:number;cause:string}>=[{status:500,cause:"http-500"},{status:503,cause:"http-500"},
+    {status:404,cause:"bad-status"},{status:403,cause:"bad-status"}]
+  for(const item of statuses){
+    const {server,origin}=await startService(()=>({status:item.status,body:{}}))
+    try{
+      assert.equal(await probeServiceHealth({serviceOrigin:origin,enrollmentProof:proof},1000),item.cause)
+    }finally{server.close()}
+  }
+  const healthy=await startService(()=>({status:200,body:{}}))
+  try{
+    assert.equal(await probeServiceHealth({serviceOrigin:healthy.origin,enrollmentProof:proof},1000),undefined,
+      "a live enrollment route answers healthy with no cause class")
+  }finally{healthy.server.close()}
+})
+
+test("planner service health snapshot answers the deployment's settled state honestly",async()=>{
+  // E-g-2: the health RPC row the interface surfaces read. A known state is answered from
+  // the settled bookkeeping without a fresh probe; an unresolvable channel stays an honest
+  // "unknown" instead of a guessed "healthy".
+  const {server,origin,seen}=await startService(call=>call.url==="/internal/enrollment/v1"
+    ?{status:200,body:{}}
+    :{status:503,body:{formatVersion:1,kind:"error",code:"UNAVAILABLE"}})
+  try{
+    const fixture=await prepare("health-snapshot",origin)
+    assert.deepEqual(await serviceHealthSnapshot(fixture.root,fixture.serveDirectory),
+      {kind:"service-health",state:"healthy"})
+    await refusal(registerPlannerSession(fixture.root,fixture.serveDirectory,
+      call(origin,"pw-123","ses_snapshot",fixture.serveDirectory)),"сервис Writhelm недоступен")
+    assert.deepEqual(await serviceHealthSnapshot(fixture.root,fixture.serveDirectory),
+      {kind:"service-health",state:"unhealthy",causeClass:"http-500"},
+      "a known unhealthy state is answered from the settled bookkeeping, not a fresh probe")
+    const empty=await prepare("health-snapshot-none",origin,()=>null)
+    assert.deepEqual(await serviceHealthSnapshot(empty.root,empty.serveDirectory),
+      {kind:"service-health",state:"unknown",causeClass:"channel-unavailable"})
+    assert.equal(seen.length,2,"the settled snapshot itself never re-probed the service")
+  }finally{server.close()}
 })

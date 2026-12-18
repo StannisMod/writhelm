@@ -33,6 +33,124 @@ const registerCallTimeoutMillis=15000
 const bootstrapKeys=["formatVersion","storeId","serviceOrigin","nativeOrigin","nativeRegistrationFile",
   "enrollmentProof","clientPolicyFile","schemas"]
 
+/** E-g-2 service health (owner directive 2026-12-17: one clear status while the service is
+ * down, no per-call retries, automatic recovery). One health-state per service origin: while
+ * unhealthy, every registration-family RPC fails fast with the single unified status — no
+ * 15s hang per call — and one shared probe cycle re-checks the origin with a bounded backoff
+ * (5s doubling to 30s); any completed exchange or successful probe heals automatically. The
+ * cause class (connection-refused / timeout / http-500 / bad-status) is logged on transition
+ * only, with a failure counter — never a stack per event. The state is exposed to the
+ * interface surfaces through the health RPC row for the E-g-6 lifecycle section. The cycle's
+ * timings accept explicit positive overrides so gates can measure it in bounded time. */
+export type ServiceHealthCause="connection-refused"|"timeout"|"http-500"|"bad-status"
+export interface ServiceHealthSnapshot{
+  readonly kind:"service-health";readonly state:"healthy"|"unhealthy"|"unknown";readonly causeClass?:string}
+const positiveIntOr=(value:string|undefined,fallback:number)=>{
+  const parsed=Number.parseInt(value??"",10)
+  return Number.isFinite(parsed)&&parsed>0?parsed:fallback
+}
+interface ServiceHealthTimings{readonly startMillis:number;readonly maxMillis:number;readonly timeoutMillis:number}
+let cachedTimings:ServiceHealthTimings|undefined
+const healthTimings=():ServiceHealthTimings=>cachedTimings??={
+  startMillis:positiveIntOr(process.env.WRITHELM_SERVICE_PROBE_START_MS,5000),
+  maxMillis:positiveIntOr(process.env.WRITHELM_SERVICE_PROBE_MAX_MS,30000),
+  timeoutMillis:positiveIntOr(process.env.WRITHELM_SERVICE_PROBE_TIMEOUT_MS,2000)}
+interface ServiceHealthState{unhealthy:boolean;causeClass?:ServiceHealthCause;since:number;failures:number;
+  probeDelay:number;probeTimer:NodeJS.Timeout|undefined}
+const serviceHealthStates=new Map<string,ServiceHealthState>()
+const serviceHealthOf=(origin:string):ServiceHealthState=>{
+  let state=serviceHealthStates.get(origin)
+  if(state===undefined){
+    state={unhealthy:false,since:0,failures:0,probeDelay:healthTimings().startMillis,probeTimer:undefined}
+    serviceHealthStates.set(origin,state)
+  }
+  return state
+}
+const ensureProbeCycle=(channel:{serviceOrigin:string;enrollmentProof:string})=>{
+  const state=serviceHealthOf(channel.serviceOrigin)
+  if(state.probeTimer!==undefined)return
+  state.probeTimer=setTimeout(()=>{void stepServiceProbe(channel)},state.probeDelay)
+  state.probeTimer.unref?.()
+  state.probeDelay=Math.min(state.probeDelay*2,healthTimings().maxMillis)
+}
+const stepServiceProbe=async(channel:{serviceOrigin:string;enrollmentProof:string})=>{
+  const state=serviceHealthOf(channel.serviceOrigin)
+  state.probeTimer=undefined
+  const cause=await probeServiceHealth(channel)
+  if(cause===undefined){markServiceRecovery(channel);return}
+  markServiceFailure(channel,cause)
+}
+const markServiceFailure=(channel:{serviceOrigin:string;enrollmentProof:string},causeClass:ServiceHealthCause)=>{
+  const state=serviceHealthOf(channel.serviceOrigin)
+  const changed=!state.unhealthy||state.causeClass!==causeClass
+  state.unhealthy=true;state.failures++
+  if(changed){
+    state.causeClass=causeClass;state.since=Date.now()
+    // The serve log: class and counter on transition only, never a stack per event, and no
+    // credential material — the origin is the loopback the bootstrap already names.
+    console.warn("[writhelm] service health: unavailable ("+causeClass+", failures="+
+      state.failures+", origin="+channel.serviceOrigin+")")
+  }
+  ensureProbeCycle(channel)
+}
+const markServiceRecovery=(channel:{serviceOrigin:string;enrollmentProof:string})=>{
+  const state=serviceHealthStates.get(channel.serviceOrigin)
+  if(state===undefined||!state.unhealthy)return
+  state.unhealthy=false;state.causeClass=undefined;state.since=0;state.failures=0
+  state.probeDelay=healthTimings().startMillis
+  if(state.probeTimer!==undefined){clearTimeout(state.probeTimer);state.probeTimer=undefined}
+  console.log("[writhelm] service health: recovered (origin="+channel.serviceOrigin+")")
+}
+/** While unhealthy, every registration-family call fails fast with the unified status — the
+ * probe cycle, not a per-call retry, is what re-checks the origin. */
+const requireServiceHealthy=(channel:{serviceOrigin:string;enrollmentProof:string})=>{
+  const state=serviceHealthStates.get(channel.serviceOrigin)
+  if(state!==undefined&&state.unhealthy){
+    ensureProbeCycle(channel)
+    throw refused("сервис Writhelm недоступен")
+  }
+}
+/** One readiness probe on the service's own enrollment route — the same proof-gated check
+ * the runtime itself uses (GET /internal/enrollment/v1). 200 answers alive; a 5xx is a sick
+ * process; any other status is state drift; transport failures classify refused vs hung. */
+export const probeServiceHealth=async(channel:{serviceOrigin:string;enrollmentProof:string},
+  timeoutMillis:number=healthTimings().timeoutMillis):Promise<ServiceHealthCause|undefined>=>{
+  const controller=new AbortController()
+  const timer=setTimeout(()=>controller.abort(),timeoutMillis)
+  try{
+    const response=await fetch(`${channel.serviceOrigin}/internal/enrollment/v1`,{
+      method:"GET",headers:{"X-Writhelm-Enrollment-Proof":channel.enrollmentProof},signal:controller.signal})
+    if(response.status>=500)return "http-500"
+    if(response.status!==200)return "bad-status"
+    return undefined
+  }catch(error){
+    return (error as {name?:string})?.name==="AbortError"?"timeout":"connection-refused"
+  }finally{clearTimeout(timer)}
+}
+/** The health RPC row's read: the deployment's settled state, honestly "unknown" when even
+ * the trusted channel cannot be resolved; at most one immediate probe when nothing is known
+ * yet, so the lifecycle section never shows a stale "unknown" a single probe could settle. */
+export const serviceHealthSnapshot=async(root:string,serveDirectory:string):Promise<ServiceHealthSnapshot>=>{
+  let channel:{serviceOrigin:string;enrollmentProof:string}
+  try{channel=await serviceChannel(root,serveDirectory)}
+  catch{return {kind:"service-health",state:"unknown",causeClass:"channel-unavailable"}}
+  const state=serviceHealthStates.get(channel.serviceOrigin)
+  if(state!==undefined&&state.unhealthy)
+    return {kind:"service-health",state:"unhealthy",causeClass:state.causeClass}
+  if(state!==undefined)return {kind:"service-health",state:"healthy"}
+  const cause=await probeServiceHealth(channel)
+  if(cause===undefined)return {kind:"service-health",state:"healthy"}
+  markServiceFailure(channel,cause)
+  return {kind:"service-health",state:"unhealthy",causeClass:cause}
+}
+/** Test isolation: drop every state and stop every cycle. */
+export function resetServiceHealth():void{
+  for(const state of serviceHealthStates.values())
+    if(state.probeTimer!==undefined)clearTimeout(state.probeTimer)
+  serviceHealthStates.clear()
+  cachedTimings=undefined
+}
+
 /** Honest user-facing refusal; the message never carries credential material. */
 class PlannerRegistrationRefusal extends Error {}
 
@@ -152,9 +270,14 @@ const servicePost=async(channel:{serviceOrigin:string;enrollmentProof:string},ro
       response=await post();text=await response.text()
     }
     if(text.length>65536)throw refused("сервис Writhelm недоступен")
+    // E-g-2: a completed exchange — even a business refusal — proves the process answers, so
+    // the state heals; only a 5xx marks the service itself sick for the fail-fast gate.
+    if(response.status>=500)markServiceFailure(channel,"http-500")
+    else markServiceRecovery(channel)
     return {status:response.status,text}
   }catch(error){
     if(error instanceof PlannerRegistrationRefusal)throw error
+    markServiceFailure(channel,(error as {name?:string})?.name==="AbortError"?"timeout":"connection-refused")
     throw refused("сервис Writhelm недоступен")
   }finally{clearTimeout(timer)}
 }
@@ -166,6 +289,7 @@ const servicePost=async(channel:{serviceOrigin:string;enrollmentProof:string},ro
 export async function registerPlannerSession(root:string,serveDirectory:string,input:unknown):Promise<PlannerRegistrationResult>{
   const call=plannerRegistrationInput(input)
   const channel=await serviceChannel(root,serveDirectory)
+  requireServiceHealthy(channel)
   const response=await servicePost(channel,"/internal/register/v1",
     {formatVersion:1,serve:call.serve,session:call.session})
   if(response.status!==200)throw serviceMessage(response.status,response.text)
@@ -189,6 +313,7 @@ export async function registerPlannerSession(root:string,serveDirectory:string,i
 export async function projectStatusPlanner(root:string,serveDirectory:string,input:unknown):Promise<PlannerProjectStatusResult>{
   const call=plannerProjectInput(input)
   const channel=await serviceChannel(root,serveDirectory)
+  requireServiceHealthy(channel)
   const response=await servicePost(channel,"/internal/project-status/v1",{formatVersion:1,directory:call.directory})
   if(response.status!==200)throw projectServiceMessage(response.status,response.text)
   let value:Record<string,any>
@@ -222,6 +347,7 @@ const redeemServiceMessage=(status:number,body:string):Error=>{
 export async function redeemPlannerSession(root:string,serveDirectory:string,input:unknown):Promise<PlannerRegistrationResult>{
   const call=plannerRegistrationInput(input)
   const channel=await serviceChannel(root,serveDirectory)
+  requireServiceHealthy(channel)
   const response=await servicePost(channel,"/internal/redeem/v1",
     {formatVersion:1,serve:call.serve,session:call.session})
   if(response.status!==200)throw redeemServiceMessage(response.status,response.text)
@@ -308,6 +434,7 @@ export function clearSessionRedemptions():void{
 export async function projectInitPlanner(root:string,serveDirectory:string,input:unknown):Promise<PlannerProjectInitResult>{
   const call=plannerProjectInput(input)
   const channel=await serviceChannel(root,serveDirectory)
+  requireServiceHealthy(channel)
   const response=await servicePost(channel,"/internal/project-init/v1",{formatVersion:1,directory:call.directory})
   if(response.status!==200)throw projectServiceMessage(response.status,response.text)
   let value:Record<string,any>
@@ -352,5 +479,9 @@ export function registerPlannerRegistrationRpc(ctx:Plugin.Context):Effect.Effect
         return await redeemPlannerSession(root,ctx.location.directory,input)
       }finally{settleSessionRedemption(call.session.id)}
     }),
+    // E-g-2: the health row the interface surfaces (the E-g-6 lifecycle section) read. One
+    // read resolves this deployment's channel and answers its settled state; at most one
+    // probe runs when nothing is known yet. No credential, serve or session crosses.
+    health:()=>attempt(()=>serviceHealthSnapshot(root,ctx.location.directory)),
   }).pipe(Effect.catch(()=>Effect.void))
 }

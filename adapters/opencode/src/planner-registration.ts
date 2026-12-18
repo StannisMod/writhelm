@@ -34,9 +34,19 @@ const projectStatusOutput={type:"object",additionalProperties:false,required:["k
   directory:{type:"string"},projectId:{type:["string","null"]}}} as const
 const projectInitOutput={type:"object",additionalProperties:false,required:["kind","projectId","directory"],properties:{
   kind:{type:"string",enum:["project-registered"]},projectId:{type:"string"},directory:{type:"string"}}} as const
+/** E-g-2 service health (owner directive 2026-12-17): the serve-side health-state of this
+ * deployment's service origin, read by the interface surfaces (the E-g-6 lifecycle section).
+ * Read-only and side-effect-free apart from at most one probe when nothing is known yet —
+ * the recovery cycle probes on its own. No credential, serve or session material crosses;
+ * only the state and its cause class do. */
+const healthInput={type:"object",additionalProperties:false,properties:{}} as const
+const healthOutput={type:"object",additionalProperties:false,required:["kind","state"],properties:{
+  kind:{type:"string",enum:["service-health"]},state:{type:"string",enum:["healthy","unhealthy","unknown"]},
+  causeClass:{type:"string",enum:["connection-refused","timeout","http-500","bad-status","channel-unavailable"]}}} as const
 export const PlannerRegistration=Rpc.define({id:"writhelm-planner-registration",methods:{
   register:{input,output},
   projectStatus:{input:projectInput,output:projectStatusOutput},
   projectInit:{input:projectInput,output:projectInitOutput},
   redeem:{input,output},
+  health:{input:healthInput,output:healthOutput},
 },events:{}})

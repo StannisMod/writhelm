@@ -18,6 +18,13 @@ import type {IncidentStage} from "./planner-incidents.js"
 import {ImportPresentation} from "./contracts.js"
 import {importPanel} from "./import-panel.js"
 
+/** E-g-3 (owner directive 2026-12-17, the toast-storm postmortem): one toast per error class
+ * per process for the automatic surfaces. The storm measured on a booting serve came from
+ * per-effect notify toasts firing in parallel; owner-action results (a clicked register, a
+ * saved review, the offer's own buttons) always toast, while everything a background poll
+ * discovers stays on the status surfaces and the renderer console. */
+const toastedErrorClasses=new Set<string>()
+
 export default Plugin.define({ main, stores:{
   reviewLink:Store.session(Schema.Struct({reference:Schema.String}),{reference:""}),
   incidents:Store.session(Schema.Struct({pending:Schema.Array(Schema.Struct({stage:Schema.String,code:Schema.String,
@@ -26,6 +33,44 @@ export default Plugin.define({ main, stores:{
   if (ctx.app.platform !== "desktop" || !["2.2.5","2.4.2"].includes(ctx.app.version)) return
   // E-g-1: every former per-contract ctx.main call crosses the single versioned bridge channel.
   const writhelmMain = bridgeMain(ctx)
+  // E-g-3: every toast this plugin shows is logged to the renderer console — the show itself
+  // is the measurable event for gates and live checks.
+  const toast=(options:{title:string;description?:string;variant?:"default"|"success"|"error"|"loading";
+    persistent?:boolean;duration?:number;
+    actions?:ReadonlyArray<{label:string;run:()=>void}>})=>{
+    console.info("[writhelm-toast]",options.variant??"default",options.title)
+    return ctx.toast.show(options)
+  }
+  const toastOnce=(errorClass:string,options:Parameters<typeof toast>[0])=>{
+    if(toastedErrorClasses.has(errorClass))return
+    toastedErrorClasses.add(errorClass)
+    return toast(options)
+  }
+  // E-g-3: bridge health. A bridge-level reject means the call never reached a handler (the
+  // SDK channel is off or failed); the send wrapper already retried the identical call
+  // bounded. The first failure shows ONE status toast and every background poll backs off to
+  // one attempt per 30 seconds — the quiet status the directive demands; any settled answer,
+  // ok or refused, recovers the cadence and dismisses the status toast.
+  let bridgeDownSince=0,bridgeLastFailedAttempt=0
+  let bridgeStatusToast:{dismiss():void}|undefined
+  const bridgeBackoffMillis=30000
+  const bridgeFailed=()=>{
+    if(bridgeDownSince===0){
+      bridgeDownSince=Date.now()
+      bridgeStatusToast=toastOnce("bridge-down",{variant:"error",persistent:true,
+        title:"Writhelm UI недоступен в этой версии приложения",
+        description:"Фоновые проверки приостановлены на 30 секунд и возобновятся сами."})
+    }
+    bridgeLastFailedAttempt=Date.now()
+  }
+  const bridgeRecovered=()=>{
+    if(bridgeDownSince===0)return
+    bridgeDownSince=0
+    bridgeStatusToast?.dismiss();bridgeStatusToast=undefined
+    // A later, new outage is a new event and may show its one status toast again.
+    toastedErrorClasses.delete("bridge-down")
+  }
+  const bridgeThrottled=()=>bridgeDownSince!==0&&Date.now()-bridgeLastFailedAttempt<bridgeBackoffMillis
   const [links, setLinks] = createSignal<Record<string, ExactLink>>({})
   const report=async(session:ReturnType<typeof ctx.sessions.current>,stage?:IncidentStage,code="UNAVAILABLE",reference?:string)=>{
     if(!session)return
@@ -55,8 +100,8 @@ export default Plugin.define({ main, stores:{
       const method=Reflect.get(target,key)
       if(typeof method!=="function")return method
       const notify=(code="UNAVAILABLE")=>void report(mounted,stage,code).catch(()=>{
-        ctx.toast.show({variant:"error",title:"Ошибка Writhelm",
-          description:"Доставка ошибки планировщику пока не подтверждена. Повторять решение не нужно."})
+        /* E-g-3: a held incident stays in the session outbox and retries on the next poll; a
+         * background delivery hold is never a toast. */
       })
       return async(...args:unknown[])=>{
         try{
@@ -70,15 +115,18 @@ export default Plugin.define({ main, stores:{
     const current=ctx.sessions.current();if(!current)return
     let closed=false,busy=false,opened=false
     const poll=async()=>{
-      if(closed||busy||ctx.sessions.current()?.key!==current.key)return
+      if(closed||busy||bridgeThrottled()||ctx.sessions.current()?.key!==current.key)return
       busy=true
       try{
         const result=await writhelmMain(ImportPresentation).view({session:{key:current.key,id:current.id,server:current.server.id,
           directory:current.directory,projectRoot:current.project?.worktree??current.directory}})
-        if(closed||ctx.sessions.current()?.key!==current.key||!result.ok)return
+        bridgeRecovered()
+        // An empty page is a settled empty view, never a transport failure — parsing it must
+        // not fall into the outage catch and show the bridge status.
+        if(closed||ctx.sessions.current()?.key!==current.key||!result.ok||!result.pageJSON)return
         const view=JSON.parse(result.pageJSON)
         if(!opened&&view.mode?.role==="awaiting-consent"){opened=true;ctx.layout.open(`${ctx.id}:import`,current)}
-      }catch{/* Unavailable onboarding is never consent or an ordinary-work permit. */}
+      }catch{bridgeFailed()/* E-g-3: a poll failure is never a toast; the bridge status covers the class */}
       finally{busy=false}
     }
     void poll();const timer=setInterval(()=>void poll(),3000)
@@ -88,16 +136,17 @@ export default Plugin.define({ main, stores:{
     const current=ctx.sessions.current();if(!current)return
     let closed=false,busy=false,last=""
     const poll=async()=>{
-      if(closed||busy||ctx.sessions.current()?.key!==current.key)return
+      if(closed||busy||bridgeThrottled()||ctx.sessions.current()?.key!==current.key)return
       busy=true
       try{
         const session:Session={key:current.key,id:current.id,server:current.server.id,directory:current.directory,
           projectRoot:current.project?.worktree??current.directory}
         const result=await observed(writhelmMain(OwnerOrderPresentation),current,"owner-order").view({session})
+        bridgeRecovered()
         if(closed||ctx.sessions.current()?.key!==current.key||!result.ok||!result.pageJSON)return
         const view=JSON.parse(result.pageJSON)
         if(!view.selected&&view.proposalDigest!==last){last=view.proposalDigest;ctx.layout.open(`${ctx.id}:owner-order`,current)}
-      }catch{/* Missing authority/host delivery remains a hold, never an implicit order choice. */}
+      }catch{bridgeFailed()/* E-g-3: missing authority/host delivery stays a hold on the status surfaces, never a toast */}
       finally{busy=false}
     }
     void poll();const timer=setInterval(()=>void poll(),3000)
@@ -108,39 +157,26 @@ export default Plugin.define({ main, stores:{
   createEffect(()=>{
     const session=ctx.sessions.current()
     if(!session)return
-    let closed=false,busy=false,last="",lastError="",incidentHeld=false
+    let closed=false,busy=false,last=""
     const poll=async()=>{
-      if(closed||busy||ctx.sessions.current()?.key!==session.key)return
+      if(closed||busy||bridgeThrottled()||ctx.sessions.current()?.key!==session.key)return
       busy=true
       try{
         const bound:Session={key:session.key,id:session.id,server:session.server.id,directory:session.directory,
           projectRoot:session.project?.worktree??session.directory}
          const result=await writhelmMain(ApprovalPresentation).requested({session:bound,language:ctx.locale?.locale()||"ru"})
-        try{await report(session);incidentHeld=false}catch{
-          if(!incidentHeld){
-            incidentHeld=true
-            ctx.toast.show({variant:"error",title:"Ошибка Writhelm сохранена",
-              description:"Доставка прежней ошибки планировщику пока не подтверждена."})
-          }
-        }
+        bridgeRecovered()
+        // E-g-3: background polls never toast. A held incident stays in the session outbox and
+        // retries here; a refused preparation keeps its incident report and the renderer
+        // console log — the surfaces the directive names, never a toast storm.
+        try{await report(session)}catch{/* the outbox retries on the next poll */}
         if(closed||ctx.sessions.current()?.key!==session.key)return
         if(!result.ok){
-          const errorKey=result.code+":"+result.pageJSON
-          if(lastError!==errorKey){
-            lastError=errorKey
-            const detail=result.pageJSON?JSON.parse(result.pageJSON):undefined
-            const blockers=detail?.kind==="approval-preparation-error"&&Array.isArray(detail.blockers)?
-              detail.blockers.filter((code:unknown)=>typeof code==="string"&&/^[A-Z_]{1,64}$/.test(code)).join(", "):""
-            ctx.toast.show({variant:"error",title:"Ошибка подготовки утверждения",
-              description:"Запрос не открыт. Код: "+result.code+(blockers?". Проверки: "+blockers:"")+
-                 ". Ошибку должен исправить планировщик; решение не отправлено."})
-          }
           const diagnostic=result.pageJSON?JSON.parse(result.pageJSON):undefined
           const source=diagnostic?.reference?exactLink(approvalReference(diagnostic.reference)):undefined
           await report(session,"approval-poll",result.code,source?approvalReference(source):undefined)
           return
         }
-        lastError=""
         if(!result.pageJSON)return
         const ref=exactLink(approvalReference(JSON.parse(result.pageJSON)))
         if(!ref||approvalReference(ref)===last)return
@@ -149,10 +185,7 @@ export default Plugin.define({ main, stores:{
         ctx.layout.open(`${ctx.id}:review`,session)
       }catch{
         try{await report(session,"approval-render")}catch{/* Retained GUI outbox retries on the next poll. */}
-        if(!closed&&ctx.sessions.current()?.key===session.key&&lastError!=="DELIVERY_ERROR"){
-          lastError="DELIVERY_ERROR";ctx.toast.show({variant:"error",title:"Ошибка открытия утверждения",
-            description:"Внутренняя ошибка доставки. Запрос не открыт, решение не отправлено."})
-        }
+        bridgeFailed()
       }
       finally{busy=false}
     }
@@ -186,7 +219,7 @@ export default Plugin.define({ main, stores:{
         setLinks(before=>Object.fromEntries(Object.entries(before).filter(([key])=>key!==session.key)))
       const stored=ctx.stores?.reviewLink(mounted)
       if(stored?.value?.reference===approvalReference(ref))stored.set({reference:""})
-      ctx.toast.show({title:message,description:"Результат сохранён. Дальнейший шаг — в чате.",variant:"success"})
+      toast({title:message,description:"Результат сохранён. Дальнейший шаг — в чате.",variant:"success"})
     },async(bound,code)=>{
       const mounted=props.session
       if(mounted.id!==bound.id||mounted.key!==bound.key)throw Error("incident session mismatch")
@@ -222,7 +255,7 @@ export default Plugin.define({ main, stores:{
     const detail=String((error as {message?:unknown})?.message??"")
     // E-g-7 (owner directive 2026-12-17): a registration failure is never a dead end — the
     // toast carries the explicit retry, and re-running the idempotent registration is safe.
-    ctx.toast.show({variant:"error",title:"Регистрация не выполнена",
+    toast({variant:"error",title:"Регистрация не выполнена",
       description:detail.includes("no-sidecar-serve-credentials")?
         "Учётные данные собственного serve приложения недоступны; регистрация невозможна.":
         "Регистрация не выполнена ("+(detail.split(":")[0]||"UNAVAILABLE")+").",
@@ -234,12 +267,15 @@ export default Plugin.define({ main, stores:{
     plannerRegisterPending=true
     try{
       const result=await writhelmMain(PlannerRegistrationIpc).register({session})
-      if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
+      bridgeRecovered()
+      // A settled refusal is the handler's honest answer over a live bridge — never a bridge
+      // outage. Only a thrown call (the send wrapper exhausted its retries) marks the bridge.
+      if(!result.ok){plannerRegistrationError(Error(result.code+":"+(result.pageJSON||"")),session);return}
       const view=JSON.parse(result.pageJSON)
-      if(view?.kind!=="planner-registered"||typeof view.projectId!=="string")throw Error("UNAVAILABLE")
-      ctx.toast.show({variant:"success",title:"Сессия зарегистрирована как планировщик Writhelm",
+      if(view?.kind!=="planner-registered"||typeof view.projectId!=="string"){plannerRegistrationError(Error("UNAVAILABLE"),session);return}
+      toast({variant:"success",title:"Сессия зарегистрирована как планировщик Writhelm",
         description:"Проект "+view.projectId.slice(0,8)+". Дальнейшая работа — в чате."})
-    }catch(error){plannerRegistrationError(error,session)}finally{plannerRegisterPending=false}
+    }catch(error){bridgeFailed();plannerRegistrationError(error,session)}finally{plannerRegisterPending=false}
   }
   ctx.add(Command,()=>{const session=ctx.sessions.current()
     return {id:"planner-register",title:"Зарегистрировать как планировщика Writhelm",
@@ -266,16 +302,17 @@ export default Plugin.define({ main, stores:{
   // any chat of the app's own serve. A chat whose freshness cannot be read is never offered.
   const [registrationAvailable,setRegistrationAvailable]=createSignal(false)
   void writhelmMain(PlannerRegistrationIpc).availability({}).then(result=>{
+    bridgeRecovered()
     if(!result.ok||!result.pageJSON)return
     const view=JSON.parse(result.pageJSON)
     if(view?.kind==="planner-registration-availability"&&view.available===true)setRegistrationAvailable(true)
-  }).catch(()=>{/* an unanswered installation context never offers registration */})
+  }).catch(()=>{bridgeFailed()/* an unanswered installation context never offers registration */})
   const registrationOffered=new Set<string>(),registrationBaseline=Date.now()
   createEffect(()=>{
     if(!registrationAvailable())return
     let closed=false,busy=false
     const scan=async()=>{
-      if(closed||busy)return
+      if(closed||busy||bridgeThrottled())return
       busy=true
       try{
         for(const session of ctx.sessions.list()){
@@ -295,6 +332,7 @@ export default Plugin.define({ main, stores:{
           let open:unknown
           try{
             const result=await writhelmMain(PlannerRegistrationIpc).projectOpen({directory})
+            bridgeRecovered()
             if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
             open=JSON.parse(result.pageJSON)
           }catch{continue}
@@ -305,17 +343,17 @@ export default Plugin.define({ main, stores:{
             // E2: an empty project the main boundary just retained silently gets its progress
             // notification here, never an offer.
             if(view.initialized===true)
-              ctx.toast.show({variant:"success",title:"Проект зарегистрирован как планировщик Writhelm",
+              toast({variant:"success",title:"Проект зарегистрирован как планировщик Writhelm",
                 description:"Пустой проект ("+folder+") зарегистрирован; этот чат уже работает как планировщик."})
             continue
           }
-          ctx.toast.show({variant:"default",duration:60000,
+          toast({variant:"default",duration:60000,
             title:"Зарегистрировать как планировщика Writhelm?",
             description:"Проект ("+folder+") не зарегистрирован; этот чат можно сделать планировщиком Writhelm, проект будет зарегистрирован.",
             actions:[{label:"Зарегистрировать",run:()=>{void registerPlanner({id:session.id,directory})}},
               {label:"Не сейчас",run:()=>{}}]})
         }
-      }catch{/* An unavailable offer never blocks the chat; the command remains the honest path. */}
+      }catch{bridgeFailed()/* E-g-3: an unavailable offer never blocks the chat; the command remains the honest path */}
       finally{busy=false}
     }
     void scan()
@@ -347,7 +385,7 @@ export default Plugin.define({ main, stores:{
     }
     const surfaceUnresolved=(session:{id:string;directory:string},key:string,unavailable:boolean)=>{
       if(registrationDowngraded.has(key))return
-      ctx.toast.show({variant:"error",persistent:true,title:"Регистрация планировщика не решена",
+      toast({variant:"error",persistent:true,title:"Регистрация планировщика не решена",
         description:unavailable?
           "Собственный serve приложения недоступен; привязка чата к Writhelm не завершена.":
           "Привязка чата к Writhelm не завершилась. Чат работает без Writhelm, пока регистрация не решена.",
@@ -356,7 +394,7 @@ export default Plugin.define({ main, stores:{
     }
     const surfaceUnregistered=(session:{id:string;directory:string},key:string)=>{
       if(registrationDowngraded.has(key))return
-      ctx.toast.show({variant:"default",persistent:true,title:"Этот чат работает без Writhelm",
+      toast({variant:"default",persistent:true,title:"Этот чат работает без Writhelm",
         description:"Проект не зарегистрирован; регистрация привяжет этот чат как планировщика Writhelm.",
         actions:[{label:"Зарегистрировать",run:()=>{void registerPlanner(session)}},
           {label:"Продолжить без Writhelm",run:()=>{downgrade(key)}}]})
@@ -364,18 +402,19 @@ export default Plugin.define({ main, stores:{
     const retryRedemption=async(session:{id:string;directory:string},key:string)=>{
       try{
         const result=await writhelmMain(PlannerRegistrationIpc).redeemRetry({session})
+        bridgeRecovered()
         if(!result.ok||!result.pageJSON)return
         const view=JSON.parse(result.pageJSON)
         if(view?.kind!=="planner-redeem-retry"||typeof view.state!=="string")return
         if(view.state==="planner")
-          ctx.toast.show({variant:"success",title:"Сессия зарегистрирована как планировщик Writhelm",
+          toast({variant:"success",title:"Сессия зарегистрирована как планировщик Writhelm",
             description:"Повторная привязка выполнена. Дальнейшая работа — в чате."})
         else if(view.state==="unregistered")surfaceUnregistered(session,key)
         else surfaceUnresolved(session,key,view.state==="unavailable")
-      }catch{/* an unanswered retry keeps the honest surfaces; the command remains the path */}
+      }catch{bridgeFailed()/* an unanswered retry keeps the honest surfaces; the command remains the path */}
     }
     const poll=async()=>{
-      if(closed)return
+      if(closed||bridgeThrottled())return
       const now=ctx.sessions.current()
       if(!now||now.pending||now.server.id!=="sidecar")return
       const key=now.key,directory=now.location?.directory??now.directory
@@ -390,11 +429,12 @@ export default Plugin.define({ main, stores:{
         let state:string|undefined
         try{
           const result=await writhelmMain(PlannerRegistrationIpc).sessionStatus({session})
+          bridgeRecovered()
           if(result.ok&&result.pageJSON){
             const view=JSON.parse(result.pageJSON)
             if(view?.kind==="planner-session-status"&&typeof view.state==="string")state=view.state
           }
-        }catch{/* an unanswered status never surfaces; the command remains the honest path */}
+        }catch{bridgeFailed()/* an unanswered status never surfaces; the command remains the honest path */}
         if(closed||state===undefined)return
         if(state==="error-unresolved"||state==="unavailable"){surfaceUnresolved(session,key,state==="unavailable");return}
         if(state==="unregistered"){
@@ -418,7 +458,7 @@ export default Plugin.define({ main, stores:{
   ctx.add(LinkHandler, { priority: 50, match: link => ownsReviewReference(link.href), exists: link => !!exactLink(link.href) && !!link.session && link.session.key === ctx.sessions.current()?.key, open: link => {
     const target = exactLink(link.href), session = link.session
     if (!target || !session || session.key !== ctx.sessions.current()?.key) {
-      ctx.toast.show({ variant: "error", title: "Invalid or stale Writhelm request reference", description: "No request was opened. Use an exact reference in its originating session." })
+      toast({ variant: "error", title: "Invalid or stale Writhelm request reference", description: "No request was opened. Use an exact reference in its originating session." })
       return
     }
     const previous=links()[session.key]
