@@ -45,13 +45,14 @@ const bundle=()=>readFileSync(new URL("../../dist/gui-experimental.cjs",import.m
  * project state rule B gates the offer on: "unregistered" (offer-needed), "registered" (never
  * offered) or "initialized" (an empty project the boundary just retained silently). */
 function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:string;created:number}[];
-  project?:"unregistered"|"registered"|"initialized"}){
+  project?:"unregistered"|"registered"|"initialized";sessionStatus?:string;redeemRetryState?:string}){
   const {document,window}=parseHTML("<html><body></body></html>")
   Object.assign(globalThis,{document,window})
   const chats=options.chats??[{id:"ses_offer",created:Date.now()+1000}]
   const current=()=>({key:"sidecar\n"+chats[0]!.id,id:chats[0]!.id,server:{id:"sidecar"},pending:false,
     directory:"/synthetic/offer-project",location:{directory:"/synthetic/offer-project"}})
   const registrations:any[]=[],toasts:any[]=[],contributions:any[]=[],timers=new Set<()=>void>()
+  const statusCalls:any[]=[],retries:any[]=[]
   const project=()=>options.project??"unregistered"
   // E-g-1: the fixture's ctx.main serves the single bridge channel. Every surface the bundle's
   // polls, offers and commands use is keyed by its envelope method string, payload unchanged.
@@ -72,6 +73,12 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
           projectId:"00000000-0000-4000-a000-000000000002"}
         :{kind:"project-open",registered:true,initialized:false,directory:input.directory,
           projectId:"00000000-0000-4000-a000-000000000002"})})},
+    "planner-registration.sessionStatus":async(input:any)=>{statusCalls.push(input)
+      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-session-status",
+        state:options.sessionStatus??"unknown-missed"})})},
+    "planner-registration.redeemRetry":async(input:any)=>{retries.push(input)
+      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-redeem-retry",
+        state:options.redeemRetryState??"planner"})})},
     "import.view":async()=>reply("OK",{pageJSON:""}),
     "owner-order.view":async()=>reply("OK",{pageJSON:""}),
     "approval-presentation.requested":async()=>reply("OK",{pageJSON:""}),
@@ -105,7 +112,7 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
     if(item.id==="planner-register")return item as {enabled:boolean;slash:{name:string};run:()=>void}
   }
   assert.fail("planner-register command was not contributed")}
-  return {registrations,toasts,command,setCurrent:(chat:{id:string})=>{chats.unshift({id:chat.id,created:Date.now()+1000})},
+  return {registrations,toasts,command,statusCalls,retries,setCurrent:(chat:{id:string})=>{chats.unshift({id:chat.id,created:Date.now()+1000})},
     rescan(){for(const timer of timers)timer()},
     close(){dispose()}}
 }
@@ -159,6 +166,10 @@ test("a refused registration surfaces the honest error toast, never a second sil
     assert.equal(f.registrations.length,1)
     assert.equal(f.toasts[1].variant,"error")
     assert.equal(f.toasts[1].title,"Регистрация не выполнена")
+    assert.equal(f.toasts[1].actions[0].label,"Повторить",
+      "E-g-7: a registration failure is never a dead end; the retry is one explicit click")
+    f.toasts[1].actions[0].run();await tick()
+    assert.equal(f.registrations.length,2,"the retry is the user's explicit second attempt")
   }finally{f.close()}
 })
 test("the palette/slash command works regardless of the availability gate and only on the own serve",async()=>{
@@ -207,6 +218,94 @@ test("declining the offer returns at the next new chat in the same project (rule
     assert.ok(f.toasts[1].description.includes("offer-project"))
     f.toasts[1].actions[1].run();await tick()
     assert.equal(f.registrations.length,0)
+  }finally{f.close()}
+})
+/** E-g-7 Layer B (owner directive 2026-12-17): every registration problem must surface before
+ * the chat's first message, and an ordinary chat exists only by an explicit decision. SDK
+ * 2.4.2 gives the composer no send-gate, so the strongest available hold is the persistent
+ * status surface: the current chat's settled redemption state from the main boundary's
+ * ledger, with [Повторить] and the explicit [Продолжить без Writhelm] downgrade. */
+test("an unresolved redemption surfaces the persistent red choice before the first message",async()=>{
+  const f=guiFixture({available:false,sessionStatus:"error-unresolved"})
+  try{
+    await tick()
+    assert.equal(f.statusCalls.length,1,"the current chat's status is read exactly once")
+    assert.equal(JSON.stringify(f.statusCalls[0].session),
+      JSON.stringify({session:{id:"ses_offer",directory:"/synthetic/offer-project"}}.session),
+      "the status names only the current chat's id and directory")
+    assert.equal(f.toasts.length,1)
+    assert.equal(f.toasts[0].variant,"error")
+    assert.equal(f.toasts[0].persistent,true)
+    assert.equal(f.toasts[0].title,"Регистрация планировщика не решена")
+    assert.equal(JSON.stringify(f.toasts[0].actions.map((action:any)=>action.label)),
+      JSON.stringify(["Повторить","Продолжить без Writhelm"]))
+    f.rescan();await tick()
+    assert.equal(f.toasts.length,1,"a settled state never re-surfaces on its own")
+  }finally{f.close()}
+})
+test("[Повторить] on the unresolved surface re-drives the redemption and reports the settled state",async()=>{
+  const f=guiFixture({available:false,sessionStatus:"error-unresolved",redeemRetryState:"planner"})
+  try{
+    await tick()
+    f.toasts[0].actions[0].run();await tick()
+    assert.equal(f.retries.length,1)
+    assert.equal(JSON.stringify(f.retries[0].session),
+      JSON.stringify({session:{id:"ses_offer",directory:"/synthetic/offer-project"}}.session),
+      "the retry names only the current chat's id and directory")
+    assert.equal(f.toasts[1].variant,"success")
+    assert.equal(f.toasts[1].title,"Сессия зарегистрирована как планировщик Writhelm")
+  }finally{f.close()}
+})
+test("a retry that still fails re-surfaces the persistent choice, never a silent ordinary",async()=>{
+  const f=guiFixture({available:false,sessionStatus:"error-unresolved",redeemRetryState:"error-unresolved"})
+  try{
+    await tick()
+    f.toasts[0].actions[0].run();await tick()
+    assert.equal(f.retries.length,1)
+    assert.equal(f.toasts[1].persistent,true)
+    assert.equal(f.toasts[1].title,"Регистрация планировщика не решена")
+  }finally{f.close()}
+})
+test("[Продолжить без Writhelm] is the explicit downgrade: the surface never returns for that chat",async()=>{
+  const f=guiFixture({available:false,sessionStatus:"error-unresolved"})
+  try{
+    await tick()
+    f.toasts[0].actions[1].run();await tick()
+    f.rescan();await tick()
+    assert.equal(f.toasts.length,1,"the downgraded chat never re-surfaces in this process")
+    f.setCurrent({id:"ses_next_chat"});f.rescan();await tick()
+    assert.equal(f.toasts.length,2,"a new chat with the same unresolved state still surfaces")
+    assert.equal(f.toasts[1].title,"Регистрация планировщика не решена")
+  }finally{f.close()}
+})
+test("an unregistered restored chat surfaces the persistent choice the offer never informed",async()=>{
+  const f=guiFixture({available:true,sessionStatus:"unregistered",
+    chats:[{id:"ses_restored_tab",created:Date.now()-100000}]})
+  try{
+    await tick();f.rescan();await tick()
+    assert.equal(f.toasts.length,1,"exactly the persistent status choice; the offer skips restored tabs")
+    assert.equal(f.toasts[0].title,"Этот чат работает без Writhelm")
+    assert.equal(f.toasts[0].persistent,true)
+    assert.equal(JSON.stringify(f.toasts[0].actions.map((action:any)=>action.label)),
+      JSON.stringify(["Зарегистрировать","Продолжить без Writhelm"]))
+    f.toasts[0].actions[0].run();await tick()
+    assert.equal(f.registrations.length,1,"the choice registers exactly like the offer's consent")
+  }finally{f.close()}
+})
+test("a fresh unregistered chat stays the offer's informed chat, never a second surface",async()=>{
+  const f=guiFixture({available:true,sessionStatus:"unregistered"})
+  try{
+    await tick();f.rescan();await tick()
+    assert.equal(f.toasts.length,1,"the offer alone informs a fresh chat of an available installation")
+    assert.equal(f.toasts[0].title,"Зарегистрировать как планировщика Writhelm?")
+    assert.equal(f.toasts[0].persistent,undefined)
+  }finally{f.close()}
+})
+test("a planner chat and a never-attempted chat stay silent",async()=>{
+  const f=guiFixture({available:false,sessionStatus:"planner"})
+  try{
+    await tick();f.rescan();await tick()
+    assert.equal(f.toasts.length,0)
   }finally{f.close()}
 })
 
@@ -277,7 +376,9 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
           rpcCalls.push({method:"projectInit",directory:input.directory})
           return (context.init??(() => ({kind:"project-registered",projectId:"00000000-0000-4000-a000-000000000002",directory:input.directory})))(input.directory)
         },
-        register:async()=>({kind:"planner-registered"}),
+        register:async(input:{session:{id:string;directory:string}})=>
+          ({kind:"planner-registered",sessionID:input.session.id,
+            projectId:"00000000-0000-4000-a000-000000000003",directory:input.session.directory}),
         redeem:async(input:{serve:{url:string};session:{id:string;directory:string}})=>{
           rpcCalls.push({method:"redeem",directory:input.session.directory})
           const behavior=context.redeem??(() => ({kind:"planner-registered"} as Record<string,unknown>))
@@ -299,6 +400,8 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
     register:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.register",payload:input},caller),
     projectOpen:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.projectOpen",payload:input},caller),
     projectRegister:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.projectRegister",payload:input},caller),
+    sessionStatus:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.sessionStatus",payload:input},caller),
+    redeemRetry:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.redeemRetry",payload:input},caller),
   }
   return {registration,rpcCalls,pushEvent,notes,
     close:async()=>{stopEvents();await close()},
@@ -526,5 +629,114 @@ test("projectRegister is the offer's explicit consent and initializes exactly th
     const foreign=await probe.registration.projectRegister(probe.wire({directory:"/synthetic/consented/project"}),probe.foreign)
     assert.equal(foreign.ok,false);assert.equal(foreign.code,"FORBIDDEN")
     assert.deepEqual(probe.rpcCalls,[{method:"projectInit",directory:"/synthetic/consented/project"}])
+  }finally{await probe.close()}
+})
+/** E-g-7 Layer B: the main boundary's redemption-outcome ledger — the honest, never-silent
+ * answer to "is this chat a planner?" that the interface's persistent status surface reads,
+ * and the explicit retry that re-drives the same race-windowed redemption the watch used. */
+test("the session status ledger answers the chat's settled redemption state",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-session-status-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
+    race:{window:400,delay:80},
+    redeem:sessionID=>{
+      if(sessionID==="ses_status_unregistered")return Promise.reject(Error("проект не зарегистрирован"))
+      if(sessionID==="ses_status_race")return Promise.reject(Error("сессия не подтверждена на вашем serve"))
+      return {kind:"planner-registered"}
+    }})
+  try{
+    // never attempted: a restarted process's honest answer, never a silent ordinary
+    let status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_status_never",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(status.ok,true)
+    assert.equal(JSON.parse(status.pageJSON).state,"unknown-missed")
+    // planner: the watch's successful redemption
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_status_ok",location:{directory:"/synthetic/status/project"}}})
+    await settle(()=>probe.rpcCalls.some(call=>call.method==="redeem"),2000,"status-ok redemption")
+    status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_status_ok",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(JSON.parse(status.pageJSON).state,"planner")
+    // unregistered: the ordinary single refusal, named for what it is
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_status_unregistered",location:{directory:"/synthetic/status/project"}}})
+    await settle(()=>probe.notes.some(note=>note.message==="planner session redemption refused"),2000,
+      "the unregistered single refusal")
+    status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_status_unregistered",directory:"/synthetic/status/project"}}),probe.caller)
+    const unregistered=JSON.parse(status.pageJSON)
+    assert.equal(unregistered.state,"unregistered")
+    assert.ok(typeof unregistered.reason==="string"&&unregistered.reason.includes("проект не зарегистрирован"),
+      "the refusal's reason crosses for the interface's surface")
+    // error-unresolved: the exhausted race window is a state, never a settled ordinary
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_status_race",location:{directory:"/synthetic/status/project"}}})
+    await settle(()=>probe.notes.some(note=>note.message==="planner session redemption visibility race unresolved"),4000,
+      "the exhausted race window")
+    status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_status_race",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(JSON.parse(status.pageJSON).state,"error-unresolved")
+  }finally{await probe.close()}
+})
+test("a mid-attempt session answers unknown until its window settles",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-session-pending-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
+    redeem:()=>new Promise(()=>{})})
+  try{
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_status_pending",location:{directory:"/synthetic/status/project"}}})
+    await settle(()=>probe.rpcCalls.some(call=>call.method==="redeem"),2000,"the pending attempt")
+    const status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_status_pending",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(JSON.parse(status.pageJSON).state,"unknown",
+      "the watch marks the session before its attempt: mid-attempt is unknown, never a guess")
+  }finally{await probe.close()}
+})
+test("an explicitly registered session is a settled planner outcome in the ledger",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-session-register-ledger-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
+  try{
+    const registered=await probe.registration.register(
+      probe.wire({session:{id:"ses_status_registered",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(registered.ok,true)
+    const status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_status_registered",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(JSON.parse(status.pageJSON).state,"planner",
+      "the explicit registration settles the ledger the status surface reads")
+  }finally{await probe.close()}
+})
+test("the explicit redeem retry re-drives the redemption and settles the ledger",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-session-retry-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
+    redeem:sessionID=>sessionID==="ses_retry_refused"?
+      Promise.reject(Error("проект не зарегистрирован")):{kind:"planner-registered"}})
+  try{
+    const refused=await probe.registration.redeemRetry(
+      probe.wire({session:{id:"ses_retry_refused",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(refused.ok,true)
+    assert.equal(JSON.parse(refused.pageJSON).state,"unregistered")
+    const ok=await probe.registration.redeemRetry(
+      probe.wire({session:{id:"ses_retry_ok",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(JSON.parse(ok.pageJSON).state,"planner")
+    const status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_retry_ok",directory:"/synthetic/status/project"}}),probe.caller)
+    assert.equal(JSON.parse(status.pageJSON).state,"planner",
+      "the retry's success is the ledger's settled answer")
+  }finally{await probe.close()}
+})
+test("the status and retry surfaces refuse foreign windows",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-session-foreign-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
+  try{
+    const status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_foreign",directory:"/synthetic/status/project"}}),probe.foreign)
+    assert.equal(status.ok,false);assert.equal(status.code,"FORBIDDEN")
+    const retry=await probe.registration.redeemRetry(
+      probe.wire({session:{id:"ses_foreign",directory:"/synthetic/status/project"}}),probe.foreign)
+    assert.equal(retry.ok,false);assert.equal(retry.code,"FORBIDDEN")
   }finally{await probe.close()}
 })

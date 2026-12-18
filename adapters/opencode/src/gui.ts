@@ -218,12 +218,15 @@ export default Plugin.define({ main, stores:{
   // serve before any binding is written, so no window input can name a URL, a credential or
   // another serve's session. One invocation is one registration intent; a failure never leaves
   // partial state to retry silently.
-  const plannerRegistrationError=(error:unknown)=>{
+  const plannerRegistrationError=(error:unknown,session:{id:string;directory:string})=>{
     const detail=String((error as {message?:unknown})?.message??"")
+    // E-g-7 (owner directive 2026-12-17): a registration failure is never a dead end — the
+    // toast carries the explicit retry, and re-running the idempotent registration is safe.
     ctx.toast.show({variant:"error",title:"Регистрация не выполнена",
       description:detail.includes("no-sidecar-serve-credentials")?
         "Учётные данные собственного serve приложения недоступны; регистрация невозможна.":
-        "Регистрация не выполнена ("+(detail.split(":")[0]||"UNAVAILABLE")+"). Повторять регистрацию не нужно."})
+        "Регистрация не выполнена ("+(detail.split(":")[0]||"UNAVAILABLE")+").",
+      actions:[{label:"Повторить",run:()=>{void registerPlanner(session)}}]})
   }
   let plannerRegisterPending=false
   const registerPlanner=async(session:{id:string;directory:string})=>{
@@ -236,7 +239,7 @@ export default Plugin.define({ main, stores:{
       if(view?.kind!=="planner-registered"||typeof view.projectId!=="string")throw Error("UNAVAILABLE")
       ctx.toast.show({variant:"success",title:"Сессия зарегистрирована как планировщик Writhelm",
         description:"Проект "+view.projectId.slice(0,8)+". Дальнейшая работа — в чате."})
-    }catch(error){plannerRegistrationError(error)}finally{plannerRegisterPending=false}
+    }catch(error){plannerRegistrationError(error,session)}finally{plannerRegisterPending=false}
   }
   ctx.add(Command,()=>{const session=ctx.sessions.current()
     return {id:"planner-register",title:"Зарегистрировать как планировщика Writhelm",
@@ -317,6 +320,99 @@ export default Plugin.define({ main, stores:{
     }
     void scan()
     const timer=setInterval(()=>void scan(),2500)
+    onCleanup(()=>{closed=true;clearInterval(timer)})
+  })
+  // E-g-7 Layer B (owner directive 2026-12-17): every registration problem must surface before
+  // the chat's first message, and an ordinary chat exists only by an explicit decision. SDK
+  // 2.4.2 gives the composer no send-gate ("Nothing here sends the prompt; the user does"), so
+  // the strongest available hold is this persistent status surface: the current chat's settled
+  // redemption state, read from the main boundary's own ledger, surfaced the moment it settles.
+  // An unresolved failure — the visibility race, the service, the transport — is a red
+  // persistent choice: [Повторить] re-drives the redemption through the same race window,
+  // [Продолжить без Writhelm] is the explicit downgrade the corrected semantics demand. An
+  // unregistered project surfaces the same persistent choice only where the offer cannot have
+  // informed the chat (a restored tab, or a dormant offer machinery): a fresh chat of an
+  // available installation is the offer's informed chat. Planner and never-attempted chats
+  // stay silent — the command remains their honest path. The downgrade is this process's
+  // explicit decision and honestly re-asks after a restart: a healed service may still redeem
+  // the session, and only a settled planner or the user's own click ends the question.
+  const registrationDowngraded=new Set<string>(),registrationStatusAsked=new Set<string>()
+  createEffect(()=>{
+    const current=ctx.sessions.current()
+    if(!current)return
+    let closed=false
+    const downgrade=(key:string)=>{
+      if(registrationDowngraded.size>=128)registrationDowngraded.clear()
+      registrationDowngraded.add(key)
+    }
+    const surfaceUnresolved=(session:{id:string;directory:string},key:string,unavailable:boolean)=>{
+      if(registrationDowngraded.has(key))return
+      ctx.toast.show({variant:"error",persistent:true,title:"Регистрация планировщика не решена",
+        description:unavailable?
+          "Собственный serve приложения недоступен; привязка чата к Writhelm не завершена.":
+          "Привязка чата к Writhelm не завершилась. Чат работает без Writhelm, пока регистрация не решена.",
+        actions:[{label:"Повторить",run:()=>{void retryRedemption(session,key)}},
+          {label:"Продолжить без Writhelm",run:()=>{downgrade(key)}}]})
+    }
+    const surfaceUnregistered=(session:{id:string;directory:string},key:string)=>{
+      if(registrationDowngraded.has(key))return
+      ctx.toast.show({variant:"default",persistent:true,title:"Этот чат работает без Writhelm",
+        description:"Проект не зарегистрирован; регистрация привяжет этот чат как планировщика Writhelm.",
+        actions:[{label:"Зарегистрировать",run:()=>{void registerPlanner(session)}},
+          {label:"Продолжить без Writhelm",run:()=>{downgrade(key)}}]})
+    }
+    const retryRedemption=async(session:{id:string;directory:string},key:string)=>{
+      try{
+        const result=await writhelmMain(PlannerRegistrationIpc).redeemRetry({session})
+        if(!result.ok||!result.pageJSON)return
+        const view=JSON.parse(result.pageJSON)
+        if(view?.kind!=="planner-redeem-retry"||typeof view.state!=="string")return
+        if(view.state==="planner")
+          ctx.toast.show({variant:"success",title:"Сессия зарегистрирована как планировщик Writhelm",
+            description:"Повторная привязка выполнена. Дальнейшая работа — в чате."})
+        else if(view.state==="unregistered")surfaceUnregistered(session,key)
+        else surfaceUnresolved(session,key,view.state==="unavailable")
+      }catch{/* an unanswered retry keeps the honest surfaces; the command remains the path */}
+    }
+    const poll=async()=>{
+      if(closed)return
+      const now=ctx.sessions.current()
+      if(!now||now.pending||now.server.id!=="sidecar")return
+      const key=now.key,directory=now.location?.directory??now.directory
+      if(typeof directory!=="string")return
+      if(registrationStatusAsked.size>=128)registrationStatusAsked.clear()
+      if(registrationStatusAsked.has(key))return
+      registrationStatusAsked.add(key)
+      const session={id:now.id,directory}
+      // A mid-attempt state polls a bounded window — the watch's own race window bounds it in
+      // practice; a state that never settles stays silent, never a guessed surface.
+      for(let attempt=0;attempt<16;attempt++){
+        let state:string|undefined
+        try{
+          const result=await writhelmMain(PlannerRegistrationIpc).sessionStatus({session})
+          if(result.ok&&result.pageJSON){
+            const view=JSON.parse(result.pageJSON)
+            if(view?.kind==="planner-session-status"&&typeof view.state==="string")state=view.state
+          }
+        }catch{/* an unanswered status never surfaces; the command remains the honest path */}
+        if(closed||state===undefined)return
+        if(state==="error-unresolved"||state==="unavailable"){surfaceUnresolved(session,key,state==="unavailable");return}
+        if(state==="unregistered"){
+          // A fresh chat of an available installation is the offer's informed chat; everything
+          // else gets the persistent choice here, because an uninformed ordinary chat must not
+          // exist. An unreadable creation time is never treated as informed.
+          let created:number|undefined
+          try{created=(await ctx.servers.get("sidecar")?.client.session.get({sessionID:session.id}))?.time?.created}catch{}
+          if(typeof created==="number"&&created>=registrationBaseline&&registrationAvailable())return
+          surfaceUnregistered(session,key)
+          return
+        }
+        if(state!=="unknown")return
+        if(attempt<15)await new Promise(resolve=>setTimeout(resolve,1500))
+      }
+    }
+    void poll()
+    const timer=setInterval(()=>void poll(),2500)
     onCleanup(()=>{closed=true;clearInterval(timer)})
   })
   ctx.add(LinkHandler, { priority: 50, match: link => ownsReviewReference(link.href), exists: link => !!exactLink(link.href) && !!link.session && link.session.key === ctx.sessions.current()?.key, open: link => {

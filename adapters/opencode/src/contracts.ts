@@ -126,6 +126,8 @@ export const PlannerRegistrationIpc=Ipc.define({id:"writhelm-opencode.planner-re
   availability:{input:PlannerRegistrationAvailability,output:Reply},
   projectOpen:{input:PlannerProjectInput,output:Reply},
   projectRegister:{input:PlannerProjectInput,output:Reply},
+  sessionStatus:{input:PlannerRegistrationInput,output:Reply},
+  redeemRetry:{input:PlannerRegistrationInput,output:Reply},
 }})
 /** E-g-1 single bridge channel (H1-PLANNER-REGISTRATION-001): every gui→main call that used to
  * cross its own Ipc token now crosses one versioned envelope — {v, method, payload} — over one
@@ -164,6 +166,8 @@ export const BridgeMethods:Readonly<Record<string,BridgeInputCodec>>={
   "planner-registration.availability":PlannerRegistrationAvailability,
   "planner-registration.projectOpen":PlannerProjectInput,
   "planner-registration.projectRegister":PlannerProjectInput,
+  "planner-registration.sessionStatus":PlannerRegistrationInput,
+  "planner-registration.redeemRetry":PlannerRegistrationInput,
 }
 export type Input<K extends keyof typeof Inputs> = (typeof Inputs)[K]["Type"]
 export const reply = (code: Code = "OK", fields: Partial<Reply> = {}): Reply => ({ ok: code === "OK", code, handle: "", bundleJSON: "", pageJSON: "", resultJSON: "", pending: false, ...fields })

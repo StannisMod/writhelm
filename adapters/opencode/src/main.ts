@@ -285,6 +285,11 @@ export const main: Plugin.MainSetup = async ctx => {
       requireThat(registered.kind==="planner-registered"&&registered.sessionID===i.session.id&&
         typeof registered.projectId==="string"&&registered.projectId.length>0&&
         registered.directory===i.session.directory,"UNAVAILABLE")
+      // E-g-7: an explicitly registered session is a settled planner outcome — the same ledger
+      // the watch and the explicit retry write, so the interface's status surface answers
+      // planner for this chat the moment the registration succeeded.
+      recordRedemptionOutcome(i.session.id,{kind:"ok"})
+      redeemedSessions.set(i.session.id,Date.now())
       return reply("OK",{pageJSON:JSON.stringify({kind:"planner-registered",sessionID:registered.sessionID,
         projectId:registered.projectId,directory:registered.directory})})
     }),
@@ -333,6 +338,51 @@ export const main: Plugin.MainSetup = async ctx => {
         typeof init.directory==="string"&&path.isAbsolute(init.directory),"UNAVAILABLE")
       return reply("OK",{pageJSON:JSON.stringify({kind:"project-registered",projectId:init.projectId,
         directory:init.directory})})
+    }),
+    /** E-g-7 Layer B: one chat's persistent registration status, read by the interface's
+     * choice surfaces. Main-local bookkeeping of the watch's, the explicit retry's and the
+     * explicit registration's outcomes — no service hop, no credential crosses. A session
+     * with no outcome that is not mid-attempt reports never-attempted (a restarted process's
+     * honest answer), never a silent ordinary; an unregistered project is named for what it
+     * is — the interface decides whether that chat was informed (the offer) or needs the
+     * persistent choice. */
+    sessionStatus:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(PlannerRegistrationInput)(i)
+      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
+      if(automaticRoot===undefined||sidecarRegistrationServe()===undefined)
+        return reply("OK",{pageJSON:JSON.stringify({kind:"planner-session-status",state:"unavailable"})})
+      const outcome=redemptionOutcomes.get(i.session.id)
+      if(outcome===undefined)
+        return reply("OK",{pageJSON:JSON.stringify({kind:"planner-session-status",
+          state:redeemedSessions.has(i.session.id)?"unknown":"unknown-missed"})})
+      const state= outcome.kind==="ok"?"planner"
+        : outcome.kind==="unavailable"?"unavailable"
+        : outcome.kind==="race-exhausted"||!outcome.message.includes("проект не зарегистрирован")?"error-unresolved"
+        : "unregistered"
+      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-session-status",state,
+        reason:outcome.kind==="refused"?outcome.message.slice(0,200):undefined})})
+    }),
+    /** E-g-7 Layer B: the [Повторить] affordance — the window's explicit retry re-drives the
+     * same redemption path the watch used, race window included, and returns the settled
+     * outcome so the surface updates honestly. A success marks the session handled exactly
+     * like the watch's own success. */
+    redeemRetry:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(PlannerRegistrationInput)(i)
+      requireThat(ctx.windows.get(c.window),"FORBIDDEN")
+      const serve=sidecarRegistrationServe()
+      if(serve===undefined||automaticRoot===undefined)
+        return reply("OK",{pageJSON:JSON.stringify({kind:"planner-redeem-retry",state:"unavailable"})})
+      let real=i.session.directory
+      try{real=await fs.realpath(i.session.directory)}catch{/* the service resolves canonically anyway */}
+      const outcome=await redeemWithRaceWindow(serve,{id:i.session.id,directory:real},i.session.directory)
+      recordRedemptionOutcome(i.session.id,
+        outcome.kind==="refused"?{kind:"refused",message:outcome.message}:outcome)
+      if(outcome.kind==="ok")redeemedSessions.set(i.session.id,Date.now())
+      const state= outcome.kind==="ok"?"planner"
+        : outcome.kind==="refused"&&outcome.message.includes("проект не зарегистрирован")?"unregistered"
+        : "error-unresolved"
+      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-redeem-retry",state,
+        reason:outcome.kind==="refused"?outcome.message.slice(0,200):undefined})})
     }),
   })
   /** Task E3 redemption hop (E-d): the app's main boundary is the only credentialed caller on
@@ -390,6 +440,20 @@ export const main: Plugin.MainSetup = async ctx => {
       }
     }
   }
+  /** E-g-7 Layer B bookkeeping: the watch's and the explicit retry's redemption outcomes, read
+   * by the interface's persistent status surface. Bounded like the handled-sessions map; a
+   * restarted process starts it empty, and a session with no outcome that is not mid-attempt
+   * reports as never-attempted rather than silently ordinary. */
+  type RedemptionOutcome={kind:"ok"}|{kind:"race-exhausted"}|{kind:"refused",message:string}|{kind:"unavailable"}
+  const redemptionOutcomes=new Map<string,RedemptionOutcome>()
+  const recordRedemptionOutcome=(sessionID:string,outcome:RedemptionOutcome)=>{
+    redemptionOutcomes.set(sessionID,outcome)
+    while(redemptionOutcomes.size>4096){
+      const oldest=redemptionOutcomes.keys().next().value
+      if(oldest===undefined)break
+      redemptionOutcomes.delete(oldest)
+    }
+  }
   /** The watch's own logging is best-effort: a background observer must never break the
    * process (or a test's partial context) because a log sink is missing or rejects. */
   const note=(level:"debug"|"warn",message:string,data:Record<string,unknown>)=>{
@@ -415,10 +479,19 @@ export const main: Plugin.MainSetup = async ctx => {
         // One event's failure never ends the watch: the next session starts fresh.
         try{
           const serve=sidecarRegistrationServe()
-          if(serve===undefined||automaticRoot===undefined)continue
+          if(serve===undefined||automaticRoot===undefined){
+            // E-g-7: an unavailable window is a recorded outcome and an unmarked session — a
+            // later attempt once the context returns is the honest path, never a silent
+            // ordinary chat.
+            recordRedemptionOutcome(sessionID,{kind:"unavailable"})
+            redeemedSessions.delete(sessionID)
+            continue
+          }
           let real=directory
           try{real=await fs.realpath(directory)}catch{/* the service resolves canonically anyway */}
           const outcome=await redeemWithRaceWindow(serve,{id:sessionID,directory:real},directory)
+          recordRedemptionOutcome(sessionID,
+            outcome.kind==="refused"?{kind:"refused",message:outcome.message}:outcome)
           if(outcome.kind==="race-exhausted"){
             // E-g-7: a visibility race must never settle as a permanent refusal. The session
             // leaves the handled map, so a durable redelivery or the interface's retry
@@ -434,8 +507,9 @@ export const main: Plugin.MainSetup = async ctx => {
               {session:sessionID,error:outcome.message.slice(0,200)})
           }
         }catch(error){
-          note("warn","planner session redemption refused",
-            {session:sessionID,error:String((error as {message?:unknown})?.message??error).slice(0,200)})
+          const message=String((error as {message?:unknown})?.message??error)
+          recordRedemptionOutcome(sessionID,{kind:"refused",message})
+          note("warn","planner session redemption refused",{session:sessionID,error:message.slice(0,200)})
         }
       }
     }catch(error){
