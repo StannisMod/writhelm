@@ -294,6 +294,57 @@ class PlannerRegistrationEndpointTest {
         }
     }
 
+    /** E-g-7 visibility race (measured live on a scratch 2.4.2 serve): the serve's event
+     * stream can announce session.created before that session is readable through
+     * /api/session/:id, and a single unreadable pass used to turn the redeem re-read into a
+     * permanent SESSION_UNCONFIRMED refusal the watch side never retried. The control plane
+     * now re-reads the identical session bounded — three attempts — so a redemption arriving
+     * inside the race window still binds, and a session that never becomes visible is
+     * refused after exactly the bounded reads. */
+    @Test fun redemptionReReadsASessionThatBecomesVisibleLate() {
+        val work=Files.createDirectory(root.resolve("source"))
+        val serve=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
+        var sessionCalls=0;var neverVisible=false
+        fun respond(exchange:com.sun.net.httpserver.HttpExchange,payload:JsonValue) {
+            val bytes=StrictJson.encode(payload)
+            exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use {it.write(bytes)}
+        }
+        serve.createContext("/api/session/") {exchange ->
+            sessionCalls++
+            val id=exchange.requestURI.path.substringAfterLast('/')
+            if(neverVisible||sessionCalls<3){exchange.sendResponseHeaders(404,-1);exchange.close()}
+            else respond(exchange,obj("data" to obj("id" to str(id),
+                "location" to obj("directory" to str(work.toString())),"agent" to str("build"))))
+        }
+        serve.createContext("/api/info") {exchange ->respond(exchange,obj("version" to str("2.4.2")))}
+        serve.createContext("/api/agent") {exchange ->respond(exchange,obj("data" to JArray(listOf(obj("name" to str("build"),"mode" to str("all"))))))}
+        serve.start()
+        val git=Path.of("/usr/bin/git").toRealPath()
+        val privateRoot=root.resolve("private")
+        LinuxTestClientInstance.open(privateRoot.resolve("instance"),
+            H1Options(CanonicalTaskDecisionFacts(UnavailableH1RuntimeFacts),workModelVersion=4)).use {instance->
+            val broker=LinuxTestClientEnrollment(instance.app,privateRoot.resolve("enrollment"),instance.storeId,
+                instance.anchorProjectId,instance.ownerToken,LinuxTestClientRepository(git,Digest.of(Files.readAllBytes(git))),
+                "http://127.0.0.1:18679") {LinuxTestClientEnrollment.ObservedTestClientSession(it,work,null)}
+            val proof=ByteArray(32).also {SecureRandom().nextBytes(it)}
+            val reader=TestClientPlannerServeReader()
+            val endpoint=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,reader::observe,
+                {obj()})
+            try{
+                // The silent interface act retains the project; the redemption is its delayed effect.
+                val init=initReply(endpoint.readProjectInit(projectBody(work)))
+                val redeemed=registered(endpoint.redeem(body(url="http://127.0.0.1:${serve.address.port}",directory=work)))
+                assertEquals(init.getValue("projectId").string(),redeemed.getValue("projectId").string())
+                assertEquals(3,sessionCalls,"the bounded re-read closed the visibility race")
+                // A session that never becomes visible is refused after exactly the bounded reads.
+                neverVisible=true;sessionCalls=0
+                assertEquals("SESSION_UNCONFIRMED",assertFailsWith<ServiceFault>{
+                    endpoint.redeem(body(url="http://127.0.0.1:${serve.address.port}",sessionId="ses_never_visible",directory=work))}.code)
+                assertEquals(3,sessionCalls,"never more than the bounded re-read attempts")
+            }finally{endpoint.close();reader.close();serve.stop(0)}
+        }
+    }
+
     @Test fun projectOperationsRefuseMalformedDirectories() {
         val work=Files.createDirectory(root.resolve("source"))
         openFixture(work,{id->PlannerRegistrationEndpoint.ObservedPlannerSession(

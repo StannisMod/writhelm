@@ -205,11 +205,29 @@ internal class TestClientPlannerServeReader:AutoCloseable {
         if(response.statusCode()!=200 || bytes.size>2*1024*1024)throw ServiceFault("UNAVAILABLE",503)
         return bytes
     }
-    fun observe(origin:String,authorization:String,sessionId:String):PlannerRegistrationEndpoint.ObservedPlannerSession {
-        val session=try {TestClientNativeSessions(origin,authorization).observe(sessionId)}
+    /** E-g-7 visibility-race re-read: the serve's event stream can announce session.created
+     * before that session is readable through /api/session/:id (measured live: a redeem
+     * re-read hit 404 and the single pass turned the race into SESSION_UNCONFIRMED, which the
+     * watch side then never retried — a permanently ordinary chat from a visibility race).
+     * The identical read is retried bounded here (3 attempts, 175ms apart); the app's main
+     * boundary keeps its own race window, so both levels hold. Transport failures stay
+     * UNAVAILABLE and never retry; ServiceFault passes through unchanged. */
+    private fun observeSession(origin:String,authorization:String,sessionId:String):
+        LinuxTestClientEnrollment.ObservedTestClientSession {
+        var attempt=0
+        while(true){
+            try{return TestClientNativeSessions(origin,authorization).observe(sessionId)}
             catch(error:java.io.IOException){throw ServiceFault("UNAVAILABLE",503)}
             catch(error:ServiceFault){throw error}
-            catch(_:Exception){throw ServiceFault("SESSION_UNCONFIRMED",400)}
+            catch(_:Exception){
+                if(attempt>=2)throw ServiceFault("SESSION_UNCONFIRMED",400)
+                attempt++
+                try{Thread.sleep(175)}catch(_:InterruptedException){Thread.currentThread().interrupt()}
+            }
+        }
+    }
+    fun observe(origin:String,authorization:String,sessionId:String):PlannerRegistrationEndpoint.ObservedPlannerSession {
+        val session=observeSession(origin,authorization,sessionId)
         val version=try {
             (StrictJson.decode(get(origin,authorization,"/api/info",null),
                 JsonLimits(bytes=65536,stringBytes=16384,collection=64,tokens=4096)) as JObject).entries.getValue("version").string()

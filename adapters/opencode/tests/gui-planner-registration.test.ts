@@ -218,15 +218,22 @@ test("declining the offer returns at the next new chat in the same project (rule
  * recorded calls, and the project.list baseline a restarted boundary observes. */
 async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;password?:string;headers?:Record<string,string>};
   projects?:Array<{id:string}>;status?:(directory:string)=>Record<string,unknown>;
-  init?:(directory:string)=>Record<string,unknown>}){
+  init?:(directory:string)=>Record<string,unknown>;
+  redeem?:(sessionID:string)=>Promise<Record<string,unknown>>|Record<string,unknown>;
+  race?:{window:number;delay:number}}){
   const {document,window}=parseHTML("<html><body></body></html>")
   Object.assign(globalThis,{document,window})
   const provided=new Map<any,any>()
   const rpcCalls:Array<{method:string;directory:string}>=[]
+  const notes:Array<{level:string;message:string;data:Record<string,unknown>}>=[]
   const listeners=new Array<{types:Set<string>;queue:unknown[];wake:()=>void}>()
   const env={...process.env}
   if(context.primaryRoot===undefined)delete env.WRITHELM_PRIMARY_ROOT
   else env.WRITHELM_PRIMARY_ROOT=context.primaryRoot
+  if(context.race!==undefined){
+    env.WRITHELM_REDEMPTION_RACE_WINDOW=String(context.race.window)
+    env.WRITHELM_REDEMPTION_RACE_DELAY=String(context.race.delay)
+  }
   const sandbox:any={console,process:{...process,env},Buffer,URL,TextDecoder,TextEncoder,document,window,
     setTimeout,clearTimeout,setInterval,clearInterval,AbortController,AbortSignal,performance,fetch,
     module:{exports:{}},exports:{}}
@@ -271,11 +278,16 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
           return (context.init??(() => ({kind:"project-registered",projectId:"00000000-0000-4000-a000-000000000002",directory:input.directory})))(input.directory)
         },
         register:async()=>({kind:"planner-registered"}),
-        redeem:async()=>({kind:"planner-registered"}),
+        redeem:async(input:{serve:{url:string};session:{id:string;directory:string}})=>{
+          rpcCalls.push({method:"redeem",directory:input.session.directory})
+          const behavior=context.redeem??(() => ({kind:"planner-registered"} as Record<string,unknown>))
+          return await behavior(input.session.id)
+        },
       }),
     },
     windows:{get:(id:number)=>id===1?{}:undefined,on:()=>{}},storage:{store:()=>({value:{root:""},set(){}})},
     serverEndpoints:{get:(id:string)=>id==="sidecar"?context.sidecar:undefined},
+    log:{write:(level:"debug"|"warn",message:string,data:Record<string,unknown>)=>{notes.push({level,message,data})}},
     provide:(token:any,value:any)=>provided.set(token,value)})
   // E-g-1: the main entry provides exactly one Ipc — the bridge channel. The registration
   // surface is reached through its envelope, exactly the way the gui-side wrapper does.
@@ -288,7 +300,7 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
     projectOpen:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.projectOpen",payload:input},caller),
     projectRegister:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-registration.projectRegister",payload:input},caller),
   }
-  return {registration,rpcCalls,pushEvent,
+  return {registration,rpcCalls,pushEvent,notes,
     close:async()=>{stopEvents();await close()},
     // Real IPC decodes into the receiving realm (the incidentWire pattern): build inputs inside
     // the sandbox instead of passing outer-realm objects to the strict main boundary.
@@ -403,6 +415,74 @@ test("a project the service already retains is never re-initialized by the watch
     await settle(()=>probe.rpcCalls.length>=1,2000,"registered-project status hop")
     await grace()
     assert.deepEqual(probe.rpcCalls,[{method:"projectStatus",directory:emptyDir}])
+  }finally{await probe.close()}
+})
+/** E-g-7 (owner directive 2026-12-17: a redemption refused by the session's not-yet-visible
+ * race must never settle a chat as ordinary): the session watch's race window. The service
+ * re-reads a not-yet-visible session with its own bounded retry (covered by the backend
+ * endpoint test); this is the watch side — SESSION_UNCONFIRMED is retried inside a bounded
+ * window, success inside the window ends the attempts, and a session that exhausts the
+ * window is never left marked handled, so a durable redelivery attempts it again. */
+test("the session watch retries a visibility-race refusal and redeems inside its window",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-session-race-"))
+  let refusals=0
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
+    race:{window:4000,delay:100},
+    redeem:sessionID=>{
+      refusals++
+      return refusals<3?Promise.reject(Error("сессия не подтверждена на вашем serve")):{kind:"planner-registered"}
+    }})
+  try{
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_race_window",location:{directory:"/synthetic/race/project"}}})
+    await settle(()=>probe.rpcCalls.filter(call=>call.method==="redeem").length>=3,4000,
+      "race-window retries to a successful redemption")
+    await grace()
+    assert.equal(probe.rpcCalls.filter(call=>call.method==="redeem").length,3,
+      "the success inside the window ends the attempts")
+    assert.equal(probe.notes.filter(note=>note.message==="planner session redemption visibility race unresolved").length,0,
+      "a race that closed inside the window is never reported unresolved")
+  }finally{await probe.close()}
+})
+test("a session that exhausts the race window is unmarked: a durable redelivery retries it",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-session-race-exhaust-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
+    race:{window:400,delay:80},
+    redeem:()=>Promise.reject(Error("сессия не подтверждена на вашем serve"))})
+  try{
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_race_exhaust",location:{directory:"/synthetic/race/project"}}})
+    await settle(()=>probe.notes.some(note=>note.message==="planner session redemption visibility race unresolved"),4000,
+      "the exhausted race window reports the unresolved state")
+    const attempts=probe.rpcCalls.filter(call=>call.method==="redeem").length
+    assert.ok(attempts>=2,"the window made repeated identical attempts")
+    await grace(200)
+    assert.equal(probe.rpcCalls.filter(call=>call.method==="redeem").length,attempts,
+      "the exhausted session stops attempting once its window closed")
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_race_exhaust",location:{directory:"/synthetic/race/project"}}})
+    await settle(()=>probe.rpcCalls.filter(call=>call.method==="redeem").length>attempts,4000,
+      "the unmarked session is attempted again on redelivery")
+  }finally{await probe.close()}
+})
+test("an unregistered project stays the ordinary single refusal, never retried",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-session-ordinary-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
+    race:{window:4000,delay:100},
+    redeem:()=>Promise.reject(Error("проект не зарегистрирован"))})
+  try{
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_ordinary_refusal",location:{directory:"/synthetic/ordinary/project"}}})
+    await settle(()=>probe.rpcCalls.filter(call=>call.method==="redeem").length>=1,2000,
+      "the single ordinary refusal")
+    await grace(300)
+    assert.equal(probe.rpcCalls.filter(call=>call.method==="redeem").length,1,
+      "PROJECT_UNREGISTERED is the ordinary answer: no race window, no retry")
+    assert.ok(probe.notes.some(note=>note.message==="planner session redemption refused"&&note.level==="debug"),
+      "the ordinary refusal is logged at debug, not as a failure")
   }finally{await probe.close()}
 })
 test("projectOpen silently retains an empty canonical directory and reports it initialized",async()=>{

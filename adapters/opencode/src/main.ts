@@ -341,9 +341,11 @@ export const main: Plugin.MainSetup = async ctx => {
    * channel, and the service's redeem endpoint binds only into an interface-registered
    * project. The planner gate's context hook on the serve waits bounded for the redemption
    * this hop drives (measured on a scratch 2.4.2 serve: session.created reaches the serve
-   * 25-72ms before the session's first context assembly). Failures are logged once and never
-   * retried for the same session: the honest fallbacks — the offer paths and the E5 command —
-   * remain. */
+   * 25-72ms before the session's first context assembly). E-g-7: the service re-reads a
+   * not-yet-visible session with its own bounded retry, and this side keeps a race window on
+   * SESSION_UNCONFIRMED — a session that exhausts the window is never marked handled, so a
+   * visibility race can never settle as a permanent refusal. Other refusals are logged once:
+   * the honest fallbacks — the offer paths and the E5 command — remain. */
   const redeemedSessions=new Map<string,number>()
   const redeemRpc=async(serve:{url:string;password:string},session:{id:string;directory:string},
     locationDirectory:string):Promise<void>=>{
@@ -356,6 +358,35 @@ export const main: Plugin.MainSetup = async ctx => {
       }catch(error){
         if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
         await new Promise(resolve=>setTimeout(resolve,250))
+      }
+    }
+  }
+  /** E-g-7 race window (owner directive 2026-12-17: a redemption refused by the session's
+   * not-yet-visible race must never settle a chat as ordinary). session.created can reach
+   * this boundary before the serve exposes the session to the service's re-read — measured
+   * live; the service's bounded re-read is the first level, this window is the second.
+   * Identical attempts spaced by the retry delay until the window closes; a session that
+   * exhausts the window is reported to the caller as race-exhausted (and never left marked
+   * handled). The window and delay accept explicit positive overrides for bounded
+   * deployments and tests. */
+  const positiveIntOr=(value:string|undefined,fallback:number)=>{
+    const parsed=Number.parseInt(value??"",10)
+    return Number.isFinite(parsed)&&parsed>0?parsed:fallback
+  }
+  const sessionRaceWindowMillis=positiveIntOr(process.env.WRITHELM_REDEMPTION_RACE_WINDOW,10000)
+  const sessionRaceRetryDelayMillis=positiveIntOr(process.env.WRITHELM_REDEMPTION_RACE_DELAY,1500)
+  const redeemWithRaceWindow=async(serve:{url:string;password:string},session:{id:string;directory:string},
+    locationDirectory:string):Promise<{kind:"ok"}|{kind:"race-exhausted"}|{kind:"refused",message:string}>=>{
+    const deadline=Date.now()+sessionRaceWindowMillis
+    for(;;){
+      try{
+        await redeemRpc(serve,session,locationDirectory)
+        return {kind:"ok"}
+      }catch(error){
+        const message=String((error as {message?:unknown})?.message??error)
+        if(!message.includes("сессия не подтверждена на вашем serve"))return {kind:"refused",message}
+        if(Date.now()>=deadline)return {kind:"race-exhausted"}
+        await new Promise(resolve=>setTimeout(resolve,sessionRaceRetryDelayMillis))
       }
     }
   }
@@ -387,13 +418,24 @@ export const main: Plugin.MainSetup = async ctx => {
           if(serve===undefined||automaticRoot===undefined)continue
           let real=directory
           try{real=await fs.realpath(directory)}catch{/* the service resolves canonically anyway */}
-          await redeemRpc(serve,{id:sessionID,directory:real},directory)
+          const outcome=await redeemWithRaceWindow(serve,{id:sessionID,directory:real},directory)
+          if(outcome.kind==="race-exhausted"){
+            // E-g-7: a visibility race must never settle as a permanent refusal. The session
+            // leaves the handled map, so a durable redelivery or the interface's retry
+            // affordance attempts it again; nothing else ever marks it handled.
+            redeemedSessions.delete(sessionID)
+            note("warn","planner session redemption visibility race unresolved",
+              {session:sessionID,windowMillis:sessionRaceWindowMillis})
+          }else if(outcome.kind==="refused"){
+            // An unregistered project is the ordinary answer for chats outside Writhelm, not a
+            // fault; everything else is a real failure this installation should show.
+            const ordinary=outcome.message.includes("проект не зарегистрирован")
+            note(ordinary?"debug":"warn","planner session redemption refused",
+              {session:sessionID,error:outcome.message.slice(0,200)})
+          }
         }catch(error){
-          const message=String((error as {message?:unknown})?.message??error).slice(0,200)
-          // An unregistered project is the ordinary answer for chats outside Writhelm, not a
-          // fault; everything else is a real failure this installation should show.
-          const ordinary=message.includes("проект не зарегистрирован")
-          note(ordinary?"debug":"warn","planner session redemption refused",{session:sessionID,error:message})
+          note("warn","planner session redemption refused",
+            {session:sessionID,error:String((error as {message?:unknown})?.message??error).slice(0,200)})
         }
       }
     }catch(error){
