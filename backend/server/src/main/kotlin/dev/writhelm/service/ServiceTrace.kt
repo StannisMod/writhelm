@@ -133,12 +133,22 @@ internal class ServiceTrace private constructor(
         fun open(root:Path,debug:Boolean=false,maxBytes:Long=DEFAULT_MAX_BYTES,
             rotations:Int=DEFAULT_ROTATIONS):ServiceTrace{
             require(maxBytes>0&&rotations>0)
-            val directory=root.resolve("private/logs")
-            Files.createDirectories(directory)
-            try{
-                Files.setPosixFilePermissions(directory,PosixFilePermissions.fromString("rwx------"))
-            }catch(_:UnsupportedOperationException){}
-            return ServiceTrace(directory.resolve(NAME_PREFIX),rotations,maxBytes,debug)
+            // E-g-4b (2026-12-19, found by the live stand regeneration): every directory level the
+            // trace pre-creates must carry the installation's owner-only custody mode at CREATION
+            // time — Files.createDirectories applies the default umask to intermediate levels
+            // (private/ landed at 775 on the regenerated stand), and the supervisor's later
+            // LinuxConnectedCustody refuses to repair an existing non-conforming directory, so a
+            // umask-loose private/ blocked profile-validation and the whole service start. Each
+            // level is created with the explicit rwx------ attribute, exactly like the custody
+            // itself; existing levels are never chmod-repaired (the custody's own rule).
+            var current=root
+            for(part in listOf("private","logs")){
+                current=current.resolve(part)
+                if(!Files.exists(current,LinkOption.NOFOLLOW_LINKS))
+                    Files.createDirectory(current,PosixFilePermissions.asFileAttribute(
+                        PosixFilePermissions.fromString("rwx------")))
+            }
+            return ServiceTrace(current.resolve(NAME_PREFIX),rotations,maxBytes,debug)
         }
     }
 }

@@ -101,6 +101,29 @@ class ServiceTraceTest {
         }finally{recursivelyDelete(root)}
     }
 
+    /** E-g-4b (2026-12-19): the live stand regeneration measured that Files.createDirectories
+     * applied the default umask to the intermediate private/ level (775), and the supervisor's
+     * later LinuxConnectedCustody refused to repair the existing non-conforming directory —
+     * profile-validation failed with IllegalArgumentException and the service never started.
+     * The trace must pre-create EVERY level at the owner-only custody mode so the custody
+     * accepts it unchanged; this test runs the real custody constructor against the
+     * trace-prepared tree, the exact interaction the admission-failing tests never reached. */
+    @Test fun traceDirectoriesSatisfyTheInstallationCustodyConvention(){
+        val root=Files.createTempDirectory("service-trace-unit-")
+        try{
+            val trace=ServiceTrace.open(root)
+            trace.info("service","start generation=g")
+            assertEquals("rwx------",PosixFilePermissions.toString(Files.getPosixFilePermissions(root.resolve("private"))),
+                "the intermediate private/ level is created owner-only, not umask-loose")
+            assertEquals("rwx------",PosixFilePermissions.toString(Files.getPosixFilePermissions(root.resolve("private/logs"))))
+            // The supervisor's own custody initialization must accept the pre-created tree.
+            dev.writhelm.core.app.LinuxConnectedCustody(root.resolve("private"))
+            dev.writhelm.core.app.LinuxConnectedCustody(root.resolve("private/logs"))
+            assertTrue(Files.isRegularFile(root.resolve("private/logs/service-trace.log"),LinkOption.NOFOLLOW_LINKS),
+                "the trace keeps writing after custody acceptance")
+        }finally{recursivelyDelete(root)}
+    }
+
     private fun recursivelyDelete(root:Path){
         if(Files.exists(root))Files.walk(root).use {paths->paths.toList().sortedByDescending {it.toString()}.forEach {Files.deleteIfExists(it)}}
     }
