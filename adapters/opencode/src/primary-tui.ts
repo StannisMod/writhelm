@@ -2,7 +2,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { Service } from "@opencode/client/service"
 import { createHash } from "node:crypto"
-import { PlannerRegistration } from "./planner-registration.js"
+import { PlannerRegistration, isRpcUnavailable } from "./planner-registration.js"
 
 /** Native New session is normally a lazy draft. Persist the ordinary user session before routing
  * to it, then register it as the project's Writhelm planner through the serve-side registration
@@ -27,8 +27,7 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
     for(;;){
       try{return await call()}
       catch(error){
-        const text=String((error as {message?:unknown})?.message??"")
-        if(Date.now()>=deadline||!text.includes("RPC is unavailable"))throw error
+        if(Date.now()>=deadline||!isRpcUnavailable(error))throw error
         await new Promise(resolve=>setTimeout(resolve,250))
       }
     }

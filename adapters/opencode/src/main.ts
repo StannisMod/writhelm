@@ -24,7 +24,7 @@ import {PlannerIncidents} from "./planner-incidents.js"
 import {exactLink} from "./link.js"
 import {ImportPresentation,ImportInputs} from "./contracts.js"
 import {ClientAdmission} from "./primary-rpc.js"
-import {PlannerRegistration} from "./planner-registration.js"
+import {PlannerRegistration,rpcFailure,isRpcUnavailable,type RefusalCode} from "./planner-registration.js"
 import {closedObject} from "./native-runtime-client.js"
 
 export const main: Plugin.MainSetup = async ctx => {
@@ -135,7 +135,7 @@ export const main: Plugin.MainSetup = async ctx => {
           ["kind","role","sessionID","projectId"])
         break
       }catch(error){
-        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
+        if(Date.now()>=deadline||!isRpcUnavailable(error))throw error
         await new Promise(resolve=>setTimeout(resolve,250))
       }
     }
@@ -233,6 +233,11 @@ export const main: Plugin.MainSetup = async ctx => {
    * server plugin registered its RPC; the identical call is retried until the settled host
    * registers it or the bounded deadline refuses (the same discipline the session
    * registration hop uses). Any other error stays a hard failure. */
+  /** A planner-registration RPC refusal, rethrown structurally so the Ipc handlers answer
+   * with its code and reason instead of a generic unavailable. */
+  class PlannerProjectRefusal extends Error {
+    constructor(readonly code:RefusalCode,message:string){super(message)}
+  }
   const projectRpc=async(method:"projectStatus"|"projectInit",directory:string):Promise<Record<string,any>>=>{
     requireThat(automaticRoot!==undefined,"UNCONFIGURED")
     const deadline=Date.now()+30000
@@ -243,7 +248,9 @@ export const main: Plugin.MainSetup = async ctx => {
         requireThat(result!==null&&typeof result==="object"&&!Array.isArray(result),"UNAVAILABLE")
         return result as Record<string,any>
       }catch(error){
-        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
+        const failure=rpcFailure(error)
+        if(failure.kind==="refused")throw new PlannerProjectRefusal(failure.code,failure.message)
+        if(Date.now()>=deadline||!isRpcUnavailable(error))throw error
         await new Promise(resolve=>setTimeout(resolve,250))
       }
     }
@@ -279,7 +286,13 @@ export const main: Plugin.MainSetup = async ctx => {
             ["kind","sessionID","projectId","directory"])
           break
         }catch(error){
-          if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
+          // E-g-7a: the refusal is the service's settled honest answer — it surfaces with its
+          // machine code and reason, never as a generic unavailable and never retried.
+          const failure=rpcFailure(error)
+          if(failure.kind==="refused")
+            return reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-registration-refused",
+              code:failure.code,reason:failure.message.slice(0,200)})})
+          if(Date.now()>=deadline||!isRpcUnavailable(error))throw error
           await new Promise(resolve=>setTimeout(resolve,250))
         }
       }
@@ -304,28 +317,36 @@ export const main: Plugin.MainSetup = async ctx => {
       Schema.decodeUnknownSync(PlannerProjectInput)(i)
       requireThat(ctx.windows.get(c.window),"FORBIDDEN")
       requireThat(path.isAbsolute(i.directory),"INVALID_INPUT")
-      const status=closedObject(await projectRpc("projectStatus",i.directory),
-        ["kind","registered","directory","projectId"])
-      requireThat(status.kind==="project-status"&&typeof status.registered==="boolean"&&
-        typeof status.directory==="string"&&path.isAbsolute(status.directory)&&
-        (status.registered?typeof status.projectId==="string":status.projectId===null),"UNAVAILABLE")
-      if(status.registered===true)
-        return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:true,initialized:false,
-          directory:status.directory,projectId:status.projectId})})
-      // E2: an unregistered project is silently retained only when its CANONICAL directory —
-      // the one registration would actually cover, not merely the one opened — is empty. A
-      // non-empty canonical directory (a cloned repository, a populated folder) is never
-      // initialized without the explicit offer; an unreadable canonical directory stays an
-      // honest refusal, never a silent init.
-      let empty=false
-      try{empty=(await fs.readdir(status.directory)).length===0}catch{throw new Fault("UNAVAILABLE")}
-      if(!empty)return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:false,
-        initialized:false,directory:status.directory})})
-      const init=closedObject(await projectRpc("projectInit",status.directory),["kind","projectId","directory"])
-      requireThat(init.kind==="project-registered"&&typeof init.projectId==="string"&&init.projectId.length>0&&
-        typeof init.directory==="string"&&path.isAbsolute(init.directory),"UNAVAILABLE")
-      return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:true,initialized:true,
-        directory:init.directory,projectId:init.projectId})})
+      try{
+        const status=closedObject(await projectRpc("projectStatus",i.directory),
+          ["kind","registered","directory","projectId"])
+        requireThat(status.kind==="project-status"&&typeof status.registered==="boolean"&&
+          typeof status.directory==="string"&&path.isAbsolute(status.directory)&&
+          (status.registered?typeof status.projectId==="string":status.projectId===null),"UNAVAILABLE")
+        if(status.registered===true)
+          return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:true,initialized:false,
+            directory:status.directory,projectId:status.projectId})})
+        // E2: an unregistered project is silently retained only when its CANONICAL directory —
+        // the one registration would actually cover, not merely the one opened — is empty. A
+        // non-empty canonical directory (a cloned repository, a populated folder) is never
+        // initialized without the explicit offer; an unreadable canonical directory stays an
+        // honest refusal, never a silent init.
+        let empty=false
+        try{empty=(await fs.readdir(status.directory)).length===0}catch{throw new Fault("UNAVAILABLE")}
+        if(!empty)return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:false,
+          initialized:false,directory:status.directory})})
+        const init=closedObject(await projectRpc("projectInit",status.directory),["kind","projectId","directory"])
+        requireThat(init.kind==="project-registered"&&typeof init.projectId==="string"&&init.projectId.length>0&&
+          typeof init.directory==="string"&&path.isAbsolute(init.directory),"UNAVAILABLE")
+        return reply("OK",{pageJSON:JSON.stringify({kind:"project-open",registered:true,initialized:true,
+          directory:init.directory,projectId:init.projectId})})
+      }catch(error){
+        // E-g-7a: the service's settled refusal answers with its machine code and reason.
+        if(error instanceof PlannerProjectRefusal)
+          return reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-registration-refused",
+            code:error.code,reason:error.message.slice(0,200)})})
+        throw error
+      }
     }),
     projectRegister:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(PlannerProjectInput)(i)
@@ -334,11 +355,19 @@ export const main: Plugin.MainSetup = async ctx => {
       // The explicit consent of the registration offer: the human act that retains the
       // project. The service still resolves the canonical directory independently, so the
       // consent covers exactly the project this directory belongs to.
-      const init=closedObject(await projectRpc("projectInit",i.directory),["kind","projectId","directory"])
-      requireThat(init.kind==="project-registered"&&typeof init.projectId==="string"&&init.projectId.length>0&&
-        typeof init.directory==="string"&&path.isAbsolute(init.directory),"UNAVAILABLE")
-      return reply("OK",{pageJSON:JSON.stringify({kind:"project-registered",projectId:init.projectId,
-        directory:init.directory})})
+      try{
+        const init=closedObject(await projectRpc("projectInit",i.directory),["kind","projectId","directory"])
+        requireThat(init.kind==="project-registered"&&typeof init.projectId==="string"&&init.projectId.length>0&&
+          typeof init.directory==="string"&&path.isAbsolute(init.directory),"UNAVAILABLE")
+        return reply("OK",{pageJSON:JSON.stringify({kind:"project-registered",projectId:init.projectId,
+          directory:init.directory})})
+      }catch(error){
+        // E-g-7a: the service's settled refusal answers with its machine code and reason.
+        if(error instanceof PlannerProjectRefusal)
+          return reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-registration-refused",
+            code:error.code,reason:error.message.slice(0,200)})})
+        throw error
+      }
     }),
     /** E-g-7 Layer B: one chat's persistent registration status, read by the interface's
      * choice surfaces. Main-local bookkeeping of the watch's, the explicit retry's and the
@@ -358,7 +387,7 @@ export const main: Plugin.MainSetup = async ctx => {
           state:redeemedSessions.has(i.session.id)?"unknown":"unknown-missed"})})
       const state= outcome.kind==="ok"?"planner"
         : outcome.kind==="unavailable"?"unavailable"
-        : outcome.kind==="race-exhausted"||!outcome.message.includes("проект не зарегистрирован")?"error-unresolved"
+        : outcome.kind==="race-exhausted"||outcome.code!=="PROJECT_UNREGISTERED"?"error-unresolved"
         : "unregistered"
       return reply("OK",{pageJSON:JSON.stringify({kind:"planner-session-status",state,
         reason:outcome.kind==="refused"?outcome.message.slice(0,200):undefined})})
@@ -377,10 +406,10 @@ export const main: Plugin.MainSetup = async ctx => {
       try{real=await fs.realpath(i.session.directory)}catch{/* the service resolves canonically anyway */}
       const outcome=await redeemWithRaceWindow(serve,{id:i.session.id,directory:real},i.session.directory)
       recordRedemptionOutcome(i.session.id,
-        outcome.kind==="refused"?{kind:"refused",message:outcome.message}:outcome)
+        outcome.kind==="refused"?{kind:"refused",code:outcome.code,message:outcome.message}:outcome)
       if(outcome.kind==="ok")redeemedSessions.set(i.session.id,Date.now())
       const state= outcome.kind==="ok"?"planner"
-        : outcome.kind==="refused"&&outcome.message.includes("проект не зарегистрирован")?"unregistered"
+        : outcome.kind==="refused"&&outcome.code==="PROJECT_UNREGISTERED"?"unregistered"
         : "error-unresolved"
       return reply("OK",{pageJSON:JSON.stringify({kind:"planner-redeem-retry",state,
         reason:outcome.kind==="refused"?outcome.message.slice(0,200):undefined})})
@@ -398,20 +427,6 @@ export const main: Plugin.MainSetup = async ctx => {
    * visibility race can never settle as a permanent refusal. Other refusals are logged once:
    * the honest fallbacks — the offer paths and the E5 command — remain. */
   const redeemedSessions=new Map<string,number>()
-  const redeemRpc=async(serve:{url:string;password:string},session:{id:string;directory:string},
-    locationDirectory:string):Promise<void>=>{
-    const deadline=Date.now()+30000
-    for(;;){
-      try{
-        await ctx.client.rpc(PlannerRegistration).redeem({serve,session},
-          {location:{directory:locationDirectory},signal:AbortSignal.timeout(30000)})
-        return
-      }catch(error){
-        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))throw error
-        await new Promise(resolve=>setTimeout(resolve,250))
-      }
-    }
-  }
   /** E-g-7 race window (owner directive 2026-12-17: a redemption refused by the session's
    * not-yet-visible race must never settle a chat as ordinary). session.created can reach
    * this boundary before the serve exposes the session to the service's re-read — measured
@@ -419,25 +434,44 @@ export const main: Plugin.MainSetup = async ctx => {
    * Identical attempts spaced by the retry delay until the window closes; a session that
    * exhausts the window is reported to the caller as race-exhausted (and never left marked
    * handled). The window and delay accept explicit positive overrides for bounded
-   * deployments and tests. */
+   * deployments and tests.
+   * E-g-7a (measured live 2026-12-19): the refusal semantics are structural. The serve
+   * fails the redeem RPC with the declared REFUSED error, so the rejection arrives as
+   * {type:"REFUSED",data:{code,...}} — the race window keys on code==="SESSION_UNCONFIRMED"
+   * and every classification on the code, never on message text (which the 2.4.2 host
+   * swallows into an opaque "RPC call failed"). The first-request transport race keeps its
+   * own bounded budget on the host's structural rpc.unavailable signal. */
   const positiveIntOr=(value:string|undefined,fallback:number)=>{
     const parsed=Number.parseInt(value??"",10)
     return Number.isFinite(parsed)&&parsed>0?parsed:fallback
   }
   const sessionRaceWindowMillis=positiveIntOr(process.env.WRITHELM_REDEMPTION_RACE_WINDOW,10000)
   const sessionRaceRetryDelayMillis=positiveIntOr(process.env.WRITHELM_REDEMPTION_RACE_DELAY,1500)
-  const redeemWithRaceWindow=async(serve:{url:string;password:string},session:{id:string;directory:string},
-    locationDirectory:string):Promise<{kind:"ok"}|{kind:"race-exhausted"}|{kind:"refused",message:string}>=>{
-    const deadline=Date.now()+sessionRaceWindowMillis
+  const redeemWithRaceWindow=async(serve:{url:string;password:string},session:{id:string,directory:string},
+    locationDirectory:string):Promise<{kind:"ok"}|{kind:"race-exhausted"}|{kind:"refused",code:RefusalCode,message:string}>=>{
+    const raceDeadline=Date.now()+sessionRaceWindowMillis
+    const transportDeadline=Date.now()+30000
     for(;;){
       try{
-        await redeemRpc(serve,session,locationDirectory)
+        await ctx.client.rpc(PlannerRegistration).redeem({serve,session},
+          {location:{directory:locationDirectory},signal:AbortSignal.timeout(30000)})
         return {kind:"ok"}
       }catch(error){
-        const message=String((error as {message?:unknown})?.message??error)
-        if(!message.includes("сессия не подтверждена на вашем serve"))return {kind:"refused",message}
-        if(Date.now()>=deadline)return {kind:"race-exhausted"}
-        await new Promise(resolve=>setTimeout(resolve,sessionRaceRetryDelayMillis))
+        const failure=rpcFailure(error)
+        if(failure.kind==="refused"&&failure.code==="SESSION_UNCONFIRMED"){
+          if(Date.now()>=raceDeadline)return {kind:"race-exhausted"}
+          await new Promise(resolve=>setTimeout(resolve,sessionRaceRetryDelayMillis))
+          continue
+        }
+        if(failure.kind==="refused")return {kind:"refused",code:failure.code,message:failure.message}
+        if(failure.kind==="system"&&failure.type==="rpc.unavailable"&&Date.now()<transportDeadline){
+          await new Promise(resolve=>setTimeout(resolve,250))
+          continue
+        }
+        // An undeclared host failure or a persistently unreachable serve is an honest
+        // refused outcome — never a silent ordinary chat, never an unbounded wait.
+        return {kind:"refused",code:"SERVICE_UNAVAILABLE",
+          message:failure.message.length>0?failure.message:"сервис Writhelm недоступен"}
       }
     }
   }
@@ -445,7 +479,7 @@ export const main: Plugin.MainSetup = async ctx => {
    * by the interface's persistent status surface. Bounded like the handled-sessions map; a
    * restarted process starts it empty, and a session with no outcome that is not mid-attempt
    * reports as never-attempted rather than silently ordinary. */
-  type RedemptionOutcome={kind:"ok"}|{kind:"race-exhausted"}|{kind:"refused",message:string}|{kind:"unavailable"}
+  type RedemptionOutcome={kind:"ok"}|{kind:"race-exhausted"}|{kind:"refused",code:RefusalCode,message:string}|{kind:"unavailable"}
   const redemptionOutcomes=new Map<string,RedemptionOutcome>()
   const recordRedemptionOutcome=(sessionID:string,outcome:RedemptionOutcome)=>{
     redemptionOutcomes.set(sessionID,outcome)
@@ -492,7 +526,7 @@ export const main: Plugin.MainSetup = async ctx => {
           try{real=await fs.realpath(directory)}catch{/* the service resolves canonically anyway */}
           const outcome=await redeemWithRaceWindow(serve,{id:sessionID,directory:real},directory)
           recordRedemptionOutcome(sessionID,
-            outcome.kind==="refused"?{kind:"refused",message:outcome.message}:outcome)
+            outcome.kind==="refused"?{kind:"refused",code:outcome.code,message:outcome.message}:outcome)
           if(outcome.kind==="race-exhausted"){
             // E-g-7: a visibility race must never settle as a permanent refusal. The session
             // leaves the handled map, so a durable redelivery or the interface's retry
@@ -503,14 +537,18 @@ export const main: Plugin.MainSetup = async ctx => {
           }else if(outcome.kind==="refused"){
             // An unregistered project is the ordinary answer for chats outside Writhelm, not a
             // fault; everything else is a real failure this installation should show.
-            const ordinary=outcome.message.includes("проект не зарегистрирован")
+            const ordinary=outcome.code==="PROJECT_UNREGISTERED"
             note(ordinary?"debug":"warn","planner session redemption refused",
-              {session:sessionID,error:outcome.message.slice(0,200)})
+              {session:sessionID,code:outcome.code,error:outcome.message.slice(0,200)})
           }
         }catch(error){
-          const message=String((error as {message?:unknown})?.message??error)
-          recordRedemptionOutcome(sessionID,{kind:"refused",message})
-          note("warn","planner session redemption refused",{session:sessionID,error:message.slice(0,200)})
+          // E-g-7a: a throw past redeemWithRaceWindow is an unexpected host-level failure —
+          // read structurally what the rejection carries, never by text.
+          const failure=rpcFailure(error)
+          recordRedemptionOutcome(sessionID,{kind:"refused",code:"SERVICE_UNAVAILABLE",
+            message:failure.message.length>0?failure.message:"сервис Writhelm недоступен"})
+          note("warn","planner session redemption refused",
+            {session:sessionID,code:"SERVICE_UNAVAILABLE",error:failure.message.slice(0,200)})
         }
       }
     }catch(error){
@@ -796,7 +834,7 @@ export const main: Plugin.MainSetup = async ctx => {
         requireThat(value.causeClass===undefined||typeof value.causeClass==="string","UNAVAILABLE")
         return {state:value.state as string,causeClass:typeof value.causeClass==="string"?value.causeClass:undefined}
       }catch(error){
-        if(Date.now()>=deadline||!String((error as {message?:unknown})?.message??"").includes("RPC is unavailable"))
+        if(Date.now()>=deadline||!isRpcUnavailable(error))
           return {state:"unknown",causeClass:"channel-unavailable"}
         await new Promise(resolve=>setTimeout(resolve,250))
       }

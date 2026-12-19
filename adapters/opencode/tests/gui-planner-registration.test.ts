@@ -577,7 +577,7 @@ test("the session watch retries a visibility-race refusal and redeems inside its
     race:{window:4000,delay:100},
     redeem:sessionID=>{
       refusals++
-      return refusals<3?Promise.reject(Error("сессия не подтверждена на вашем serve")):{kind:"planner-registered"}
+      return refusals<3?Promise.reject({type:"REFUSED",message:"Регистрация не выполнена: сессия не подтверждена на вашем serve",data:{code:"SESSION_UNCONFIRMED",message:"Регистрация не выполнена: сессия не подтверждена на вашем serve"}}):{kind:"planner-registered"}
     }})
   try{
     probe.pushEvent({type:"session.created",created:Date.now(),
@@ -596,7 +596,7 @@ test("a session that exhausts the race window is unmarked: a durable redelivery 
   const area=await fs.mkdtemp(path.join(base,"registration-session-race-exhaust-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     race:{window:400,delay:80},
-    redeem:()=>Promise.reject(Error("сессия не подтверждена на вашем serve"))})
+    redeem:()=>Promise.reject({type:"REFUSED",message:"Регистрация не выполнена: сессия не подтверждена на вашем serve",data:{code:"SESSION_UNCONFIRMED",message:"Регистрация не выполнена: сессия не подтверждена на вашем serve"}})})
   try{
     probe.pushEvent({type:"session.created",created:Date.now(),
       data:{sessionID:"ses_race_exhaust",location:{directory:"/synthetic/race/project"}}})
@@ -613,12 +613,41 @@ test("a session that exhausts the race window is unmarked: a durable redelivery 
       "the unmarked session is attempted again on redelivery")
   }finally{await probe.close()}
 })
+test("an undeclared host failure never rides the race window and settles honestly (live 2026-12-19 gap)",async()=>{
+  // The exact live-stand failure shape: the 2.4.2 host answers a thrown (undeclared)
+  // handler failure as {type:"rpc.internal",message:"RPC call failed"} — no refusal text,
+  // no code. E-g-7a must treat it as an honest refused outcome (never a silent ordinary
+  // chat) and must never mistake it for the visibility race.
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-undeclared-gap-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
+    race:{window:4000,delay:100},
+    redeem:()=>Promise.reject({type:"rpc.internal",message:"RPC call failed"})})
+  try{
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_undeclared_gap",location:{directory:"/synthetic/gap/project"}}})
+    await settle(()=>probe.rpcCalls.filter(call=>call.method==="redeem").length>=1,2000,
+      "the undeclared failure surfaces")
+    await grace(400)
+    assert.equal(probe.rpcCalls.filter(call=>call.method==="redeem").length,1,
+      "an undeclared host failure is never retried as a visibility race")
+    const status=await probe.registration.sessionStatus(
+      probe.wire({session:{id:"ses_undeclared_gap",directory:"/synthetic/gap/project"}}),probe.caller)
+    assert.equal(status.ok,true)
+    const view=JSON.parse(status.pageJSON)
+    assert.equal(view.kind,"planner-session-status")
+    assert.equal(view.state,"error-unresolved",
+      "the host-level failure settles as an unresolved red choice, never an ordinary chat")
+    assert.ok(probe.notes.some(note=>note.message==="planner session redemption refused"&&note.level==="warn"),
+      "the failure is logged once as a real failure")
+  }finally{await probe.close()}
+})
 test("an unregistered project stays the ordinary single refusal, never retried",async()=>{
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
   const area=await fs.mkdtemp(path.join(base,"registration-session-ordinary-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     race:{window:4000,delay:100},
-    redeem:()=>Promise.reject(Error("проект не зарегистрирован"))})
+    redeem:()=>Promise.reject({type:"REFUSED",message:"Регистрация не выполнена: проект не зарегистрирован",data:{code:"PROJECT_UNREGISTERED",message:"Регистрация не выполнена: проект не зарегистрирован"}})})
   try{
     probe.pushEvent({type:"session.created",created:Date.now(),
       data:{sessionID:"ses_ordinary_refusal",location:{directory:"/synthetic/ordinary/project"}}})
@@ -683,8 +712,8 @@ test("the session status ledger answers the chat's settled redemption state",asy
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     race:{window:400,delay:80},
     redeem:sessionID=>{
-      if(sessionID==="ses_status_unregistered")return Promise.reject(Error("проект не зарегистрирован"))
-      if(sessionID==="ses_status_race")return Promise.reject(Error("сессия не подтверждена на вашем serve"))
+      if(sessionID==="ses_status_unregistered")return Promise.reject({type:"REFUSED",message:"Регистрация не выполнена: проект не зарегистрирован",data:{code:"PROJECT_UNREGISTERED",message:"Регистрация не выполнена: проект не зарегистрирован"}})
+      if(sessionID==="ses_status_race")return Promise.reject({type:"REFUSED",message:"Регистрация не выполнена: сессия не подтверждена на вашем serve",data:{code:"SESSION_UNCONFIRMED",message:"Регистрация не выполнена: сессия не подтверждена на вашем serve"}})
       return {kind:"planner-registered"}
     }})
   try{
@@ -755,7 +784,7 @@ test("the explicit redeem retry re-drives the redemption and settles the ledger"
   const area=await fs.mkdtemp(path.join(base,"registration-session-retry-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     redeem:sessionID=>sessionID==="ses_retry_refused"?
-      Promise.reject(Error("проект не зарегистрирован")):{kind:"planner-registered"}})
+      Promise.reject({type:"REFUSED",message:"Регистрация не выполнена: проект не зарегистрирован",data:{code:"PROJECT_UNREGISTERED",message:"Регистрация не выполнена: проект не зарегистрирован"}}):{kind:"planner-registered"}})
   try{
     const refused=await probe.registration.redeemRetry(
       probe.wire({session:{id:"ses_retry_refused",directory:"/synthetic/status/project"}}),probe.caller)

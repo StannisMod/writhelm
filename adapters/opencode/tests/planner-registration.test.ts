@@ -8,11 +8,12 @@ import * as fs from "node:fs/promises"
 import path from "node:path"
 import * as http from "node:http"
 import { randomBytes } from "node:crypto"
+import { Effect, Exit } from "effect"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { plannerRegistrationInput, registerPlannerSession, plannerProjectInput, projectStatusPlanner, projectInitPlanner,
   redeemPlannerSession, beginSessionRedemption, markSessionRedemptionStarted, settleSessionRedemption,
   awaitSessionRedemption, clearSessionRedemptions, serviceHealthSnapshot, resetServiceHealth,
-  probeServiceHealth } from "../src/planner-registration-server.js"
+  probeServiceHealth, registerPlannerRegistrationRpc } from "../src/planner-registration-server.js"
 
 const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
 
@@ -636,5 +637,62 @@ test("planner service health snapshot answers the deployment's settled state hon
     assert.deepEqual(await serviceHealthSnapshot(empty.root,empty.serveDirectory),
       {kind:"service-health",state:"unknown",causeClass:"channel-unavailable"})
     assert.equal(seen.length,2,"the settled snapshot itself never re-probed the service")
+  }finally{server.close()}
+})
+
+test("the registration RPC handlers fail with the declared structural REFUSED error, never a thrown text",async()=>{
+  // E-g-7a (live 2026-12-19): the 2.4.2 host answers a thrown handler failure as an opaque
+  // {type:"rpc.internal",message:"RPC call failed"} — every text-matching caller branch was
+  // dead. The handlers must fail their effect with the host error factory's REFUSED object
+  // carrying the machine code; this test drives the real handler wiring with the same
+  // factory shape the host supplies.
+  let fixture0:Awaited<ReturnType<typeof prepare>>|undefined
+  let answerRefused=true
+  const {server,origin}=await startService(()=>answerRefused?{status:400,body:{
+    formatVersion:1,kind:"error",code:"SESSION_UNCONFIRMED"}}:{status:200,body:{
+    formatVersion:1,kind:"planner-registered",sessionID:"ses_handler_unit",
+    projectId:"00000000-0000-4000-a000-000000000004",directory:fixture0!.serveDirectory}})
+  fixture0=await prepare("handler-structural",origin)
+  const fixture=fixture0
+  try{
+    const previousPrimary=process.env.WRITHELM_PRIMARY_ROOT
+    const previousWorker=process.env.WRITHELM_WORKER_ROOT
+    process.env.WRITHELM_PRIMARY_ROOT=fixture.root
+    delete process.env.WRITHELM_WORKER_ROOT
+    let captured:Record<string,(input:unknown,context:unknown)=>Effect.Effect<unknown,unknown>>|undefined
+    const stubContext={
+      location:{directory:fixture.serveDirectory},
+      rpc:{register:(_definition:unknown,handlers:Record<string,(input:unknown,context:unknown)=>Effect.Effect<unknown,unknown>>)=>{
+        captured=handlers
+        return Effect.void
+      }},
+    } as unknown as Parameters<typeof registerPlannerRegistrationRpc>[0]
+    const registration=registerPlannerRegistrationRpc(stubContext)
+    await Effect.runPromise(Effect.scoped(registration))
+    assert.ok(captured,"the RPC handlers were registered")
+    const hostError=(type:string,message:string,data:unknown)=>({type,message,data})
+    const context={error:hostError}
+    // The refusal arrives as the declared structural failure value, not a thrown Error:
+    // flip turns the effect's failure into this test's value.
+    const refusal=await Effect.runPromise(Effect.flip(Effect.scoped(captured.redeem(
+      call(origin,"pw-123","ses_handler_unit",fixture.serveDirectory),context)))) as {type?:unknown;message?:unknown;data?:{code?:unknown;message?:unknown}}
+    assert.equal(refusal.type,"REFUSED")
+    assert.match(String(refusal.message),/Регистрация не выполнена/)
+    assert.match(String(refusal.message),/сессия не подтверждена/)
+    assert.equal(refusal.data?.code,"SESSION_UNCONFIRMED",
+      "the machine code crosses the RPC boundary structurally")
+    assert.ok(!String(refusal.message).includes("pw-123"),"the structural refusal never carries credentials")
+    // The success path stays a settled value, never an error: the same service now answers
+    // the closed success body, and the handler effect settles with the binding.
+    answerRefused=false
+    resetServiceHealth()
+    const okRegistration=registerPlannerRegistrationRpc(stubContext)
+    await Effect.runPromise(Effect.scoped(okRegistration))
+    const settled=await Effect.runPromiseExit(Effect.scoped(captured.redeem(
+      call(origin,"pw-123","ses_handler_unit",fixture.serveDirectory),context)))
+    assert.ok(Exit.isSuccess(settled),"a settled redemption succeeds the handler effect")
+    process.env.WRITHELM_PRIMARY_ROOT=previousPrimary
+    if(previousWorker===undefined)delete process.env.WRITHELM_WORKER_ROOT
+    else process.env.WRITHELM_WORKER_ROOT=previousWorker
   }finally{server.close()}
 })

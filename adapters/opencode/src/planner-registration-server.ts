@@ -8,7 +8,7 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { closedObject } from "./native-runtime-client.js"
 import { exactJSON } from "./strict-json.js"
 import { registeredSessionBinding } from "./registered-sessions.js"
-import { PlannerRegistration } from "./planner-registration.js"
+import { PlannerRegistration, type RefusalCode } from "./planner-registration.js"
 
 /** Server-side handler of the human-interface planner registration RPC
  * (H1-PLANNER-REGISTRATION-001, owner-approved design 2026-12-14). It loads on every
@@ -107,7 +107,7 @@ const requireServiceHealthy=(channel:{serviceOrigin:string;enrollmentProof:strin
   const state=serviceHealthStates.get(channel.serviceOrigin)
   if(state!==undefined&&state.unhealthy){
     ensureProbeCycle(channel)
-    throw refused("сервис Writhelm недоступен")
+    throw refused("SERVICE_UNAVAILABLE","сервис Writhelm недоступен")
   }
 }
 /** One readiness probe on the service's own enrollment route — the same proof-gated check
@@ -151,8 +151,12 @@ export function resetServiceHealth():void{
   cachedTimings=undefined
 }
 
-/** Honest user-facing refusal; the message never carries credential material. */
-class PlannerRegistrationRefusal extends Error {}
+/** Honest user-facing refusal; the message never carries credential material. The code is
+ * the machine truth that crosses the host RPC boundary structurally (the declared REFUSED
+ * error carries it in data); the message stays for humans and logs. */
+class PlannerRegistrationRefusal extends Error {
+  constructor(readonly code:RefusalCode,message:string){super(message)}
+}
 
 export interface PlannerRegistrationCall {
   readonly serve:{readonly url:string;readonly password:string}
@@ -168,13 +172,13 @@ export interface PlannerProjectInitResult {
   readonly kind:"project-registered";readonly projectId:string;readonly directory:string
 }
 
-const refused=(detail:string)=>new PlannerRegistrationRefusal(`Регистрация не выполнена: ${detail}`)
+const refused=(code:RefusalCode,detail:string)=>new PlannerRegistrationRefusal(code,`Регистрация не выполнена: ${detail}`)
 
 /** Bounded shape validation of the RPC input. The service re-validates everything
  * independently (loopback, session existence, primary mode, directory match) before any
  * binding is written; this is only the first honest refusal layer. */
 export function plannerRegistrationInput(input:unknown):PlannerRegistrationCall {
-  const invalid=()=>refused("некорректный запрос")
+  const invalid=()=>refused("INVALID_INPUT","некорректный запрос")
   if(typeof input!=="object"||input===null)throw invalid()
   const source=input as {serve?:unknown;session?:unknown}
   if(typeof source.serve!=="object"||source.serve===null||typeof source.session!=="object"||source.session===null)throw invalid()
@@ -191,7 +195,7 @@ export function plannerRegistrationInput(input:unknown):PlannerRegistrationCall 
  * directory, nothing else. The service independently re-validates and canonically resolves
  * it before anything is retained. */
 export function plannerProjectInput(input:unknown):{directory:string} {
-  const invalid=()=>refused("некорректный запрос")
+  const invalid=()=>refused("INVALID_INPUT","некорректный запрос")
   if(typeof input!=="object"||input===null)throw invalid()
   const source=input as {directory?:unknown}
   if(typeof source.directory!=="string"||!path.isAbsolute(source.directory)||
@@ -208,11 +212,11 @@ const serviceMessage=(status:number,body:string):Error=>{
     if(typeof parsed==="object"&&parsed!==null&&typeof (parsed as {code?:unknown}).code==="string")
       code=(parsed as {code:string}).code
   }catch{/* transport-level bodies carry no registration code */}
-  if(code==="SESSION_UNCONFIRMED")return refused("сессия не подтверждена на вашем serve")
-  if(code==="UNSUPPORTED")return refused("версия вашего serve не поддерживается")
-  if(code==="INVALID_INPUT")return refused("сессия не подходит для регистрации планировщика")
-  if(status===403||code==="FORBIDDEN")return refused("канал регистрации отвергнут сервисом")
-  return refused("сервис Writhelm недоступен")
+  if(code==="SESSION_UNCONFIRMED")return refused("SESSION_UNCONFIRMED","сессия не подтверждена на вашем serve")
+  if(code==="UNSUPPORTED")return refused("UNSUPPORTED","версия вашего serve не поддерживается")
+  if(code==="INVALID_INPUT")return refused("INVALID_INPUT","сессия не подходит для регистрации планировщика")
+  if(status===403||code==="FORBIDDEN")return refused("FORBIDDEN","канал регистрации отвергнут сервисом")
+  return refused("SERVICE_UNAVAILABLE","сервис Writhelm недоступен")
 }
 
 /** The project-surface counterpart of serviceMessage: the directory, not a session, is the
@@ -224,10 +228,10 @@ const projectServiceMessage=(status:number,body:string):Error=>{
     if(typeof parsed==="object"&&parsed!==null&&typeof (parsed as {code?:unknown}).code==="string")
       code=(parsed as {code:string}).code
   }catch{/* transport-level bodies carry no registration code */}
-  if(code==="INVALID_INPUT")return refused("каталог не подходит для регистрации проекта")
-  if(code==="UNAVAILABLE")return refused("сервис Writhelm недоступен")
-  if(status===403||code==="FORBIDDEN")return refused("канал регистрации отвергнут сервисом")
-  return refused("сервис Writhelm недоступен")
+  if(code==="INVALID_INPUT")return refused("INVALID_INPUT","каталог не подходит для регистрации проекта")
+  if(code==="UNAVAILABLE")return refused("SERVICE_UNAVAILABLE","сервис Writhelm недоступен")
+  if(status===403||code==="FORBIDDEN")return refused("FORBIDDEN","канал регистрации отвергнут сервисом")
+  return refused("SERVICE_UNAVAILABLE","сервис Writhelm недоступен")
 }
 
 /** The trusted service channel of this deployment: the bootstrap custody under the primary
@@ -235,19 +239,19 @@ const projectServiceMessage=(status:number,body:string):Error=>{
  * process except as the register-channel header. */
 const serviceChannel=async(root:string,serveDirectory:string)=>{
   let workRoot:string
-  try{workRoot=await fs.realpath(serveDirectory)}catch{throw refused("каталог serve недоступен")}
+  try{workRoot=await fs.realpath(serveDirectory)}catch{throw refused("SERVICE_UNAVAILABLE","каталог serve недоступен")}
   const bootstrap=new LinuxNativeCustody(path.join(root,"bootstrap"),[workRoot])
   let raw:string|undefined
   try{await bootstrap.initialize();raw=await bootstrap.read("automatic-bootstrap","current")}
-  catch{throw refused("сервисный bootstrap недоступен")}
-  if(raw===undefined)throw refused("сервисный bootstrap недоступен")
+  catch{throw refused("SERVICE_UNAVAILABLE","сервисный bootstrap недоступен")}
+  if(raw===undefined)throw refused("SERVICE_UNAVAILABLE","сервисный bootstrap недоступен")
   let cfg:Record<string,any>
   try{
-    cfg=closedObject(exactJSON(raw,()=>{throw refused("канал сервиса недоступен")}),bootstrapKeys)
+    cfg=closedObject(exactJSON(raw,()=>{throw refused("SERVICE_UNAVAILABLE","канал сервиса недоступен")}),bootstrapKeys)
     if(typeof cfg.serviceOrigin!=="string"||!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(cfg.serviceOrigin)||
       typeof cfg.enrollmentProof!=="string"||!/^[A-Za-z0-9_-]{43}$/.test(cfg.enrollmentProof))
-      throw refused("канал сервиса недоступен")
-  }catch(error){if(error instanceof PlannerRegistrationRefusal)throw error;throw refused("канал сервиса недоступен")}
+      throw refused("SERVICE_UNAVAILABLE","канал сервиса недоступен")
+  }catch(error){if(error instanceof PlannerRegistrationRefusal)throw error;throw refused("SERVICE_UNAVAILABLE","канал сервиса недоступен")}
   return {serviceOrigin:cfg.serviceOrigin as string,enrollmentProof:cfg.enrollmentProof as string}
 }
 
@@ -269,7 +273,7 @@ const servicePost=async(channel:{serviceOrigin:string;enrollmentProof:string},ro
       await new Promise(resolve=>setTimeout(resolve,Math.min(250*2**attempt,2000)))
       response=await post();text=await response.text()
     }
-    if(text.length>65536)throw refused("сервис Writhelm недоступен")
+    if(text.length>65536)throw refused("SERVICE_UNAVAILABLE","сервис Writhelm недоступен")
     // E-g-2: a completed exchange — even a business refusal — proves the process answers, so
     // the state heals; only a 5xx marks the service itself sick for the fail-fast gate.
     if(response.status>=500)markServiceFailure(channel,"http-500")
@@ -278,7 +282,7 @@ const servicePost=async(channel:{serviceOrigin:string;enrollmentProof:string},ro
   }catch(error){
     if(error instanceof PlannerRegistrationRefusal)throw error
     markServiceFailure(channel,(error as {name?:string})?.name==="AbortError"?"timeout":"connection-refused")
-    throw refused("сервис Writhelm недоступен")
+    throw refused("SERVICE_UNAVAILABLE","сервис Writhelm недоступен")
   }finally{clearTimeout(timer)}
 }
 
@@ -298,11 +302,11 @@ export async function registerPlannerSession(root:string,serveDirectory:string,i
   // fields. Accepting exactly that shape (and nothing else) keeps the parse honest against
   // both malformed bodies and reply-shape drift.
   try{reply=closedObject(JSON.parse(response.text),["formatVersion","kind","sessionID","projectId","directory"])}
-  catch{throw refused("некорректный ответ сервиса")}
+  catch{throw refused("BAD_REPLY","некорректный ответ сервиса")}
   if(reply.formatVersion!==1||reply.kind!=="planner-registered"||
     reply.sessionID!==call.session.id||
     typeof reply.projectId!=="string"||typeof reply.directory!=="string"||reply.directory!==call.session.directory)
-    throw refused("некорректный ответ сервиса")
+    throw refused("BAD_REPLY","некорректный ответ сервиса")
   return {kind:"planner-registered",sessionID:reply.sessionID,projectId:reply.projectId,directory:reply.directory}
 }
 
@@ -318,11 +322,11 @@ export async function projectStatusPlanner(root:string,serveDirectory:string,inp
   if(response.status!==200)throw projectServiceMessage(response.status,response.text)
   let value:Record<string,any>
   try{value=closedObject(JSON.parse(response.text),["formatVersion","kind","registered","directory","projectId"])}
-  catch{throw refused("некорректный ответ сервиса")}
+  catch{throw refused("BAD_REPLY","некорректный ответ сервиса")}
   if(value.formatVersion!==1||value.kind!=="project-status"||typeof value.registered!=="boolean"||
     typeof value.directory!=="string"||!path.isAbsolute(value.directory)||
     (value.registered?typeof value.projectId!=="string":value.projectId!==null))
-    throw refused("некорректный ответ сервиса")
+    throw refused("BAD_REPLY","некорректный ответ сервиса")
   return {kind:"project-status",registered:value.registered,directory:value.directory,projectId:value.projectId}
 }
 
@@ -335,7 +339,7 @@ const redeemServiceMessage=(status:number,body:string):Error=>{
     if(typeof parsed==="object"&&parsed!==null&&typeof (parsed as {code?:unknown}).code==="string")
       code=(parsed as {code:string}).code
   }catch{/* transport-level bodies carry no registration code */}
-  if(code==="PROJECT_UNREGISTERED")return refused("проект не зарегистрирован")
+  if(code==="PROJECT_UNREGISTERED")return refused("PROJECT_UNREGISTERED","проект не зарегистрирован")
   return serviceMessage(status,body)
 }
 
@@ -353,11 +357,11 @@ export async function redeemPlannerSession(root:string,serveDirectory:string,inp
   if(response.status!==200)throw redeemServiceMessage(response.status,response.text)
   let reply:Record<string,any>
   try{reply=closedObject(JSON.parse(response.text),["formatVersion","kind","sessionID","projectId","directory"])}
-  catch{throw refused("некорректный ответ сервиса")}
+  catch{throw refused("BAD_REPLY","некорректный ответ сервиса")}
   if(reply.formatVersion!==1||reply.kind!=="planner-registered"||
     reply.sessionID!==call.session.id||
     typeof reply.projectId!=="string"||typeof reply.directory!=="string"||reply.directory!==call.session.directory)
-    throw refused("некорректный ответ сервиса")
+    throw refused("BAD_REPLY","некорректный ответ сервиса")
   return {kind:"planner-registered",sessionID:reply.sessionID,projectId:reply.projectId,directory:reply.directory}
 }
 
@@ -439,10 +443,10 @@ export async function projectInitPlanner(root:string,serveDirectory:string,input
   if(response.status!==200)throw projectServiceMessage(response.status,response.text)
   let value:Record<string,any>
   try{value=closedObject(JSON.parse(response.text),["formatVersion","kind","projectId","directory"])}
-  catch{throw refused("некорректный ответ сервиса")}
+  catch{throw refused("BAD_REPLY","некорректный ответ сервиса")}
   if(value.formatVersion!==1||value.kind!=="project-registered"||typeof value.projectId!=="string"||
     typeof value.directory!=="string"||!path.isAbsolute(value.directory))
-    throw refused("некорректный ответ сервиса")
+    throw refused("BAD_REPLY","некорректный ответ сервиса")
   return {kind:"project-registered",projectId:value.projectId,directory:value.directory}
 }
 
@@ -453,20 +457,34 @@ export async function projectInitPlanner(root:string,serveDirectory:string,input
 export function registerPlannerRegistrationRpc(ctx:Plugin.Context):Effect.Effect<unknown,never,Scope.Scope>{
   const root=process.env.WRITHELM_PRIMARY_ROOT
   if(root===undefined||!path.isAbsolute(root)||process.env.WRITHELM_WORKER_ROOT!==undefined)return Effect.void
-  const attempt=<T>(work:()=>Promise<T>)=>Effect.tryPromise({
+  // E-g-7a structural refusals (measured live 2026-12-19): a thrown refusal never crosses
+  // the host's RPC boundary intact — the 2.4.2 host answers it as an opaque
+  // {type:"rpc.internal",message:"RPC call failed"}, so the caller-side race window and the
+  // status classification were matching text that could never arrive. The declared REFUSED
+  // error is the sanctioned channel (verified end-to-end on the stand's own 2.4.2 serve):
+  // the handler fails its effect with context.error("REFUSED", message, {code,message}) and
+  // every caller branches on the machine code, never on the message.
+  type RefusalErrorFactory=(type:"REFUSED",message:string,data:{code:RefusalCode;message:string})=>unknown
+  const attempt=<T>(work:()=>Promise<T>,error:RefusalErrorFactory)=>Effect.tryPromise({
     try:work,
-    catch:(error:unknown)=>error instanceof PlannerRegistrationRefusal?error:refused("сервис Writhelm недоступен")
+    catch:(failure:unknown)=>failure instanceof PlannerRegistrationRefusal?failure:refused("SERVICE_UNAVAILABLE","сервис Writhelm недоступен")
+  }).pipe(Effect.mapError(refusal=>error("REFUSED",refusal.message,{code:refusal.code,message:refusal.message}) as never))
+  // Health declares no errors: its business states (healthy/unhealthy/unknown) are data, and
+  // an unexpected crash stays the host's honest internal-error path.
+  const attemptOpaque=<T>(work:()=>Promise<T>)=>Effect.tryPromise({
+    try:work,
+    catch:(error:unknown)=>error instanceof PlannerRegistrationRefusal?error:refused("SERVICE_UNAVAILABLE","сервис Writhelm недоступен")
   }).pipe(Effect.orDie)
   return ctx.rpc.register(PlannerRegistration,{
-    register:(input:unknown)=>attempt(()=>registerPlannerSession(root,ctx.location.directory,input)),
-    projectStatus:(input:unknown)=>attempt(()=>projectStatusPlanner(root,ctx.location.directory,input)),
-    projectInit:(input:unknown)=>attempt(()=>projectInitPlanner(root,ctx.location.directory,input)),
+    register:(input:unknown,context:{error:RefusalErrorFactory})=>attempt(()=>registerPlannerSession(root,ctx.location.directory,input),context.error),
+    projectStatus:(input:unknown,context:{error:RefusalErrorFactory})=>attempt(()=>projectStatusPlanner(root,ctx.location.directory,input),context.error),
+    projectInit:(input:unknown,context:{error:RefusalErrorFactory})=>attempt(()=>projectInitPlanner(root,ctx.location.directory,input),context.error),
     // Task E3 redemption hop. A session that already carries a binding answers from that
     // binding without any service round trip: the redeem endpoint is idempotent, so a
     // redelivered session.created (a durable stream a restarted main boundary re-reads)
     // must not turn into a reload of redemptions. The pending entry settles whatever the
     // outcome, exactly once per session.
-    redeem:(input:unknown)=>attempt(async()=>{
+    redeem:(input:unknown,context:{error:RefusalErrorFactory})=>attempt(async()=>{
       const call=plannerRegistrationInput(input)
       try{
         markSessionRedemptionStarted(call.session.id)
@@ -478,10 +496,10 @@ export function registerPlannerRegistrationRpc(ctx:Plugin.Context):Effect.Effect
         }catch{/* an unreadable binding custody falls through to the authoritative service call */}
         return await redeemPlannerSession(root,ctx.location.directory,input)
       }finally{settleSessionRedemption(call.session.id)}
-    }),
+    },context.error),
     // E-g-2: the health row the interface surfaces (the E-g-6 lifecycle section) read. One
     // read resolves this deployment's channel and answers its settled state; at most one
     // probe runs when nothing is known yet. No credential, serve or session crosses.
-    health:()=>attempt(()=>serviceHealthSnapshot(root,ctx.location.directory)),
+    health:()=>attemptOpaque(()=>serviceHealthSnapshot(root,ctx.location.directory)),
   }).pipe(Effect.catch(()=>Effect.void))
 }

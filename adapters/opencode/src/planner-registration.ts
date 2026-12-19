@@ -10,6 +10,52 @@ import { Rpc } from "@opencode/plugin/rpc"
  * that serve with the supplied credentials — the session must exist, its agent must be primary
  * and its directory must match — before any binding is written. A registration binds the chat
  * to the project's planner (per-project identity); several chats may share one planner. */
+/** E-g-7a structural refusal contract (measured live 2026-12-19): a handler that throws a
+ * refusal crosses the host's RPC boundary as an opaque system error — the desktop's own
+ * 2.4.2 serve answered every thrown refusal as {type:"rpc.internal",message:"RPC call
+ * failed"} with the text lost to the serve log only, so every text-matching retry or
+ * classification on the caller side was dead code. The host's declared-error channel is
+ * the sanctioned fix (verified end-to-end on the stand's own 2.4.2 CLI): the handler fails
+ * its effect with context.error("REFUSED", message, {code,message}) and the caller's
+ * rejection carries {type:"REFUSED",message,data:{code,message}} — machine-readable, no
+ * text matching anywhere. The refusal codes are the service's own closed code vocabulary
+ * plus the two transport-level classes this side can produce. */
+export const refusalCodes=["SESSION_UNCONFIRMED","PROJECT_UNREGISTERED","FORBIDDEN","UNSUPPORTED","INVALID_INPUT","SERVICE_UNAVAILABLE","BAD_REPLY"] as const
+export type RefusalCode=(typeof refusalCodes)[number]
+const refusalError={type:"object",additionalProperties:false,required:["code","message"],properties:{
+  code:{type:"string",enum:[...refusalCodes]},
+  message:{type:"string",maxLength:256}}} as const
+/** The structural read of a host RPC rejection, measured on the desktop 2.4.2 host: declared
+ * refusals reject {type:"REFUSED",message,data:{code,message}}; system errors reject
+ * {type:"rpc.unavailable"|"rpc.method_not_found"|"rpc.invalid_input"|"rpc.invalid_output"|
+ * "rpc.internal",message}; anything else (a transport-level network failure) keeps its own
+ * shape. Callers branch on the code and the system type — never on message text. */
+export type RpcFailure=
+  |{kind:"refused";code:RefusalCode;message:string}
+  |{kind:"system";type:string;message:string}
+  |{kind:"unknown";message:string}
+export const rpcFailure=(error:unknown):RpcFailure=>{
+  const shape:{type?:unknown;message?:unknown;data?:unknown}|null=
+    typeof error==="object"&&error!==null?error as {type?:unknown;message?:unknown;data?:unknown}:null
+  const message=(shape!==null&&typeof shape.message==="string"?shape.message:String(error??"")).slice(0,200)
+  if(shape!==null&&typeof shape.type==="string"){
+    if(shape.type==="REFUSED"){
+      const data=typeof shape.data==="object"&&shape.data!==null?shape.data as {code?:unknown;message?:unknown}:undefined
+      const code=refusalCodes.find(candidate=>data?.code===candidate)
+      const dataMessage=typeof data?.message==="string"?data.message.slice(0,200):undefined
+      return {kind:"refused",code:code??"BAD_REPLY",message:dataMessage??message}
+    }
+    return {kind:"system",type:shape.type,message}
+  }
+  return {kind:"unknown",message}
+}
+/** The host's own transport signal for "this RPC is not callable right now" — a serve that is
+ * still registering the location's plugin, or a serve that went away. Structural, so a host
+ * message wording change can never silently disable the bounded first-request retry. */
+export const isRpcUnavailable=(error:unknown):boolean=>{
+  const failure=rpcFailure(error)
+  return failure.kind==="system"&&failure.type==="rpc.unavailable"
+}
 const input={type:"object",additionalProperties:false,required:["serve","session"],properties:{
   serve:{type:"object",additionalProperties:false,required:["url","password"],properties:{
     url:{type:"string",maxLength:256},password:{type:"string",maxLength:256}}},
@@ -44,9 +90,9 @@ const healthOutput={type:"object",additionalProperties:false,required:["kind","s
   kind:{type:"string",enum:["service-health"]},state:{type:"string",enum:["healthy","unhealthy","unknown"]},
   causeClass:{type:"string",enum:["connection-refused","timeout","http-500","bad-status","channel-unavailable"]}}} as const
 export const PlannerRegistration=Rpc.define({id:"writhelm-planner-registration",methods:{
-  register:{input,output},
-  projectStatus:{input:projectInput,output:projectStatusOutput},
-  projectInit:{input:projectInput,output:projectInitOutput},
-  redeem:{input,output},
+  register:{input,output,errors:{REFUSED:refusalError}},
+  projectStatus:{input:projectInput,output:projectStatusOutput,errors:{REFUSED:refusalError}},
+  projectInit:{input:projectInput,output:projectInitOutput,errors:{REFUSED:refusalError}},
+  redeem:{input,output,errors:{REFUSED:refusalError}},
   health:{input:healthInput,output:healthOutput},
 },events:{}})
