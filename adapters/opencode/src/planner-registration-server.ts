@@ -255,6 +255,32 @@ const serviceChannel=async(root:string,serveDirectory:string)=>{
   return {serviceOrigin:cfg.serviceOrigin as string,enrollmentProof:cfg.enrollmentProof as string}
 }
 
+/** P1 (H1-PLANNER-REGISTRATION-001, owner approval 2026-12-20): a control-plane-only
+ * installation (A5, owner design decision 7) states itself through the bootstrap's
+ * never-existing native registration file — the same marker automaticSatelliteServe reads
+ * on every serve. No serve of such an installation can ever host the governed admission
+ * RPC, so a surface that requires it must settle honestly instead of retrying an RPC that
+ * cannot appear. Conservative by construction: only a valid bootstrap whose named
+ * registration file is exactly ENOENT answers true; a missing or unreadable bootstrap, a
+ * malformed channel or any other read error answers false, and the caller keeps its
+ * today's bounded-retry behavior. */
+export async function controlPlaneOnlyInstallation(root:string,serveDirectory:string):Promise<boolean>{
+  let workRoot:string
+  try{workRoot=await fs.realpath(serveDirectory)}catch{return false}
+  const bootstrap=new LinuxNativeCustody(path.join(root,"bootstrap"),[workRoot])
+  let raw:string|undefined
+  try{await bootstrap.initialize();raw=await bootstrap.read("automatic-bootstrap","current")}
+  catch{return false}
+  if(raw===undefined)return false
+  let cfg:Record<string,any>
+  try{cfg=closedObject(exactJSON(raw,()=>{throw new Error("bootstrap integrity")}),bootstrapKeys)}
+  catch{return false}
+  const registration=cfg.nativeRegistrationFile
+  if(typeof registration!=="string"||!path.isAbsolute(registration)||typeof cfg.nativeOrigin!=="string")return false
+  try{await fs.readFile(registration,"utf8");return false}
+  catch(error){return (error as NodeJS.ErrnoException)?.code==="ENOENT"}
+}
+
 /** One proof-channel POST with the shared transport discipline: a whole-call timeout, and a
  * bounded backoff retry of the identical request while the service's serial admission lane
  * answers 429 (every registration-family call is idempotent). */

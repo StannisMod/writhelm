@@ -121,6 +121,16 @@ export const PlannerRegistrationInput=closed(Schema.Struct({session:Schema.Struc
   id:text(132),directory:text(4096)})}))
 export const PlannerRegistrationAvailability=closed(Schema.Struct({}))
 export const PlannerProjectInput=closed(Schema.Struct({directory:text(4096)}))
+/** P2 (H1-PLANNER-REGISTRATION-001, owner approval 2026-12-20): one chat's settled
+ * registration state. The main boundary projects it into the session's own plugin storage
+ * (key `registration.<sessionID>`, the SDK's documented per-session dynamic-key pattern)
+ * at the moment the redemption settles; the window opens the same key reactively, so the
+ * state lives in the opencode server's storage and the bridge stays a channel for actions,
+ * never for state. The states are exactly the ones the status surface surfaced from the
+ * former polling window. */
+export const RegistrationStates=["unknown","planner","unregistered","unavailable","error-unresolved"] as const
+export const RegistrationState=Schema.Struct({state:Schema.Literals(RegistrationStates)})
+export type RegistrationStateValue=typeof RegistrationState.Type["state"]
 export const PlannerRegistrationIpc=Ipc.define({id:"writhelm-opencode.planner-registration",methods:{
   register:{input:PlannerRegistrationInput,output:Reply},
   availability:{input:PlannerRegistrationAvailability,output:Reply},

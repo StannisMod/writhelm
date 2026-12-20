@@ -13,7 +13,7 @@ import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { plannerRegistrationInput, registerPlannerSession, plannerProjectInput, projectStatusPlanner, projectInitPlanner,
   redeemPlannerSession, beginSessionRedemption, markSessionRedemptionStarted, settleSessionRedemption,
   awaitSessionRedemption, clearSessionRedemptions, serviceHealthSnapshot, resetServiceHealth,
-  probeServiceHealth, registerPlannerRegistrationRpc } from "../src/planner-registration-server.js"
+  probeServiceHealth, registerPlannerRegistrationRpc, controlPlaneOnlyInstallation } from "../src/planner-registration-server.js"
 
 const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
 
@@ -752,4 +752,42 @@ test("a race-coded redeem refusal keeps the planner gate waiting; success or a p
     if(previousWorker===undefined)delete process.env.WRITHELM_WORKER_ROOT
     else process.env.WRITHELM_WORKER_ROOT=previousWorker
   }finally{clearSessionRedemptions();server.close()}
+})
+
+/** P1 (H1-PLANNER-REGISTRATION-001, owner approval 2026-12-20): the control-plane-only marker.
+ * The same never-created native registration file automaticSatelliteServe reads is the
+ * installation's own statement that no governed serve exists; the main boundary's import
+ * owner surface uses it to settle honestly instead of hammering an admission RPC that can
+ * never appear. Conservative by construction: only a valid bootstrap whose named file is
+ * exactly ENOENT answers true — measured here per class. */
+test("control-plane-only detection answers true exactly for the never-created native registration file",async()=>{
+  const {server,origin}=await startService(()=>({status:200,body:{}}))
+  try{
+    const fixture=await prepare("control-plane-marker",origin)
+    assert.equal(await controlPlaneOnlyInstallation(fixture.root,fixture.serveDirectory),true,
+      "the bootstrap's never-created registration file is the control-plane-only statement")
+  }finally{server.close()}
+})
+test("a present registration file, an unreadable path and a malformed bootstrap never answer control-plane-only",async()=>{
+  const {server,origin}=await startService(()=>({status:200,body:{}}))
+  try{
+    const full=await prepare("control-plane-full",origin)
+    await fs.writeFile(path.join(path.dirname(full.root),"registration.json"),
+      JSON.stringify({id:"native",version:1,url:"http://127.0.0.1:18672",pid:12345,password:"x"}))
+    assert.equal(await controlPlaneOnlyInstallation(full.root,full.serveDirectory),false,
+      "a full installation keeps its bounded-retry admission behavior")
+    const unreadable=await prepare("control-plane-unreadable",origin)
+    await fs.mkdir(path.join(path.dirname(unreadable.root),"registration.json"))
+    assert.equal(await controlPlaneOnlyInstallation(unreadable.root,unreadable.serveDirectory),false,
+      "a present-but-unreadable registration is not an absent serve: only ENOENT is the marker")
+    const empty=await prepare("control-plane-nobootstrap",origin,()=>null)
+    assert.equal(await controlPlaneOnlyInstallation(empty.root,empty.serveDirectory),false,
+      "a deployment without a bootstrap keeps today's behavior")
+    const relative=await prepare("control-plane-relative",origin,proof=>({
+      formatVersion:1,storeId:"00000000-0000-4000-a000-000000000001",serviceOrigin:origin,
+      nativeOrigin:"http://127.0.0.1:18672",nativeRegistrationFile:"relative.json",
+      enrollmentProof:proof,clientPolicyFile:"/x",schemas:{}}))
+    assert.equal(await controlPlaneOnlyInstallation(relative.root,relative.serveDirectory),false,
+      "a non-absolute registration path is not a control-plane-only statement")
+  }finally{server.close()}
 })

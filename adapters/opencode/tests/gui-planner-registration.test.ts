@@ -12,13 +12,14 @@ import * as fs from "node:fs/promises"
 import path from "node:path"
 import { createRequire } from "node:module"
 import { runInNewContext } from "node:vm"
-import { createRoot } from "solid-js"
+import { createRoot, createSignal } from "solid-js"
 import * as solid from "solid-js"
 import * as effect from "effect"
 import * as sdk from "@opencode/plugin/gui"
 import * as rpc from "@opencode/plugin/rpc"
 import { parseHTML } from "linkedom"
 import { reply } from "../src/contracts.js"
+import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 
 const require=createRequire(import.meta.url)
 const tick=async()=>{for(let n=0;n<12;n++)await new Promise(resolve=>setImmediate(resolve))}
@@ -45,16 +46,26 @@ const bundle=()=>readFileSync(new URL("../../dist/gui-experimental.cjs",import.m
  * project state rule B gates the offer on: "unregistered" (offer-needed), "registered" (never
  * offered) or "initialized" (an empty project the boundary just retained silently). */
 function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:string;created:number}[];
-  project?:"unregistered"|"registered"|"initialized";sessionStatus?:string;redeemRetryState?:string;
-  bridgeRefused?:boolean;approvalResult?:"refused";clock?:()=>number}){
+  project?:"unregistered"|"registered"|"initialized";storedState?:string;redeemRetryState?:string;
+  bridgeRefused?:boolean;approvalResult?:"refused";importRefused?:boolean;clock?:()=>number}){
   const {document,window}=parseHTML("<html><body></body></html>")
   Object.assign(globalThis,{document,window})
   const chats=options.chats??[{id:"ses_offer",created:Date.now()+1000}]
-  const current=()=>({key:"sidecar\n"+chats[0]!.id,id:chats[0]!.id,server:{id:"sidecar"},pending:false,
-    directory:"/synthetic/offer-project",location:{directory:"/synthetic/offer-project"}})
+  // The SDK's sessions.current() is reactive in the window: the fixture backs it with a real
+  // signal so the P2 lifecycle-driven surfaces re-run exactly as they do in the app.
+  const [currentKey,switchCurrent]=createSignal(chats[0]!.id)
+  const chatOf=(id:string)=>chats.find(chat=>chat.id===id)??chats[0]!
+  const current=()=>{const chat=chatOf(currentKey())
+    return {key:"sidecar\n"+chat.id,id:chat.id,server:{id:"sidecar"},pending:false,
+      directory:"/synthetic/offer-project",location:{directory:"/synthetic/offer-project"}}}
   const registrations:any[]=[],toasts:any[]=[],contributions:any[]=[],timers=new Set<()=>void>()
   const statusCalls:any[]=[],retries:any[]=[],incidentReports:any[]=[],serviceActions:any[]=[]
   const incidentStores=new Map<string,{value:{pending:Array<{stage:string;code:string;reference?:string}>}}>()
+  // P2: the app's own storage — the same plugin-namespace keys the main boundary writes. The
+  // desktop loads a store's stored value over IPC after the open (undefined until then,
+  // reactive afterwards); a microtask stands in for that hop, and the seeded registration
+  // states stand in for the main boundary's settle-time projections.
+  const openedStores=new Map<string,[()=>unknown,(next:unknown)=>void]>()
   const project=()=>options.project??"unregistered"
   let bridgeRefused=options.bridgeRefused??false,bridgeCalls=0,dismissedToasts=0
   // E-g-1: the fixture's ctx.main serves the single bridge channel. Every surface the bundle's
@@ -77,8 +88,9 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
         :{kind:"project-open",registered:true,initialized:false,directory:input.directory,
           projectId:"00000000-0000-4000-a000-000000000002"})})},
     "planner-registration.sessionStatus":async(input:any)=>{statusCalls.push(input)
-      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-session-status",
-        state:options.sessionStatus??"unknown-missed"})})},
+      // P2: the passive status surface must never ask — the handler stays only as the
+      // regression witness that records any poll that should no longer exist.
+      return reply("OK",{pageJSON:JSON.stringify({kind:"planner-session-status",state:"unknown-missed"})})},
     "planner-registration.redeemRetry":async(input:any)=>{retries.push(input)
       return reply("OK",{pageJSON:JSON.stringify({kind:"planner-redeem-retry",
         state:options.redeemRetryState??"planner"})})},
@@ -89,7 +101,7 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
       return input.action==="stop"?reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"planner-service-action",
         action:input.action,applied:false})}):
         reply("OK",{pageJSON:JSON.stringify({kind:"planner-service-action",action:input.action,applied:true})})},
-    "import.view":async()=>reply("OK",{pageJSON:""}),
+    "import.view":async()=>options.importRefused===true?reply("UNAVAILABLE"):reply("OK",{pageJSON:""}),
     "owner-order.view":async()=>reply("OK",{pageJSON:""}),
     "approval-presentation.requested":async()=>options.approvalResult==="refused"
       ?reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"approval-preparation-error",blockers:["PROJECT_MISSING"]})})
@@ -130,6 +142,17 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
         pending:false,location:{directory:"/synthetic/offer-project"}}))},
       servers:{get:(id:string)=>id==="sidecar"?{client:{session:{get:async({sessionID}:any)=>
         ({id:sessionID,time:{created:chats.find(chat=>chat.id===sessionID)!.created}})}}}:undefined},
+      storage:{store:(key:string,storeOptions:{initial?:unknown})=>{
+        let opened=openedStores.get(key)
+        if(opened===undefined){
+          const [value,setValue]=createSignal<unknown>(undefined)
+          opened=[value,setValue];openedStores.set(key,opened)
+          queueMicrotask(()=>setValue(key.startsWith("registration.")&&options.storedState!==undefined?
+            {state:options.storedState}:storeOptions?.initial))
+        }
+        const [value,setValue]=opened
+        return {get value(){return value()},set(next:unknown){setValue(next)},ready:()=>value()!==undefined}
+      }},
       add:(token:any,item:any)=>contributions.push({token,item}),main:()=>bridge,
       layout:{open:()=>{},close:()=>{},toggle:()=>{}},toast:{show:(options:any)=>{toasts.push(options);return {dismiss(){dismissedToasts++}}}}})
   })
@@ -147,7 +170,10 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
   const panels=()=>contributions.filter(entry=>entry.token===sdk.Panel).map(entry=>entry.item)
   return {registrations,toasts,command,commandById,panels,statusCalls,retries,incidentReports,serviceActions,
     bridgeCalls:()=>bridgeCalls,dismissedToasts:()=>dismissedToasts,setBridgeRefused:(down:boolean)=>{bridgeRefused=down},
-    setCurrent:(chat:{id:string})=>{chats.unshift({id:chat.id,created:Date.now()+1000})},
+    setCurrent:(chat:{id:string})=>{chats.unshift({id:chat.id,created:Date.now()+1000});switchCurrent(chat.id)},
+    visit:(id:string)=>{switchCurrent(id)},
+    setStoredState:(state:string)=>{for(const [key,entry] of openedStores)
+      if(key.startsWith("registration."))entry[1]({state})},
     rescan(){for(const timer of timers)timer()},
     close(){dispose()}}
 }
@@ -155,13 +181,20 @@ test("offer stays hidden while the installation cannot register the app's own se
   const f=guiFixture({available:false})
   try{
     await tick();f.rescan();await tick();f.rescan();await tick()
-    assert.equal(f.toasts.length,0,"no registration offer without an available installation context")
+    assert.ok(f.toasts.every(toast=>toast.title!=="Зарегистрировать как планировщика Writhelm?"),
+      "no registration offer without an available installation context")
     assert.equal(f.registrations.length,0)
+    // P2: an installation whose one-shot probe answered not-available keeps the honest Layer B
+    // unavailable surface for a chat with nothing settled — the same installation context the
+    // former status hop read fresh, delivered here without any bridge traffic.
+    assert.equal(f.toasts.length,1)
+    assert.equal(f.toasts[0].title,"Регистрация планировщика не решена")
+    assert.equal(f.statusCalls.length,0,"no status poll exists: the state never crosses the bridge")
   }finally{f.close()}
 })
 test("availability opens the one-shot new-chat offer for a fresh sidecar chat only",async()=>{
   const f=guiFixture({available:true,chats:[
-    {id:"ses_restored_tab",created:Date.now()-100000},{id:"ses_offer",created:Date.now()+1000}]})
+    {id:"ses_offer",created:Date.now()+1000},{id:"ses_restored_tab",created:Date.now()-100000}]})
   try{
     await tick()
     assert.equal(f.toasts.length,1,"exactly the fresh chat is offered, once")
@@ -171,8 +204,10 @@ test("availability opens the one-shot new-chat offer for a fresh sidecar chat on
     // instead of deepStrictEqual's realm-sensitive prototype check.
     assert.equal(JSON.stringify(f.toasts[0].actions.map((action:any)=>action.label)),
       JSON.stringify(["Зарегистрировать","Не сейчас"]))
-    f.rescan();await tick()
-    assert.equal(f.toasts.length,1,"a repeated scan never offers the same chat twice")
+    f.visit("ses_restored_tab");await tick()
+    assert.equal(f.toasts.length,1,"a restored tab the interface visits is never offered")
+    f.visit("ses_offer");await tick()
+    assert.equal(f.toasts.length,1,"a revisited chat never offers twice")
     f.toasts[0].actions[1].run();await tick()
     assert.equal(f.registrations.length,0,"declining the offer never registers")
     f.toasts[0].actions[0].run();await tick()
@@ -218,7 +253,9 @@ test("the palette/slash command works regardless of the availability gate and on
     assert.equal(f.registrations.length,1)
     assert.equal(JSON.stringify(f.registrations[0]),
       JSON.stringify({session:{id:"ses_offer",directory:"/synthetic/offer-project"}}))
-    assert.equal(f.toasts[0].variant,"success")
+    assert.ok(f.toasts.some(toast=>toast.variant==="success"&&
+      toast.title==="Сессия зарегистрирована как планировщик Writhelm"),
+      "the command registers even while the offer is gated and the context surfaces unavailable")
   }finally{f.close()}
 })
 test("a new chat in a registered project is never offered (rule B's project gate)",async()=>{
@@ -261,13 +298,11 @@ test("declining the offer returns at the next new chat in the same project (rule
  * status surface: the current chat's settled redemption state from the main boundary's
  * ledger, with [Повторить] and the explicit [Продолжить без Writhelm] downgrade. */
 test("an unresolved redemption surfaces the persistent red choice before the first message",async()=>{
-  const f=guiFixture({available:false,sessionStatus:"error-unresolved"})
+  const f=guiFixture({available:false,storedState:"error-unresolved"})
   try{
     await tick()
-    assert.equal(f.statusCalls.length,1,"the current chat's status is read exactly once")
-    assert.equal(JSON.stringify(f.statusCalls[0].session),
-      JSON.stringify({session:{id:"ses_offer",directory:"/synthetic/offer-project"}}.session),
-      "the status names only the current chat's id and directory")
+    assert.equal(f.statusCalls.length,0,
+      "the settled state is delivered by the storage projection, never a status poll")
     assert.equal(f.toasts.length,1)
     assert.equal(f.toasts[0].variant,"error")
     assert.equal(f.toasts[0].persistent,true)
@@ -279,7 +314,7 @@ test("an unresolved redemption surfaces the persistent red choice before the fir
   }finally{f.close()}
 })
 test("[Повторить] on the unresolved surface re-drives the redemption and reports the settled state",async()=>{
-  const f=guiFixture({available:false,sessionStatus:"error-unresolved",redeemRetryState:"planner"})
+  const f=guiFixture({available:false,storedState:"error-unresolved",redeemRetryState:"planner"})
   try{
     await tick()
     f.toasts[0].actions[0].run();await tick()
@@ -292,7 +327,7 @@ test("[Повторить] on the unresolved surface re-drives the redemption an
   }finally{f.close()}
 })
 test("a retry that still fails re-surfaces the persistent choice, never a silent ordinary",async()=>{
-  const f=guiFixture({available:false,sessionStatus:"error-unresolved",redeemRetryState:"error-unresolved"})
+  const f=guiFixture({available:false,storedState:"error-unresolved",redeemRetryState:"error-unresolved"})
   try{
     await tick()
     f.toasts[0].actions[0].run();await tick()
@@ -302,7 +337,7 @@ test("a retry that still fails re-surfaces the persistent choice, never a silent
   }finally{f.close()}
 })
 test("[Продолжить без Writhelm] is the explicit downgrade: the surface never returns for that chat",async()=>{
-  const f=guiFixture({available:false,sessionStatus:"error-unresolved"})
+  const f=guiFixture({available:false,storedState:"error-unresolved"})
   try{
     await tick()
     f.toasts[0].actions[1].run();await tick()
@@ -314,7 +349,7 @@ test("[Продолжить без Writhelm] is the explicit downgrade: the surf
   }finally{f.close()}
 })
 test("an unregistered restored chat surfaces the persistent choice the offer never informed",async()=>{
-  const f=guiFixture({available:true,sessionStatus:"unregistered",
+  const f=guiFixture({available:true,storedState:"unregistered",
     chats:[{id:"ses_restored_tab",created:Date.now()-100000}]})
   try{
     await tick();f.rescan();await tick()
@@ -328,7 +363,7 @@ test("an unregistered restored chat surfaces the persistent choice the offer nev
   }finally{f.close()}
 })
 test("a fresh unregistered chat stays the offer's informed chat, never a second surface",async()=>{
-  const f=guiFixture({available:true,sessionStatus:"unregistered"})
+  const f=guiFixture({available:true,storedState:"unregistered"})
   try{
     await tick();f.rescan();await tick()
     assert.equal(f.toasts.length,1,"the offer alone informs a fresh chat of an available installation")
@@ -337,10 +372,57 @@ test("a fresh unregistered chat stays the offer's informed chat, never a second 
   }finally{f.close()}
 })
 test("a planner chat and a never-attempted chat stay silent",async()=>{
-  const f=guiFixture({available:false,sessionStatus:"planner"})
+  const planner=guiFixture({available:false,storedState:"planner"})
   try{
-    await tick();f.rescan();await tick()
-    assert.equal(f.toasts.length,0)
+    await tick();planner.rescan();await tick()
+    assert.equal(planner.toasts.length,0,
+      "a settled planner state wins silently even while the installation context answers not-available")
+  }finally{planner.close()}
+  const untouched=guiFixture({available:true,chats:[{id:"ses_old_tab",created:Date.now()-100000}]})
+  try{
+    await tick();untouched.rescan();await tick()
+    assert.equal(untouched.toasts.length,0,
+      "a never-attempted chat of an available installation stays silent")
+    assert.equal(untouched.statusCalls.length,0,"no status poll exists to ask")
+  }finally{untouched.close()}
+})
+
+/** P2 (owner approval 2026-12-20): the settled registration state is delivered by the main
+ * boundary's storage projection — the same plugin-store key this window opens — and reacts
+ * without any bridge traffic: the bridge stays a channel for the explicit actions. */
+test("the settled registration state arrives through storage without any status poll",async()=>{
+  const f=guiFixture({available:true,chats:[{id:"ses_store_delivery",created:Date.now()+1000}]})
+  try{
+    await tick()
+    assert.equal(f.toasts.length,1,"the fresh chat's offer alone appears")
+    assert.equal(f.statusCalls.length,0,"no status poll exists")
+    const bridgeBefore=f.bridgeCalls()
+    f.setStoredState("error-unresolved") // the main boundary's projection lands at settle time
+    await tick()
+    assert.equal(f.statusCalls.length,0,"the settled state still never crosses the bridge")
+    assert.equal(f.bridgeCalls(),bridgeBefore,"reactive delivery costs no bridge call at all")
+    assert.equal(f.toasts.length,2,"the persistent choice surfaces the moment the state settles")
+    assert.equal(f.toasts[1].title,"Регистрация планировщика не решена")
+    assert.equal(f.toasts[1].persistent,true)
+    assert.equal(JSON.stringify(f.toasts[1].actions.map((action:any)=>action.label)),
+      JSON.stringify(["Повторить","Продолжить без Writhelm"]))
+  }finally{f.close()}
+})
+
+/** P1 (owner approval 2026-12-20): a settled refusal is never a bridge outage — the
+ * control-plane-only installation's import surface settles honestly over a live bridge, so
+ * every other surface keeps its cadence: no status toast, no backoff, actions still run. */
+test("a settled import refusal never poisons the bridge status or the other surfaces",async()=>{
+  const f=guiFixture({available:true,importRefused:true,
+    chats:[{id:"ses_refused_import",created:Date.now()-100000}]})
+  try{
+    await tick();f.rescan();await tick();f.rescan();await tick()
+    assert.equal(f.toasts.length,0,
+      "a settled refusal is not an outage: no bridge status toast, no offer for a restored chat")
+    assert.equal(f.statusCalls.length,0)
+    f.commandById("planner-register").run();await tick()
+    assert.equal(f.registrations.length,1,"the bridge still carries actions while a surface settles refused")
+    assert.ok(f.toasts.some(toast=>toast.variant==="success"))
   }finally{f.close()}
 })
 
@@ -360,6 +442,11 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
   const provided=new Map<any,any>()
   const rpcCalls:Array<{method:string;directory:string}>=[]
   const notes:Array<{level:string;message:string;data:Record<string,unknown>}>=[]
+  // P1/P2 witnesses: the approval-client boundary's first observable hop (the host verify's
+  // session read), the governed admission RPC attempts, and every storage projection the
+  // main boundary writes at redemption settle time.
+  const sessionGets=new Array<string>(),admitAttempts=new Array<string>()
+  const storeWrites=new Map<string,unknown>()
   const listeners=new Array<{types:Set<string>;queue:unknown[];wake:()=>void}>()
   const env={...process.env}
   if(context.primaryRoot===undefined)delete env.WRITHELM_PRIMARY_ROOT
@@ -388,7 +475,7 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
   const stopEvents=()=>{eventsStopped=true;for(const listener of listeners)listener.wake()}
   const close=await definition.main({app:{platform:"desktop",version:"2.2.5"},options:{},
     client:{
-      session:{get:async()=>({})},
+      session:{get:async(input:{sessionID:string})=>{sessionGets.push(input?.sessionID??"");return {}}},
       project:{list:async()=>context.projects??[]},
       event:{subscribe:(args:{types?:string[]})=>{
         const listener={types:new Set(args?.types??[]),queue:[] as unknown[],wake:()=>{}}
@@ -421,13 +508,24 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
           const behavior=context.redeem??(() => ({kind:"planner-registered"} as Record<string,unknown>))
           return await behavior(input.session.id)
         },
+        admitController:async(input:{sessionID:string})=>{
+          admitAttempts.push(input.sessionID)
+          throw Object.assign(new Error("RPC is unavailable"),{type:"rpc.unavailable"})
+        },
         health:async()=>{
           rpcCalls.push({method:"health",directory:""})
           return context.health??{kind:"service-health",state:"healthy"}
         },
       }),
     },
-    windows:{get:(id:number)=>id===1?{}:undefined,on:()=>{}},storage:{store:()=>({value:{root:""},set(){}})},
+    windows:{get:(id:number)=>id===1?{}:undefined,on:()=>{}},
+    storage:{store:(key:string,storeOptions:{initial?:unknown})=>{
+      // P2: main-process storage is synchronous — value always defined, set writes at once —
+      // and the recorder keeps every projection the main boundary makes.
+      let value=storeOptions?.initial
+      storeWrites.set(key,value)
+      return {get value(){return value},set(next:unknown){value=next;storeWrites.set(key,next)},ready:()=>true}
+    }},
     serverEndpoints:{get:(id:string)=>id==="sidecar"?context.sidecar:undefined},
     log:{write:(level:"debug"|"warn",message:string,data:Record<string,unknown>)=>{notes.push({level,message,data})}},
     provide:(token:any,value:any)=>provided.set(token,value)})
@@ -446,7 +544,8 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
     serviceStatus:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-service.status",payload:input},caller),
     serviceAction:(input:any,caller:any)=>bridgeCall({v:1,method:"planner-service.action",payload:input},caller),
   }
-  return {registration,rpcCalls,pushEvent,notes,
+  return {registration,rpcCalls,pushEvent,notes,storeWrites,sessionGets,admitAttempts,
+    bridge:(method:string,payload:any,caller:any)=>bridgeCall({v:1,method,payload},caller),
     close:async()=>{stopEvents();await close()},
     // Real IPC decodes into the receiving realm (the incidentWire pattern): build inputs inside
     // the sandbox instead of passing outer-realm objects to the strict main boundary.
@@ -485,6 +584,96 @@ test("main availability refuses foreign windows and non-null-bounded input",asyn
     // used, and the answer never depends on window input, so nothing is weakened either way.
     const malformed=await probe.registration.availability(probe.wire(null),probe.caller)
     assert.equal(malformed.ok,false,"a null payload is not a valid availability probe")
+  }finally{await probe.close()}
+})
+
+/** P1 (owner approval 2026-12-20): the control-plane-only installation settles the import
+ * owner surface before any admission work. The never-created native registration file the
+ * trusted bootstrap names is the same marker automaticSatelliteServe reads, so the admission
+ * RPC that can never appear on such an installation is never hammered — one settled refusal,
+ * zero admission attempts, zero approval-client hops. A full installation keeps today's
+ * path: the identical call proceeds into the approval-client boundary exactly as before. */
+test("a control-plane-only installation settles the import owner surface without any admission attempt",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-control-plane-import-"))
+  const chatDirectory=await fs.mkdtemp(path.join(area,"chat-"))
+  const root=path.join(area,"primary")
+  await fs.mkdir(root,{mode:0o700})
+  const custody=new LinuxNativeCustody(path.join(root,"bootstrap"),[chatDirectory])
+  await custody.initialize()
+  await custody.retain("automatic-bootstrap","current",JSON.stringify({
+    formatVersion:1,storeId:"00000000-0000-4000-a000-000000000001",
+    serviceOrigin:"http://127.0.0.1:18672",nativeOrigin:"http://127.0.0.1:18672",
+    nativeRegistrationFile:path.join(area,"never-created-registration.json"),
+    enrollmentProof:"A".repeat(43),clientPolicyFile:path.join(area,"profile/opencode.json"),
+    schemas:{"work-command3":"explicit synthetic schema"}}))
+  const probe=await mainProbe({primaryRoot:root,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
+  try{
+    const started=Date.now()
+    const result=await probe.bridge("import.view",probe.wire({session:{key:"sidecar\nses_control_plane",
+      id:"ses_control_plane",server:"sidecar",directory:chatDirectory,projectRoot:chatDirectory}}),probe.caller)
+    assert.equal(result.ok,false)
+    assert.equal(result.code,"UNAVAILABLE","the refusal is settled, never a bridge outage")
+    assert.ok(Date.now()-started<5000,"the impossible class settles in one bounded check, never a 30s admission loop")
+    assert.equal(probe.admitAttempts.length,0,"no admission RPC is ever attempted on the impossible class")
+    assert.equal(probe.sessionGets.length,0,"the approval-client boundary is never entered")
+  }finally{await probe.close()}
+  // The contrast: the same installation with its registration file present keeps today's
+  // bounded-retry path — the call proceeds into the approval-client boundary.
+  await fs.writeFile(path.join(area,"never-created-registration.json"),JSON.stringify(
+    {id:"native",version:1,url:"http://127.0.0.1:18672",pid:12345,password:"x"}))
+  const full=await mainProbe({primaryRoot:root,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
+  try{
+    const settled=await full.bridge("import.view",full.wire({session:{key:"sidecar\nses_full_installation",
+      id:"ses_full_installation",server:"sidecar",directory:chatDirectory,projectRoot:chatDirectory}}),full.caller)
+    assert.equal(settled.ok,false)
+    assert.ok(full.sessionGets.length>0,
+      "a full installation keeps today's path: the approval-client boundary is entered")
+    assert.equal(full.admitAttempts.length,0,
+      "the unregistered session settles before the admission RPC — only the impossible host ever stormed")
+  }finally{await full.close()}
+})
+
+/** P2 (owner approval 2026-12-20): every settled redemption outcome is projected into the
+ * session's own plugin-store key at the moment it is recorded — the delivery vehicle the
+ * window's status surface reads reactively. The watch's redemption and the explicit
+ * registration both write it; a refusal writes its honest state for the persistent choice. */
+test("the main boundary projects every settled redemption outcome into the session's storage key",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-projection-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
+  try{
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_projection_ok",location:{directory:"/synthetic/projection-project"}}})
+    await settle(()=>{
+      const written=probe.storeWrites.get("registration.ses_projection_ok")
+      return (written as {state?:string}|undefined)?.state==="planner"
+    },2000,"redemption projection")
+    const registered=await probe.registration.register(probe.wire({session:{id:"ses_projection_register",
+      directory:"/synthetic/projection-project"}}),probe.caller)
+    assert.equal(registered.ok,true)
+    // The projection crosses from the bundle's VM realm; compare through a JSON round-trip
+    // instead of deepStrictEqual's realm-sensitive prototype check.
+    assert.equal(JSON.stringify(probe.storeWrites.get("registration.ses_projection_register")),
+      JSON.stringify({state:"planner"}),
+      "an explicit registration projects the same settled planner state")
+  }finally{await probe.close()}
+})
+test("a refused redemption projects its honest state for the persistent choice surface",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"registration-projection-refused-"))
+  const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
+    redeem:()=>{throw Object.assign(new Error("проект не зарегистрирован"),
+      {type:"REFUSED",data:{code:"PROJECT_UNREGISTERED",message:"проект не зарегистрирован"}})}})
+  try{
+    probe.pushEvent({type:"session.created",created:Date.now(),
+      data:{sessionID:"ses_projection_unregistered",location:{directory:"/synthetic/refused-project"}}})
+    await settle(()=>probe.storeWrites.get("registration.ses_projection_unregistered")!==undefined,
+      2000,"refused projection")
+    // Realm-safe comparison: the projected value is built inside the bundle's VM realm.
+    assert.equal(JSON.stringify(probe.storeWrites.get("registration.ses_projection_unregistered")),
+      JSON.stringify({state:"unregistered"}),
+      "an unregistered project's refusal projects the state the persistent choice surfaces")
   }finally{await probe.close()}
 })
 
@@ -884,8 +1073,10 @@ test("every toast the plugin shows is logged to the renderer console",async()=>{
 test("a refused background approval preparation never toasts; the incident report carries it",async()=>{
   // E-g-3: background polls never toast. A refused preparation stays on the honest status
   // surfaces — the retained planner incident — while the toast count stays at zero, the
-  // exact inversion of the run-3 storm's per-poll error toasts.
-  const f=guiFixture({available:false,approvalResult:"refused",chats:[{id:"ses_quiet_old",created:Date.now()-100000}]})
+  // exact inversion of the run-3 storm's per-poll error toasts. P2: the registration status
+  // surface itself must stay silent here too — an available installation with nothing
+  // settled never surfaces, so zero toasts remains the pure E-g-3 measurement.
+  const f=guiFixture({available:true,approvalResult:"refused",chats:[{id:"ses_quiet_old",created:Date.now()-100000}]})
   try{
     await settle(()=>f.incidentReports.length>0,2000,"the refused preparation reaches the incident outbox")
     await grace(400)

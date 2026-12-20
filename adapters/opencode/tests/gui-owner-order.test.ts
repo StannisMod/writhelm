@@ -94,6 +94,10 @@ test("built owner panel requires explicit exact native selection; same persisted
     createRoot(d=>{
       dispose=d
       definition.setup({app:{platform:"desktop",version:"2.2.5"},id:"writhelm-opencode",sessions:{current:()=>session},
+        // P2: the registration status surface opens the session's plugin-store key; this
+        // harness models a store whose IPC load never delivers a settled value — the surface
+        // stays silent exactly as a chat with nothing settled does.
+        storage:{store:()=>({get value(){return undefined},set(){},ready:()=>false})},
         add:(token:any,item:any)=>{if(token===sdk.Panel)panels.push(item)},
         main:(token:any)=>new Proxy({},{get:(_target,method)=>async(input:any)=>{
           // E-g-1: every former per-contract call crosses as one bridge envelope; the owner-order

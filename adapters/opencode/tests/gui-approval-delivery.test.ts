@@ -79,6 +79,10 @@ function fixture(delayed=false,journal?:ApprovalDelivery,retained=new Map<string
          set(value:any){retained.set("incidents:"+session.key,value)}
        })},
       locale:{locale:()=>"en"},sessions:{current},add:(token:any,item:any)=>contributions.push({token,item}),main:()=>bridge,
+      // P2: the registration status surface opens the session's plugin-store key; this
+      // harness models a store whose IPC load never delivers a settled value — the surface
+      // stays silent exactly as a chat with nothing settled does.
+      storage:{store:()=>({get value(){return undefined},set(){},ready:()=>false})},
       layout:{open:(key:any,session:any)=>opens.push({key,session}),
         close:(key:any,session:any)=>closes.push({key,session}),toggle:(key:any,session:any)=>toggles.push({key,session})},toast:{show:()=>({dismiss(){}})}})
   })

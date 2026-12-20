@@ -2,7 +2,7 @@
 import { Command, LinkHandler, Panel, Plugin, Store, type PanelTab } from "@opencode/plugin/gui"
 import { Schema } from "effect"
 import { createEffect, createSignal, onCleanup } from "solid-js"
-import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerRegistrationIpc, type Session } from "./contracts.js"
+import { Review, ReviewDrafts, ApprovalPresentation, OwnerOrderPresentation, PlannerRegistrationIpc, RegistrationState, type Session } from "./contracts.js"
 import { ownerOrderPanel } from "./owner-order-panel.js"
 import { nativePanel } from "./panel.js"
 import { workPanel } from "./work-panel.js"
@@ -312,71 +312,73 @@ export default Plugin.define({ main, stores:{
   // chats on the app's own serve. Restored tabs predate this window's start and are not
   // offered — the palette/slash command remains their honest path, available at any moment on
   // any chat of the app's own serve. A chat whose freshness cannot be read is never offered.
-  const [registrationAvailable,setRegistrationAvailable]=createSignal(false)
+  const [registrationAvailability,setRegistrationAvailability]=createSignal<boolean|undefined>(undefined)
+  const registrationAvailable=()=>registrationAvailability()===true
   void writhelmMain(PlannerRegistrationIpc).availability({}).then(result=>{
     bridgeRecovered()
     if(!result.ok||!result.pageJSON)return
     const view=JSON.parse(result.pageJSON)
-    if(view?.kind==="planner-registration-availability"&&view.available===true)setRegistrationAvailable(true)
+    if(view?.kind==="planner-registration-availability")setRegistrationAvailability(view.available===true)
   }).catch(()=>{bridgeFailed()/* an unanswered installation context never offers registration */})
   const registrationOffered=new Set<string>(),registrationBaseline=Date.now()
+  // P2 (owner approval 2026-12-20): the offer is driven by the session lifecycle the SDK
+  // exposes reactively — the chat the interface actually visits — instead of an interval
+  // scan. A chat's first message is typed while that chat is current, so the E-g-7 premise
+  // (an ordinary chat exists only by an explicit decision taken before its first message)
+  // keeps its exact strength with one check per visited chat: «Не сейчас» dismisses this
+  // chat's offer and the next new chat in the same project offers again. Restored tabs
+  // predate this window's start and are not offered — the palette/slash command remains
+  // their honest path, available at any moment on any chat of the app's own serve. A chat
+  // whose freshness or directory cannot be read is never offered.
   createEffect(()=>{
     if(!registrationAvailable())return
-    let closed=false,busy=false
-    const scan=async()=>{
-      if(closed||busy||bridgeThrottled())return
-      busy=true
+    const current=ctx.sessions.current()
+    if(!current||current.pending||current.server.id!=="sidecar")return
+    const directory=current.location?.directory??current.directory
+    if(typeof directory!=="string"||registrationOffered.has(current.key))return
+    if(registrationOffered.size>=128)registrationOffered.clear()
+    registrationOffered.add(current.key)
+    void (async()=>{
+      const created=await ctx.servers.get("sidecar")?.client.session.get({sessionID:current.id})
+      if(!ctx.sessions.list().some(s=>s.key===current.key))return
+      if(typeof created?.time.created!=="number"||created.time.created<registrationBaseline)return
+      const folder=directory.split("/").filter(Boolean).pop()??directory
+      // Rule B's project gate: the main boundary resolves the canonical project this chat
+      // lives in. An unavailable answer never offers — the command remains the honest
+      // path — and a failure never leaves partial state to retry silently.
+      let open:unknown
       try{
-        for(const session of ctx.sessions.list()){
-          if(session.pending||session.server.id!=="sidecar")continue
-          const directory=session.location?.directory
-          if(typeof directory!=="string")continue
-          if(registrationOffered.size>=128)registrationOffered.clear()
-          if(registrationOffered.has(session.key))continue
-          registrationOffered.add(session.key)
-          const created=await ctx.servers.get("sidecar")?.client.session.get({sessionID:session.id})
-          if(closed||!ctx.sessions.list().some(s=>s.key===session.key))continue
-          if(typeof created?.time.created!=="number"||created.time.created<registrationBaseline)continue
-          const folder=directory.split("/").filter(Boolean).pop()??directory
-          // Rule B's project gate: the main boundary resolves the canonical project this chat
-          // lives in. An unavailable answer never offers — the command remains the honest
-          // path — and a failure never leaves partial state to retry silently.
-          let open:unknown
-          try{
-            const result=await writhelmMain(PlannerRegistrationIpc).projectOpen({directory})
-            bridgeRecovered()
-            if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
-            open=JSON.parse(result.pageJSON)
-          }catch{continue}
-          if(closed||!ctx.sessions.list().some(s=>s.key===session.key))continue
-          const view=open as {kind?:string;registered?:boolean;initialized?:boolean}
-          if(view?.kind!=="project-open")continue
-          if(view.registered===true){
-            // E2: an empty project the main boundary just retained silently gets its progress
-            // notification here, never an offer.
-            if(view.initialized===true)
-              toast({variant:"success",title:"Проект зарегистрирован как планировщик Writhelm",
-                description:"Пустой проект ("+folder+") зарегистрирован; этот чат уже работает как планировщик."})
-            continue
-          }
-          toast({variant:"default",duration:60000,
-            title:"Зарегистрировать как планировщика Writhelm?",
-            description:"Проект ("+folder+") не зарегистрирован; этот чат можно сделать планировщиком Writhelm, проект будет зарегистрирован.",
-            actions:[{label:"Зарегистрировать",run:()=>{void registerPlanner({id:session.id,directory})}},
-              {label:"Не сейчас",run:()=>{}}]})
-        }
-      }catch{bridgeFailed()/* E-g-3: an unavailable offer never blocks the chat; the command remains the honest path */}
-      finally{busy=false}
-    }
-    void scan()
-    const timer=setInterval(()=>void scan(),2500)
-    onCleanup(()=>{closed=true;clearInterval(timer)})
+        const result=await writhelmMain(PlannerRegistrationIpc).projectOpen({directory})
+        bridgeRecovered()
+        if(!result.ok)throw Error(result.code+":"+(result.pageJSON||""))
+        open=JSON.parse(result.pageJSON)
+      }catch{return}
+      if(!ctx.sessions.list().some(s=>s.key===current.key))return
+      const view=open as {kind?:string;registered?:boolean;initialized?:boolean}
+      if(view?.kind!=="project-open")return
+      if(view.registered===true){
+        // E2: an empty project the main boundary just retained silently gets its progress
+        // notification here, never an offer.
+        if(view.initialized===true)
+          toast({variant:"success",title:"Проект зарегистрирован как планировщик Writhelm",
+            description:"Пустой проект ("+folder+") зарегистрирован; этот чат уже работает как планировщик."})
+        return
+      }
+      toast({variant:"default",duration:60000,
+        title:"Зарегистрировать как планировщика Writhelm?",
+        description:"Проект ("+folder+") не зарегистрирован; этот чат можно сделать планировщиком Writhelm, проект будет зарегистрирован.",
+        actions:[{label:"Зарегистрировать",run:()=>{void registerPlanner({id:current.id,directory})}},
+          {label:"Не сейчас",run:()=>{}}]})
+    })()
   })
   // E-g-7 Layer B (owner directive 2026-12-17): every registration problem must surface before
   // the chat's first message, and an ordinary chat exists only by an explicit decision. SDK
   // 2.4.2 gives the composer no send-gate ("Nothing here sends the prompt; the user does"), so
   // the strongest available hold is this persistent status surface: the current chat's settled
-  // redemption state, read from the main boundary's own ledger, surfaced the moment it settles.
+  // redemption state. P2 (owner approval 2026-12-20): that state lives in the app's own
+  // storage — the main boundary projects every redemption outcome into this plugin's
+  // session-keyed store the moment it settles, and this window opens the same key, which loads
+  // over IPC and reacts without polling; the bridge stays a channel for the explicit actions.
   // An unresolved failure — the visibility race, the service, the transport — is a red
   // persistent choice: [Повторить] re-drives the redemption through the same race window,
   // [Продолжить без Writhelm] is the explicit downgrade the corrected semantics demand. An
@@ -385,7 +387,10 @@ export default Plugin.define({ main, stores:{
   // available installation is the offer's informed chat. Planner and never-attempted chats
   // stay silent — the command remains their honest path. The downgrade is this process's
   // explicit decision and honestly re-asks after a restart: a healed service may still redeem
-  // the session, and only a settled planner or the user's own click ends the question.
+  // the session, and only a settled planner or the user's own click ends the question. A chat
+  // with nothing settled on an installation whose one-shot availability probe answered
+  // not-available keeps the honest unavailable surface the former status hop reported from
+  // the same installation context; a settled planner state always wins silently.
   const registrationDowngraded=new Set<string>(),registrationStatusAsked=new Set<string>()
   createEffect(()=>{
     const current=ctx.sessions.current()
@@ -425,47 +430,42 @@ export default Plugin.define({ main, stores:{
         else surfaceUnresolved(session,key,view.state==="unavailable")
       }catch{bridgeFailed()/* an unanswered retry keeps the honest surfaces; the command remains the path */}
     }
-    const poll=async()=>{
-      if(closed||bridgeThrottled())return
-      const now=ctx.sessions.current()
-      if(!now||now.pending||now.server.id!=="sidecar")return
-      const key=now.key,directory=now.location?.directory??now.directory
-      if(typeof directory!=="string")return
-      if(registrationStatusAsked.size>=128)registrationStatusAsked.clear()
-      if(registrationStatusAsked.has(key))return
+    // Only the app's own serve's chats carry a registration state.
+    if(current.pending||current.server.id!=="sidecar")return
+    const directory=current.location?.directory??current.directory
+    if(typeof directory!=="string")return
+    const key=current.key,session={id:current.id,directory}
+    if(registrationStatusAsked.size>=128)registrationStatusAsked.clear()
+    // The window's store for this chat's key: the same key the main boundary writes at settle
+    // time. Its value is undefined until the desktop's IPC load delivers it and reactive
+    // afterwards, so this surface answers the moment the state settles — and a state that
+    // never settles stays silent, never a guessed surface.
+    const stored=ctx.storage.store("registration."+current.id,{schema:RegistrationState,initial:{state:"unknown"}})
+    createEffect(()=>{
+      if(closed||registrationStatusAsked.has(key))return
+      const settled=stored.value?.state
+      const availability=registrationAvailability()
+      const state=settled===undefined||settled==="unknown"
+        ?(availability===false?"unavailable":"unknown"):settled
+      if(state==="unknown"||state==="planner")return
+      // The unregistered decision needs the one-shot availability answer — an informed chat
+      // is defined by it — so an unanswered probe holds this surface unmarked until it lands.
+      if(state==="unregistered"&&availability===undefined)return
       registrationStatusAsked.add(key)
-      const session={id:now.id,directory}
-      // A mid-attempt state polls a bounded window — the watch's own race window bounds it in
-      // practice; a state that never settles stays silent, never a guessed surface.
-      for(let attempt=0;attempt<16;attempt++){
-        let state:string|undefined
-        try{
-          const result=await writhelmMain(PlannerRegistrationIpc).sessionStatus({session})
-          bridgeRecovered()
-          if(result.ok&&result.pageJSON){
-            const view=JSON.parse(result.pageJSON)
-            if(view?.kind==="planner-session-status"&&typeof view.state==="string")state=view.state
-          }
-        }catch{bridgeFailed()/* an unanswered status never surfaces; the command remains the honest path */}
-        if(closed||state===undefined)return
-        if(state==="error-unresolved"||state==="unavailable"){surfaceUnresolved(session,key,state==="unavailable");return}
-        if(state==="unregistered"){
-          // A fresh chat of an available installation is the offer's informed chat; everything
-          // else gets the persistent choice here, because an uninformed ordinary chat must not
-          // exist. An unreadable creation time is never treated as informed.
+      if(state==="error-unresolved"||state==="unavailable"){surfaceUnresolved(session,key,state==="unavailable");return}
+      if(state==="unregistered"){
+        // A fresh chat of an available installation is the offer's informed chat; everything
+        // else gets the persistent choice here, because an uninformed ordinary chat must not
+        // exist. An unreadable creation time is never treated as informed.
+        void (async()=>{
           let created:number|undefined
           try{created=(await ctx.servers.get("sidecar")?.client.session.get({sessionID:session.id}))?.time?.created}catch{}
           if(typeof created==="number"&&created>=registrationBaseline&&registrationAvailable())return
           surfaceUnregistered(session,key)
-          return
-        }
-        if(state!=="unknown")return
-        if(attempt<15)await new Promise(resolve=>setTimeout(resolve,1500))
+        })()
       }
-    }
-    void poll()
-    const timer=setInterval(()=>void poll(),2500)
-    onCleanup(()=>{closed=true;clearInterval(timer)})
+    })
+    onCleanup(()=>{closed=true})
   })
   ctx.add(LinkHandler, { priority: 50, match: link => ownsReviewReference(link.href), exists: link => !!exactLink(link.href) && !!link.session && link.session.key === ctx.sessions.current()?.key, open: link => {
     const target = exactLink(link.href), session = link.session

@@ -6,7 +6,7 @@ import { spawn } from "node:child_process"
 import { randomUUID, createHash } from "node:crypto"
 import { Schema } from "effect"
 import type { Caller, Ipc, IpcImpl, IpcSpec, Plugin } from "@opencode/plugin/gui"
-import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, PlannerServiceIpc, PlannerServiceStatusInput, PlannerServiceActionInput, Inputs, reply, Fault, requireThat, Bridge, BridgeEnvelope, BridgeMethods, type Session, type Reply, type Input } from "./contracts.js"
+import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, PlannerServiceIpc, PlannerServiceStatusInput, PlannerServiceActionInput, Inputs, reply, Fault, requireThat, Bridge, BridgeEnvelope, BridgeMethods, RegistrationState, type Session, type Reply, type Input, type RegistrationStateValue } from "./contracts.js"
 import { Controller } from "./controller.js"
 import { openProtected } from "./protected.js"
 import { prepareSetup, PublicSetupRunner, type JavaRuntime } from "./helper.js"
@@ -24,6 +24,7 @@ import {PlannerIncidents} from "./planner-incidents.js"
 import {exactLink} from "./link.js"
 import {ImportPresentation,ImportInputs} from "./contracts.js"
 import {ClientAdmission} from "./primary-rpc.js"
+import {controlPlaneOnlyInstallation} from "./planner-registration-server.js"
 import {PlannerRegistration,rpcFailure,isRpcUnavailable,type RefusalCode} from "./planner-registration.js"
 import {closedObject} from "./native-runtime-client.js"
 
@@ -118,8 +119,25 @@ export const main: Plugin.MainSetup = async ctx => {
     if (!connected && saved.value.root) { await controller.attach(await openProtected(saved.value.root, await projects(s))); connected = true }
   }
   const safe = async (body: () => Promise<Reply>) => { try { return await body() } catch (e) { return reply(e instanceof Fault ? e.code : "UNAVAILABLE") } }
+  /** P1 (H1-PLANNER-REGISTRATION-001, owner approval 2026-12-20): the control-plane-only
+   * marker of this installation, computed once per process from the trusted bootstrap.
+   * Conservative by construction — only a valid bootstrap whose named native registration
+   * file is exactly ENOENT answers true — so a full installation or any read failure keeps
+   * today's bounded-retry behavior. */
+  let controlPlaneOnlyChecked:Promise<boolean>|undefined
+  const controlPlaneOnly=(serveDirectory:string)=>controlPlaneOnlyChecked??=(async()=>{
+    if(automaticRoot===undefined)return false
+    try{return await controlPlaneOnlyInstallation(automaticRoot,serveDirectory)}
+    catch{return false}
+  })()
   const importOwner=async(session:Session,window:number)=>{
     requireThat(automatic,"UNCONFIGURED")
+    // P1 (owner approval 2026-12-20): a control-plane-only installation (A5) never hosts the
+    // governed admission RPC on any of its serves — the bootstrap names a native
+    // registration file the service never creates. The import owner surface settles
+    // honestly instead of hammering an RPC that cannot appear: one bounded check, one
+    // settled refusal, no admission loop, no bridge-down poisoning of every other surface.
+    if(await controlPlaneOnly(session.directory))throw new Fault("UNAVAILABLE")
     const bound=await automatic.get(session,window) // Verify actual caller and protected chat before RPC.
     // A restored chat need not have issued a prompt/tool or a new session event. Bring up
     // its existing model-free native runtime before owner fencing; this is not role/effect admission.
@@ -481,6 +499,28 @@ export const main: Plugin.MainSetup = async ctx => {
    * reports as never-attempted rather than silently ordinary. */
   type RedemptionOutcome={kind:"ok"}|{kind:"race-exhausted"}|{kind:"refused",code:RefusalCode,message:string}|{kind:"unavailable"}
   const redemptionOutcomes=new Map<string,RedemptionOutcome>()
+  /** P2 (owner approval 2026-12-20): the settled registration state of one chat, projected
+   * into the session's own plugin storage (key `registration.<sessionID>`) at the moment
+   * the outcome is recorded — the same states the former status polling window surfaced.
+   * The opencode server's storage is the delivery vehicle: the window's store for the same
+   * key reacts without polling, and the bridge stays a channel for actions. A projection
+   * failure never changes the outcome itself; the ledger and the command paths stay honest. */
+  const registrationStores=new Map<string,{set(next:{state:RegistrationStateValue}):void}>()
+  const projectRegistrationState=(sessionID:string,state:Exclude<RegistrationStateValue,"unknown">)=>{
+    try{
+      let store=registrationStores.get(sessionID)
+      if(store===undefined){
+        store=ctx.storage.store("registration."+sessionID,{schema:RegistrationState,initial:{state:"unknown"}})
+        registrationStores.set(sessionID,store)
+      }
+      store.set({state})
+    }catch{/* the projection never changes the redemption outcome itself */}
+    while(registrationStores.size>4096){
+      const oldest=registrationStores.keys().next().value
+      if(oldest===undefined)break
+      registrationStores.delete(oldest)
+    }
+  }
   const recordRedemptionOutcome=(sessionID:string,outcome:RedemptionOutcome)=>{
     redemptionOutcomes.set(sessionID,outcome)
     while(redemptionOutcomes.size>4096){
@@ -488,6 +528,10 @@ export const main: Plugin.MainSetup = async ctx => {
       if(oldest===undefined)break
       redemptionOutcomes.delete(oldest)
     }
+    projectRegistrationState(sessionID,outcome.kind==="ok"?"planner"
+      :outcome.kind==="unavailable"?"unavailable"
+      :outcome.kind==="race-exhausted"||outcome.code!=="PROJECT_UNREGISTERED"?"error-unresolved"
+      :"unregistered")
   }
   /** The watch's own logging is best-effort: a background observer must never break the
    * process (or a test's partial context) because a log sink is missing or rejects. */
