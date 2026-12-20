@@ -409,8 +409,11 @@ export function markSessionRedemptionStarted(sessionID:string):void{
   const settled=new Promise<void>(resolve=>{settle=resolve})
   pendingRedemptions.set(sessionID,{settled,settle,expiresAt:Date.now()+pendingRedemptionCapMillis,started:true})
 }
-/** Settle the pending redemption (the redeem RPC finished, whatever its outcome) and remove
- * the entry: later messages of the session never wait again. */
+/** Settle the pending redemption — the redeem question ended in a binding or a permanent
+ * refusal — and remove the entry: later messages of the session never wait again. A
+ * race-coded refusal (SESSION_UNCONFIRMED) does NOT settle it: the main boundary's own race
+ * window is still retrying exactly that code, so the entry lives to its own cap (aligned
+ * with that window) or to the attempt that finally resolves the question. */
 export function settleSessionRedemption(sessionID:string):void{
   const entry=pendingRedemptions.get(sessionID)
   if(entry===undefined)return
@@ -482,20 +485,32 @@ export function registerPlannerRegistrationRpc(ctx:Plugin.Context):Effect.Effect
     // Task E3 redemption hop. A session that already carries a binding answers from that
     // binding without any service round trip: the redeem endpoint is idempotent, so a
     // redelivered session.created (a durable stream a restarted main boundary re-reads)
-    // must not turn into a reload of redemptions. The pending entry settles whatever the
-    // outcome, exactly once per session.
+    // must not turn into a reload of redemptions. E-g-7b (owner directive 2026-12-20,
+    // measured live: the first message of a planner chat assembled ordinary ~150ms after
+    // the FIRST redeem refusal): the pending entry settles only on the binding, on a
+    // permanent refusal, or at its own cap. A race-coded refusal is one the main
+    // boundary's window is still retrying — settling on every RPC completion released the
+    // first message before the retry that would have bound it.
     redeem:(input:unknown,context:{error:RefusalErrorFactory})=>attempt(async()=>{
       const call=plannerRegistrationInput(input)
+      markSessionRedemptionStarted(call.session.id)
       try{
-        markSessionRedemptionStarted(call.session.id)
-        try{
-          const existing=await registeredSessionBinding(root,call.session.id)
-          if(existing!==undefined)
-            return {kind:"planner-registered" as const,sessionID:existing.sessionId,
-              projectId:existing.projectId,directory:existing.directory}
-        }catch{/* an unreadable binding custody falls through to the authoritative service call */}
-        return await redeemPlannerSession(root,ctx.location.directory,input)
-      }finally{settleSessionRedemption(call.session.id)}
+        const existing=await registeredSessionBinding(root,call.session.id)
+        if(existing!==undefined){
+          settleSessionRedemption(call.session.id)
+          return {kind:"planner-registered" as const,sessionID:existing.sessionId,
+            projectId:existing.projectId,directory:existing.directory}
+        }
+      }catch{/* an unreadable binding custody falls through to the authoritative service call */}
+      try{
+        const result=await redeemPlannerSession(root,ctx.location.directory,input)
+        settleSessionRedemption(call.session.id)
+        return result
+      }catch(error){
+        if(!(error instanceof PlannerRegistrationRefusal&&error.code==="SESSION_UNCONFIRMED"))
+          settleSessionRedemption(call.session.id)
+        throw error
+      }
     },context.error),
     // E-g-2: the health row the interface surfaces (the E-g-6 lifecycle section) read. One
     // read resolves this deployment's channel and answers its settled state; at most one

@@ -360,7 +360,7 @@ class PlannerRegistrationEndpointTest {
 
     @Test fun registrationRouteChecksProofAndObservesTheNamedServeOverHttp() {
         val work=Files.createDirectory(root.resolve("source"))
-        var agentMode="all"
+        var agentMode="all";var sessionAgent="build"
         val serve=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
         var sessionCalls=0;var infoCalls=0;var agentCalls=0
         fun respond(exchange:com.sun.net.httpserver.HttpExchange,payload:JsonValue) {
@@ -373,13 +373,20 @@ class PlannerRegistrationEndpointTest {
                 exchange.requestHeaders.getFirst("Authorization"))
             val id=exchange.requestURI.path.substringAfterLast('/')
             respond(exchange,obj("data" to obj("id" to str(id),"location" to obj("directory" to str(work.toString())),
-                "agent" to str("build"))))
+                "agent" to str(sessionAgent))))
         }
         serve.createContext("/api/info") {exchange ->infoCalls++;respond(exchange,obj("version" to str("2.4.2")))}
         serve.createContext("/api/agent") {exchange ->
             agentCalls++
             assertTrue(exchange.requestHeaders.entries.any {it.key.equals("x-opencode-directory",true) && it.value.isNotEmpty()})
-            respond(exchange,obj("data" to JArray(listOf(obj("name" to str("build"),"mode" to str(agentMode))))))
+            // Measured live on a stock 2.4.2 desktop serve (H1-PLANNER-REGISTRATION-001,
+            // 2026-12-20): /api/agent entries carry BOTH a lowercase id ("build") and a
+            // differently-cased display name ("Build"), and the session projection names its
+            // agent by the id. The second entry is the 2.2.5-era shape without an id, matched
+            // through its name.
+            respond(exchange,obj("data" to JArray(listOf(
+                obj("id" to str("build"),"name" to str("Build"),"mode" to str(agentMode)),
+                obj("name" to str("legacy"),"mode" to str("primary"))))))
         }
         serve.start()
         val git=Path.of("/usr/bin/git").toRealPath()
@@ -425,6 +432,14 @@ class PlannerRegistrationEndpointTest {
                     "registered-serves/${Digest.of("http://127.0.0.1:${serve.address.port}".toByteArray(Charsets.UTF_8)).hex}.serve")))
                 val elsewhere=Files.createDirectory(root.resolve("elsewhere"))
                 assertEquals(400,send(bytes=body(url="http://127.0.0.1:${serve.address.port}",directory=elsewhere)).statusCode())
+                // Both identifiers of one entry key the mode table: the display name (the
+                // 2.2.5-era session.agent shape) and the id (the measured 2.4.2 shape), and a
+                // name-only entry still matches through its name alone.
+                sessionAgent="Build"
+                assertEquals(200,send().statusCode())
+                sessionAgent="legacy"
+                assertEquals(200,send().statusCode())
+                sessionAgent="build"
                 agentMode="subagent"
                 assertEquals(400,send().statusCode())
                 endpoint.close()

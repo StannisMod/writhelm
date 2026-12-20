@@ -696,3 +696,60 @@ test("the registration RPC handlers fail with the declared structural REFUSED er
     else process.env.WRITHELM_WORKER_ROOT=previousWorker
   }finally{server.close()}
 })
+
+test("a race-coded redeem refusal keeps the planner gate waiting; success or a permanent refusal settles it",async()=>{
+  // E-g-7b (owner directive 2026-12-20, measured live on the 15b47bb4 stand): the first
+  // message of a planner chat assembled ordinary ~150ms after the FIRST redeem refusal —
+  // the handler settled the pending entry on every RPC completion, including the
+  // race-coded SESSION_UNCONFIRMED that the main boundary's own race window was still
+  // retrying. The entry must outlive exactly that code and settle only on the binding,
+  // a permanent refusal, or its own cap.
+  let fixture0:Awaited<ReturnType<typeof prepare>>|undefined
+  let mode:"race"|"ok"|"unregistered"="race"
+  const {server,origin}=await startService(()=>mode==="race"?{status:400,body:{
+    formatVersion:1,kind:"error",code:"SESSION_UNCONFIRMED"}}:mode==="unregistered"?{status:400,body:{
+    formatVersion:1,kind:"error",code:"PROJECT_UNREGISTERED"}}:{status:200,body:{
+    formatVersion:1,kind:"planner-registered",sessionID:"ses_gate_unit",
+    projectId:"00000000-0000-4000-a000-000000000004",directory:fixture0!.serveDirectory}})
+  try{
+    fixture0=await prepare("gate-settle",origin)
+    const fixture=fixture0
+    const previousPrimary=process.env.WRITHELM_PRIMARY_ROOT
+    const previousWorker=process.env.WRITHELM_WORKER_ROOT
+    process.env.WRITHELM_PRIMARY_ROOT=fixture.root
+    delete process.env.WRITHELM_WORKER_ROOT
+    let captured:Record<string,(input:unknown,context:unknown)=>Effect.Effect<unknown,unknown>>|undefined
+    const stubContext={
+      location:{directory:fixture.serveDirectory},
+      rpc:{register:(_definition:unknown,handlers:Record<string,(input:unknown,context:unknown)=>Effect.Effect<unknown,unknown>>)=>{
+        captured=handlers
+        return Effect.void
+      }},
+    } as unknown as Parameters<typeof registerPlannerRegistrationRpc>[0]
+    await Effect.runPromise(Effect.scoped(registerPlannerRegistrationRpc(stubContext)))
+    assert.ok(captured,"the RPC handlers were registered")
+    const context={error:(type:string,message:string,data:unknown)=>({type,message,data})}
+    beginSessionRedemption("ses_gate_unit",60000)
+    const refusal=await Effect.runPromise(Effect.flip(Effect.scoped(captured.redeem(
+      call(origin,"pw-123","ses_gate_unit",fixture.serveDirectory),context))))
+    assert.equal((refusal as {data?:{code?:unknown}}).data?.code,"SESSION_UNCONFIRMED")
+    assert.equal(await awaitSessionRedemption("ses_gate_unit",25),true,
+      "a race-coded refusal leaves the planner gate's pending entry waiting")
+    mode="ok";resetServiceHealth()
+    const settled=await Effect.runPromiseExit(Effect.scoped(captured.redeem(
+      call(origin,"pw-123","ses_gate_unit",fixture.serveDirectory),context)))
+    assert.ok(Exit.isSuccess(settled),"the retried redemption succeeds")
+    assert.equal(await awaitSessionRedemption("ses_gate_unit",25),false,
+      "the binding settles the entry: later messages never wait again")
+    beginSessionRedemption("ses_gate_permanent",60000)
+    mode="unregistered";resetServiceHealth()
+    const permanent=await Effect.runPromise(Effect.flip(Effect.scoped(captured.redeem(
+      call(origin,"pw-123","ses_gate_permanent",fixture.serveDirectory),context))))
+    assert.equal((permanent as {data?:{code?:unknown}}).data?.code,"PROJECT_UNREGISTERED")
+    assert.equal(await awaitSessionRedemption("ses_gate_permanent",25),false,
+      "a permanent refusal settles the entry immediately: an unregistered project's chat is ordinary at once")
+    process.env.WRITHELM_PRIMARY_ROOT=previousPrimary
+    if(previousWorker===undefined)delete process.env.WRITHELM_WORKER_ROOT
+    else process.env.WRITHELM_WORKER_ROOT=previousWorker
+  }finally{clearSessionRedemptions();server.close()}
+})

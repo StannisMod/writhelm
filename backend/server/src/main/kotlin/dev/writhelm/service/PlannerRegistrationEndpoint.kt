@@ -241,8 +241,18 @@ internal class TestClientPlannerServeReader:AutoCloseable {
             val modes=HashMap<String,String>()
             data.values.forEach {item ->
                 if(item is JObject) {
-                    val name=item.entries["name"]?.string();val mode=item.entries["mode"]?.string()
-                    if(name!=null && mode!=null)modes[name]=mode
+                    val mode=item.entries["mode"]?.string()
+                    if(mode!=null){
+                        // H1-PLANNER-REGISTRATION-001 (measured live 2026-12-20): the session
+                        // projection names its agent by the entry's id ("build"), while a stock
+                        // 2.4.2 serve's /api/agent entries also carry a display name of different
+                        // case ("Build"). Keying only by name made every redeem and register miss
+                        // the exact match and surface the permanent mismatch as the retryable
+                        // SESSION_UNCONFIRMED. Both identifiers come from the same entry; an entry
+                        // without id keeps its name key (the 2.2.5 shape).
+                        item.entries["name"]?.string()?.let {name -> modes[name]=mode}
+                        item.entries["id"]?.string()?.let {id -> modes[id]=mode}
+                    }
                 }
             }
             modes[session.agent] ?: throw ServiceFault("SESSION_UNCONFIRMED",400)
