@@ -327,3 +327,5 @@
 !/adapters/opencode/src/registered-controllers.ts
 !/adapters/opencode/src/registered-workers.ts
 !/adapters/opencode/tests/registered-workers.test.ts
+!/adapters/opencode/src/presentation-core.ts
+!/adapters/opencode/src/presentation-ports.ts
