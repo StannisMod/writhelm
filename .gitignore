@@ -333,3 +333,9 @@
 # propose, review, open approval, schema) on the registered satellite serve.
 !/adapters/opencode/src/registered-planning.ts
 !/adapters/opencode/tests/registered-planning.test.ts
+# H1-TUI-PARITY-001 T2: the terminal composition of the presentation core (the TUI
+# entry's own surfaces: ports from the TUI context, the in-process bridge seam, the
+# rule-B offer, the persistent registration banner) plus its ambient peer stubs and test.
+!/adapters/opencode/src/tui-presentation.ts
+!/adapters/opencode/src/tui-peer-stubs.d.ts
+!/adapters/opencode/tests/tui-presentation.test.ts

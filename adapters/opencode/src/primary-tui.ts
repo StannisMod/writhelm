@@ -3,6 +3,7 @@ import { Plugin } from "@opencode/plugin/tui"
 import { Service } from "@opencode/client/service"
 import { createHash } from "node:crypto"
 import { PlannerRegistration, isRpcUnavailable } from "./planner-registration.js"
+import type { TuiPresentation } from "./tui-presentation.js"
 
 /** Native New session is normally a lazy draft. Persist the ordinary user session before routing
  * to it, then register it as the project's Writhelm planner through the serve-side registration
@@ -132,13 +133,67 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
   return {create,initial,close(){closed=true}}
 }
 
+/** H1-TUI-PARITY-001 T2: the desktop-era hard hold (renderer destroy + process.exit(2),
+ * "no unmanaged fallback") is gone — owner decision D1 (2026-12-21) softens the TUI to
+ * the same persistent-choice model the desktop GUI lives in. The only hard refusal left
+ * in this entry is the version gate; everything else settles honestly through the
+ * composition's surfaces (the banner, its binds, the offer) or the host's own session
+ * surfaces. O3 fail-closed (owner 2026-12-21): without the launcher-delivered
+ * WRITHELM_PRIMARY_ROOT the entry contributes no surface at all — the creation flow and
+ * its session.new override included, so the host's own New session stays the untouched
+ * path — and no serve is even discovered — the gate runs before the composition is even
+ * loaded. That composition loads lazily behind the gates because its shared graph
+ * (presentation-core → contracts) runtime-imports @opencode/plugin/gui's Ipc.define, and
+ * the terminal host does not provide that entry to plugins: measured on the 2.2.5 CLI
+ * (opencode.log, role=cli: "plugin operation failed … is not provided by OpenCode;
+ * plugins must use the host's effect and @opencode/plugin modules"), the host supplies
+ * plugins only its own non-gui effect/@opencode/plugin modules and rejects gui loads
+ * resolved from the plugin's node_modules. A host refusal there is therefore a soft
+ * absent surface, never a plugin failure: the creation flow below is host-clean and
+ * keeps running, and the hold falls back to this entry's stderr witness. */
 export default Plugin.define({id:"writhelm-automatic-client-ui",async setup(ctx){
-  const lifecycle=registerAutomaticClientUI(ctx,async stage=>{
-    try{await ctx.renderer.idle();ctx.renderer.destroy()}finally{
-      process.stderr.write(`Writhelm session initialization held (${stage}); no unmanaged fallback. Retained creation intent is preserved.\n`)
-      process.exit(2)
-    }
-  })
-  await lifecycle.initial
-  return ()=>lifecycle.close()
+  if(!["2.2.5","2.4.2"].includes(ctx.app.version))throw Error("Writhelm test-client UI version is not qualified")
+  if(process.env.WRITHELM_PRIMARY_ROOT===undefined)return()=>{}
+  let presentation:TuiPresentation|undefined
+  try{
+    const{registerTuiPresentation}=await import("./tui-presentation.js")
+    presentation=registerTuiPresentation(ctx)
+  }catch(error){
+    process.stderr.write("writhelm-automatic-client-ui: the presentation composition is unavailable in this host ("+
+      String((error as {message?:unknown})?.message ?? error)+")\n")
+  }
+  const hold=async(stage:string)=>{
+    if(presentation!==undefined){await presentation.softCreationFailure(stage);return}
+    process.stderr.write("writhelm-automatic-client-ui: creation held at "+stage+
+      " (the presentation composition is unavailable in this host)\n")
+  }
+  let closed=false,flow:ReturnType<typeof registerAutomaticClientUI>|undefined
+  /** The creation flow keeps its pinned behavior statement-for-statement (retained
+   * intent, exact-chat retry, its own serve discovery and registration —
+   * tests/native-primary.test.ts). Only two things are composed around it: the hold
+   * callback is the composition's soft presentation, and the session.new command the
+   * flow registers is wrapped so an explicit retry stays possible after a failure — the
+   * flow's internal held latch never resets (its queueing semantics are pinned), but
+   * create() itself is idempotent through the retained intent, so the wrapper drives it
+   * directly and presents failures through the same soft surface. */
+  const wrappedContext:Plugin.Context={...ctx,keymap:{...ctx.keymap,
+    layer:(factory:Parameters<Plugin.Context["keymap"]["layer"]>[0])=>ctx.keymap.layer(()=>{
+      const built=factory()
+      return {...built,commands:(built.commands??[]).map(command=>{
+        if((command as {id?:unknown}).id!=="session.new")return command
+        return {...command,run:async()=>{
+          await flow?.initial.catch(()=>{})
+          if(closed||flow===undefined)return
+          try{await flow.create()}
+          catch{await hold("session-create")}
+        }}
+      })}
+    })}}
+  flow=registerAutomaticClientUI(wrappedContext,hold)
+  await flow.initial
+  return async()=>{
+    closed=true
+    try{flow?.close()}catch{/* teardown is best-effort, like the base flow's close */}
+    await presentation?.dispose()
+  }
 }})
