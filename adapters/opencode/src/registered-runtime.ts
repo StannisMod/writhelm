@@ -21,6 +21,7 @@ import {
   waitForSatelliteWorkerContext, type RegisteredAssignment, type RegisteredWorkerContext
 } from "./registered-workers.js"
 import { projectStatusPlanner, beginSessionRedemption, awaitSessionRedemption } from "./planner-registration-server.js"
+import { registerRegisteredPlanningTools } from "./registered-planning.js"
 
 /** Task E3 (E-d): the planner gate's bounded wait for a pending redemption. A healthy
  * redemption (main event hop, redeem RPC, service call and binding write) settles within a
@@ -266,19 +267,17 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
       event.effect = "deny"
       event.message = "Writhelm planner cannot execute project/OS actions; use the governed task/worker workflow"
     }))
+    // The planner request-lane (H1-PLANNER-REQUEST-LANE-001): knowledge_read, propose_document,
+    // request_review, open_approval and schema dispatch through a per-binding planning-knowledge
+    // channel built from the SAME registration records the work tools use (scoped agent key,
+    // service origin, satellite custody). The lane resolves its own dependencies from the
+    // trusted primary root — the bootstrap's selected contract schemas, the review-display and
+    // approval-delivery records the interface surfaces read by binding — and any unresolved
+    // dependency leaves it honestly absent, never a broken serve.
+    registrations.push(await registerRegisteredPlanningTools(ctx, root, serveDirectory, requests, reads))
     // Tools still NOT registered on the satellite, each with the concrete channel/object it
-    // lacks (full re-pointing is A4/B work with its own gates):
-    // - writhelm_knowledge_read, writhelm_propose_document, writhelm_request_review: their
-    //   handlers live in the governed governor (native-primary.ts) and dispatch through
-    //   NativeCredentialRegistry.planningKnowledgeChannel — a service-verified controller
-    //   credential plus controller-connection epoch custody under the governed serve's native
-    //   root — and ModelKnowledge/review-display custody; the registration records carry
-    //   neither a native custody root nor host/epoch identity, so no honest knowledge channel
-    //   exists on this serve yet.
-    // - writhelm_open_approval: approval panel delivery requires the ApprovalDelivery custody
-    //   the governed activation owns (re-pointed by binding in A4).
-    // - writhelm_schema: the installation-selected contract schemas are wired into the governed
-    //   governor's configuration, not into the registration records.
+    // lacks (full re-pointing is A4/B work with its own gates; the machine-checkable list
+    // lives in registered-planning.ts satelliteInstructionExclusions):
     // - writhelm_request_launch_order: the native owner-order/launch-admission lane
     //   (owner-orders custody plus NativeLaunchAdmission of the governed runtime); the
     //   satellite's worker chain relies on the service's own admission plus the registration

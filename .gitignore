@@ -329,3 +329,7 @@
 !/adapters/opencode/tests/registered-workers.test.ts
 !/adapters/opencode/src/presentation-core.ts
 !/adapters/opencode/src/presentation-ports.ts
+# H1-PLANNER-REQUEST-LANE-001: per-binding planner request-family tools (knowledge read,
+# propose, review, open approval, schema) on the registered satellite serve.
+!/adapters/opencode/src/registered-planning.ts
+!/adapters/opencode/tests/registered-planning.test.ts
