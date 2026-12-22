@@ -11,14 +11,15 @@ import assert from "node:assert/strict"
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import * as http from "node:http"
-import { createHash, randomBytes } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { registerRegisteredSessionsRuntime } from "../src/registered-runtime.js"
 import { registeredSessionDirectory } from "../src/registered-sessions.js"
-import { registeredPlanningResolver, satelliteInstructionExclusions } from "../src/registered-planning.js"
+import { registeredPlanningResolver } from "../src/registered-planning.js"
 import { LinuxWorkRequestCustody } from "../src/connected-tools.js"
-import { primaryInstructions } from "../src/native-primary.js"
+import { primaryInstructions, primaryTools } from "../src/native-primary.js"
+import { registerTuiOwnerOrder } from "../src/primary-tui.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { ReviewDisplayCustody } from "../src/review-display-custody.js"
 import { ApprovalDelivery } from "../src/approval-delivery.js"
@@ -57,7 +58,7 @@ const startService = (respond: (call: ServiceCall) => { status: number; body: st
 }
 
 interface Fixture {
-  root: string; serve: string; directory: string; sessionId: string; target: string
+  root: string; serve: string; directory: string; sessionId: string; target: string; controllerId: string
   storeId: string; projectId: string; agentToken: string; ownerToken: string
 }
 
@@ -79,7 +80,7 @@ const displayFor = async (fixture: Fixture) => {
 
 /** The satellite topology a real registered serve has: enrollment custody for the binding plus
  * the trusted automatic bootstrap the schema source and the satellite branch itself read. */
-const prepare = async (prefix: string, origin: string, withBootstrap = true): Promise<Fixture> => {
+const prepare = async (prefix: string, origin: string, withBootstrap = true, controllerId = id(3)): Promise<Fixture> => {
   const area = await fs.mkdtemp(path.join(base, prefix + "-"))
   const root = path.join(area, "primary")
   const serve = path.join(area, "serve")
@@ -92,7 +93,7 @@ const prepare = async (prefix: string, origin: string, withBootstrap = true): Pr
   await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
   await fs.mkdir(target, { mode: 0o700 })
   // Keys sorted exactly as the service's enrollment broker writes them.
-  await fs.writeFile(path.join(target, "binding.json"), JSON.stringify({ controllerId: id(3), directory,
+  await fs.writeFile(path.join(target, "binding.json"), JSON.stringify({ controllerId, directory,
     formatVersion: 1, projectId, projectRoot: directory, sessionId: session, storeId }))
   await fs.writeFile(path.join(target, "profile.json"), JSON.stringify({ active: { credentialId: id(5), token: ownerToken },
     agent: { credentialId: agentCredentialId, principalId: id(6), token: agentToken },
@@ -106,7 +107,7 @@ const prepare = async (prefix: string, origin: string, withBootstrap = true): Pr
       enrollmentProof: randomBytes(32).toString("base64url"), clientPolicyFile: path.join(area, "policy.json"),
       schemas: { "knowledge-command1": schemaBundle("knowledge-command1"), "knowledge-read1": schemaBundle("knowledge-read1") } }))
   }
-  return { root, serve, directory, sessionId: session, target, storeId, projectId, agentToken, ownerToken }
+  return { root, serve, directory, sessionId: session, target, controllerId, storeId, projectId, agentToken, ownerToken }
 }
 
 /** Promise-plugin context double: captures the context hooks, the tools added through the
@@ -116,12 +117,15 @@ const harness = async (prefix: string) => {
   const serve = await fs.mkdtemp(path.join(base, prefix + "-"))
   const tools = new Map<string, { name: string; input: unknown; execute(input: unknown, actual: ToolContext): Promise<{ content?: unknown; metadata?: Record<string, unknown> }> }>()
   const contextHooks: Array<(event: unknown) => Promise<void>> = []
+  const idleHooks: Array<(event: { sessionID: string; background: readonly { sessionID: string }[] }) => Promise<void>> = []
+  const rpcRegistrations: Array<{ spec: unknown; handlers: Record<string, (input: unknown) => Promise<unknown>> }> = []
   const sessions = new Map<string, { location: { directory: string }; parentID?: string; fork?: boolean; revert?: boolean }>()
   const ctx = {
     location: { directory: serve },
     session: {
-      hook: async (name: string, callback: (event: unknown) => Promise<void>) => {
-        if (name === "context") contextHooks.push(callback)
+      hook: async (name: string, callback: (event: never) => Promise<void>) => {
+        if (name === "context") contextHooks.push(callback as (event: unknown) => Promise<void>)
+        else if (name === "experimental.idle") idleHooks.push(callback as unknown as (event: { sessionID: string; background: readonly { sessionID: string }[] }) => Promise<void>)
         return { dispose: async () => { } }
       },
       get: async ({ sessionID }: { sessionID: string }) => {
@@ -142,8 +146,14 @@ const harness = async (prefix: string) => {
     permission: {
       hook: async (_name: string, _callback: (event: unknown) => Promise<void>) => ({ dispose: async () => { } }),
     },
+    rpc: {
+      register: async (spec: unknown, handlers: Record<string, (input: unknown) => Promise<unknown>>) => {
+        rpcRegistrations.push({ spec, handlers })
+        return { dispose: async () => { } }
+      },
+    },
   } as unknown as Plugin.Context
-  return { serve, tools, contextHooks, sessions, ctx }
+  return { serve, tools, contextHooks, idleHooks, rpcRegistrations, sessions, ctx }
 }
 
 const event = (sessionID: string, extraTools: string[] = []) => ({
@@ -154,6 +164,11 @@ const planning = ["writhelm_knowledge_read", "writhelm_propose_document", "writh
   "writhelm_open_approval", "writhelm_schema"]
 const workSurface = ["writhelm_work_command", "writhelm_work_contract", "writhelm_work_read",
   "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_status"]
+const cycleTools = ["writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_staged_task",
+  "writhelm_resume_task", "writhelm_prepare_checks", "writhelm_project_checks", "writhelm_prepare_dispatch",
+  "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_prepare_review_inputs",
+  "writhelm_resume_review_inputs", "writhelm_start_candidate_review", "writhelm_candidate_review_report",
+  "writhelm_recovery_status", "writhelm_request_launch_order"] as const
 const actual = (sessionID: string) => ({ sessionID, messageID: "msg_planning", id: "call_planning",
   signal: new AbortController().signal }) as unknown as ToolContext
 
@@ -167,9 +182,15 @@ const material = (reference: unknown) => ({ reference, fragments: [{ text: "hell
 const readReply = (operation: string, data: unknown) => JSON.stringify({ formatVersion: 1, kind: "read",
   basis: { algorithm: "sha1", hex: "a".repeat(40) }, operation, data })
 const errorReply = (code: string) => JSON.stringify({ formatVersion: 1, kind: "error", code })
-const settledReply = () => JSON.stringify({ formatVersion: 1, kind: "settled",
-  identity: { requestKey: id(40), projectId: null, principalId: id(41), operation: "submit_review" },
-  outcome: { kind: "success" } })
+/** A truthful settled command receipt echoes the command's projectId/operation/requestKey —
+ * the canonical service contract NativePlannerActivity.after verifies on the planner lane. */
+const settledReply = (commandRaw?: string) => {
+  const command = commandRaw ? JSON.parse(commandRaw) : undefined
+  return JSON.stringify({ formatVersion: 1, kind: "settled",
+    identity: { requestKey: command?.requestKey ?? id(40), projectId: command?.projectId ?? null,
+      principalId: id(41), operation: command?.operation ?? "submit_review" },
+    outcome: { kind: "success" } })
+}
 const requestRecord = (projectId: string, requestId: string) => ({ family: "requests", key: requestId, formatVersion: 1,
   payload: { projectId, requestDigest: "c".repeat(64), packetDigest: "d".repeat(64) } })
 const reviewBundle = (projectId: string, requestId: string, items: Array<{ id: string; target: unknown }>) => ({
@@ -186,26 +207,39 @@ test("the planning lane registers on a trusted bootstrap; unregistered and diver
   const double = await harness("planning-serve-surface")
   double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
   const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
+  const all26 = [...workSurface, ...planning, ...cycleTools]
   try {
-    assert.deepEqual([...double.tools.keys()].sort(), [...workSurface, ...planning].sort(),
-      "the satellite surface is the work/worker surface plus the whole request lane")
-    // Unregistered chats keep ordinary tools only; the new lane is cut exactly like the rest.
-    const unknown = event("ses_ordinary_planning", [...planning, "writhelm_work_read"])
+    assert.equal(new Set(all26).size, 26, "6 workSurface (incl. status) + 5 planning + 15 cycle tools are distinct")
+    assert.equal(cycleTools.length, 15)
+    assert.equal(double.tools.size, 26)
+    assert.deepEqual([...double.tools.keys()].sort(), [...all26].sort(),
+      "trusted bootstrap satellite surface is work/worker (6) + request lane (5) + cycle tools (15) = 26 tools")
+    assert.deepEqual([...double.tools.keys()].sort(),
+      [...new Set([...primaryTools].filter(n => n.startsWith("writhelm_")).concat("writhelm_status"))].sort(),
+      "the 26 tools are exactly the 25 primaryTools writhelm_* tools plus satellite writhelm_status")
+    // Unregistered chats keep ordinary tools only; all 26 planner tools are cut.
+    const unknown = event("ses_ordinary_planning", all26)
     for (const hook of double.contextHooks) await hook(unknown)
     assert.deepEqual(Object.keys(unknown.tools).sort(), ["bash", "edit"])
+    for (const name of all26) assert.ok(!(name in unknown.tools), name + " is hidden from unregistered chats")
     assert.equal(unknown.system.length, 1)
-    // A live session diverging from its registration is cut the same way.
+    // A live session diverging from its registration is cut the same way (all 26 cut, no instructions).
     double.sessions.set(fixture.sessionId, { location: { directory: "/somewhere/else/entirely" }, parentID: undefined, fork: false, revert: false })
-    const diverged = event(fixture.sessionId, planning)
+    const diverged = event(fixture.sessionId, all26)
     for (const hook of double.contextHooks) await hook(diverged)
     assert.deepEqual(Object.keys(diverged.tools).sort(), ["bash", "edit"])
-    // The registered chat keeps the full planner surface and the planner instructions.
+    for (const name of all26) assert.ok(!(name in diverged.tools), name + " is hidden from diverged chats")
+    assert.ok(!diverged.system.some(item => item.text.startsWith(primaryInstructions)), "no primaryInstructions for a diverged chat")
+    // The registered live chat sees all 26 tools plus read-only ordinary tools, and exact instructions.
     double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
-    const registered = event(fixture.sessionId, [...planning, "read", "write", "shell"])
+    const registered = event(fixture.sessionId, [...all26, "read", "glob", "grep", "question", "write", "shell"])
     for (const hook of double.contextHooks) await hook(registered)
-    assert.deepEqual(Object.keys(registered.tools).sort(), [...planning, "read"].sort())
-    assert.ok(registered.system.at(-1)!.text.startsWith(primaryInstructions))
-    assert.ok(registered.system.at(-1)!.text.endsWith("Canonical projectId: " + fixture.projectId))
+    assert.deepEqual(Object.keys(registered.tools).sort(), [...all26, "read", "glob", "grep", "question"].sort())
+    assert.ok(registered.tools["writhelm_prepare_task"] && registered.tools["writhelm_prepare_project"])
+    assert.equal(registered.system.at(-1)!.text, primaryInstructions + "\nCanonical projectId: " + fixture.projectId)
+    // H1-10 hook count stays 3 (no extra context hook from cycle/idle additions).
+    assert.equal(double.contextHooks.length, 3, "exactly 3 context hooks on the satellite")
+    assert.equal(double.idleHooks.length, 1, "exactly 1 experimental.idle hook per location")
   } finally { await runtime.dispose() }
 })
 
@@ -241,9 +275,9 @@ test("knowledge reads dispatch through the per-binding agent key and retain read
 
 test("propose_document composes the canonical command, retains original bytes and keeps deterministic identities", async () => {
   const { server, origin, seen } = await startService(call =>
-    call.url === "/api/v1/commands" ? { status: 200, body: settledReply() } : { status: 200, body: errorReply("NOT_FOUND") })
+    call.url === "/api/v1/commands" ? { status: 200, body: settledReply(call.raw) } : { status: 200, body: errorReply("NOT_FOUND") })
   try {
-    const fixture = await prepare("planning-propose", origin)
+    const fixture = await prepare("planning-propose", origin, true, randomUUID())
     const double = await harness("planning-serve-propose")
     double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
     const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
@@ -274,7 +308,7 @@ test("propose_document composes the canonical command, retains original bytes an
 test("request_review waits for the interface language, then submits and requests the native panel through the delivery journal", async () => {
   const { server, origin, seen } = await startService(call => {
     const body = JSON.parse(call.raw)
-    if (call.url === "/api/v1/commands") return { status: 200, body: settledReply() }
+    if (call.url === "/api/v1/commands") return { status: 200, body: settledReply(call.raw) }
     if (body.operation === "read_clause")
       return { status: 200, body: readReply("read_clause", material(clauseReference(body.projectId))) }
     if (body.operation === "read_request")
@@ -286,7 +320,7 @@ test("request_review waits for the interface language, then submits and requests
       reviewBundle(body.projectId, body.subject.id, command.payload.draft.items.map((item: { id: string; target: unknown }) => item))) }
   })
   try {
-    const fixture = await prepare("planning-review", origin)
+    const fixture = await prepare("planning-review", origin, true, randomUUID())
     const double = await harness("planning-serve-review")
     double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
     const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
@@ -445,16 +479,32 @@ test("instruction consistency: every writhelm_* the planner instructions name is
   double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
   const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
   try {
-    // The live finding this regression pins: instructions promising tools the surface lacks.
+    // Anti-lying contract without any exclusion list: instructions are only delivered when
+    // every writhelm_* tool they name is genuinely registered on this serve.
     const named = [...new Set([...primaryInstructions.matchAll(/writhelm_[a-z_]+/g)].map(match => match[0]))]
-    assert.ok(named.length >= 15, "the instructions name a substantial tool family")
-    const missing = named.filter(name => !double.tools.has(name) && !Object.hasOwn(satelliteInstructionExclusions, name))
-    assert.deepEqual(missing, [], "every named tool is on the satellite surface or explicitly excluded with a reason")
-    // The request lane this task delivers is registered, not excluded.
+    assert.equal(named.length, 20, "primaryInstructions names the pinned 20 writhelm_* tools")
+    const primaryWrithelmTools = new Set([...primaryTools].filter(n => n.startsWith("writhelm_")))
+    assert.equal(primaryWrithelmTools.size, 25, "primaryTools carries exactly 25 writhelm_* tools")
+    const missingNamed = named.filter(name => !double.tools.has(name))
+    assert.deepEqual(missingNamed, [], "every tool named in primaryInstructions is actually registered on the satellite")
+    const missingPrimary = [...primaryWrithelmTools].filter(name => !double.tools.has(name))
+    assert.deepEqual(missingPrimary, [], "every primaryTools writhelm_* tool is registered on the satellite")
     for (const name of planning) assert.ok(double.tools.has(name), name + " is registered on the satellite surface")
-    // The exclusion list stays honest: nothing on it may silently become registered.
-    const stale = Object.keys(satelliteInstructionExclusions).filter(name => double.tools.has(name))
-    assert.deepEqual(stale, [], "no excluded tool is registered on the satellite surface")
+    assert.deepEqual([...double.tools.keys()].sort(), [...workSurface, ...planning, ...cycleTools].sort(),
+      "all 26 planner tools are registered with zero exclusions")
+
+    const registered = event(fixture.sessionId, [...double.tools.keys(), "bash", "edit", "write", "shell", "read", "glob", "grep", "question"])
+    for (const hook of double.contextHooks) await hook(registered)
+    const visible = Object.keys(registered.tools)
+    for (const name of [...named, ...primaryWrithelmTools])
+      assert.ok(visible.includes(name), name + " is visible to the bound planner and not cut by plannerToolAllowed")
+    for (const ordinary of ["question", "read", "glob", "grep"])
+      assert.ok(visible.includes(ordinary), ordinary + " stays visible to the planner")
+    for (const cut of ["bash", "edit", "write", "shell"])
+      assert.ok(!visible.includes(cut), cut + " is cut from the planner surface")
+    assert.equal(registered.system.length, 2)
+    assert.equal(registered.system.at(-1)!.text, primaryInstructions + "\nCanonical projectId: " + fixture.projectId,
+      "primaryInstructions text is delivered verbatim, never edited or filtered")
   } finally { await runtime.dispose() }
 })
 
@@ -465,10 +515,177 @@ test("without the trusted bootstrap the planning lane is honestly absent and the
   const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
   try {
     assert.deepEqual([...double.tools.keys()].sort(), [...workSurface].sort(),
-      "the prior satellite surface is unchanged when the schema source is unavailable")
+      "the work/worker surface stays unchanged when the trusted bootstrap is unavailable")
     const registered = event(fixture.sessionId, [...workSurface, "read"])
     for (const hook of double.contextHooks) await hook(registered)
-    assert.ok(registered.system.at(-1)!.text.startsWith(primaryInstructions))
+    assert.ok(!registered.system.some(item => item.text.startsWith(primaryInstructions)),
+      "a degraded surface without the full planner tools must never receive instructions promising them")
+    assert.equal(registered.system.length, 1)
     assert.deepEqual(Object.keys(registered.tools).sort(), [...workSurface, "read"].sort())
   } finally { await runtime.dispose() }
+})
+
+test("sendKnowledge journals paired planner-intent and planner-settled records through the real planner custody", async () => {
+  const controllerId = randomUUID()
+  const { server, origin, seen } = await startService(call =>
+    call.url === "/api/v1/commands" ? { status: 200, body: settledReply(call.raw) } : { status: 200, body: errorReply("NOT_FOUND") })
+  try {
+    const fixture = await prepare("planning-activity-pair", origin, true, controllerId)
+    const double = await harness("planning-serve-activity-pair")
+    double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+    const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
+    try {
+      const input = { intentId: "prop-activity", context: "normative context", clauses: [{ id: "c-1", title: "Title", text: "Body text" }] }
+      const reply = await double.tools.get("writhelm_propose_document")!.execute(input, actual(fixture.sessionId))
+      assert.match(String(reply.content), /Proposal is canonically settled; reference delivery held/)
+      const storeDir = path.join(fixture.root, "controllers", "controller-" + controllerId, "planner-state")
+      const store = new LinuxNativeCustody(storeDir, [fixture.directory])
+      await store.initialize()
+      const intents = await store.scan("planner-intent")
+      const settled = await store.scan("planner-settled")
+      assert.equal(intents.length, 1, "exactly one planner-intent recorded for the original command")
+      assert.equal(settled.length, 1, "planner-settled is paired 1:1 with planner-intent")
+      const intent = JSON.parse(intents[0]!.raw)
+      const done = JSON.parse(settled[0]!.raw)
+      assert.equal(intent.operation, "propose_revision")
+      assert.equal(intent.scope.sessionID, fixture.sessionId)
+      assert.equal(intent.scope.controllerId, controllerId)
+      assert.equal(done.operation, intent.operation)
+      assert.equal(done.requestKey, intent.requestKey)
+      assert.equal(done.commandDigest, intent.commandDigest)
+      assert.equal(done.success, true)
+      // An unbound session never resolves a planner channel and never writes planner-intent.
+      await assert.rejects(double.tools.get("writhelm_propose_document")!.execute(input, actual("ses_unbound_activity")),
+        /held at controller-selection/)
+      assert.equal((await store.scan("planner-intent")).length, 1)
+      assert.equal(seen.filter(c => c.url === "/api/v1/commands").length, 1, "only the bound planner command reached HTTP")
+    } finally { await runtime.dispose() }
+  } finally { server.close() }
+})
+
+test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.confirm and cleans up idempotently", async () => {
+  const previousRoot = process.env.WRITHELM_PRIMARY_ROOT
+  const primaryRoot = await fs.mkdtemp(path.join(base, "tui-owner-order-root-"))
+  process.env.WRITHELM_PRIMARY_ROOT = primaryRoot
+  const sessionID = "ses_tui_order_owner", directory = "/work/tui-order-project"
+  const proposalId = "11111111-2222-4333-8444-555555555555", proposalDigest = "a".repeat(64)
+  const taskId = "66666666-7777-4888-8999-000000000000"
+  const pageJSON = JSON.stringify({
+    selection: { proposalId, planRefJSON: "{}", tasks: [{ taskJSON: JSON.stringify({ family: "task-revisions", key: { projectId: id(2), taskId, revision: 0 }, digest: "b".repeat(64) }), after: [] }] },
+    proposalDigest, expectedDecision: "", selected: false,
+    records: [JSON.stringify({ data: { payload: { objective: "Fix \u001b[31mred\u001b[0m auth\nwith newline" } } })],
+  })
+  const pendingView = { ok: true, code: "OK", pageJSON }
+  const emptyView = { ok: true, code: "OK", pageJSON: "" }
+  try {
+    const dialogCalls: Array<{ title: string; options: Array<{ title: string; value: string; description?: string }> }> = []
+    const confirmCalls: Array<{ title: string; message: string }> = []
+    const scriptedChoices: Array<string | undefined> = []
+    const scriptedConfirms: Array<boolean | undefined> = []
+    const scriptedViews: Array<typeof pendingView | { ok: boolean; code: string; pageJSON: string }> = []
+    const rpcCalls: Array<{ method: string; input: unknown; options: unknown }> = []
+    const toasts: Array<{ variant?: string; title?: string; message: string }> = []
+    let slotDisposed = 0
+    let slotRender: (() => unknown) | undefined
+    let capturedLayer: { enabled?: boolean | (() => boolean); commands?: Array<{ id?: string; enabled?: boolean | (() => boolean); run: () => unknown }> } | undefined
+    const ctx = {
+      app: { version: "2.2.5" },
+      keymap: { layer: (factory: () => NonNullable<typeof capturedLayer>) => { capturedLayer = factory() } },
+      client: {
+        session: { get: async ({ sessionID: sid }: { sessionID: string }) => ({ id: sid, location: { directory } }) },
+        rpc: (_token: unknown) => ({
+          view: async (input: unknown, options: unknown) => {
+            rpcCalls.push({ method: "view", input, options })
+            return scriptedViews.length ? scriptedViews.shift() : pendingView
+          },
+          select: async (input: unknown, options: unknown) => {
+            rpcCalls.push({ method: "select", input, options })
+            return { ok: true, code: "OK" }
+          },
+        }),
+      },
+      ui: {
+        router: { current: () => ({ type: "session", sessionID }) },
+        slot: (claim: { render: () => unknown }) => { slotRender = claim.render; return () => { slotDisposed++ } },
+        dialog: {
+          select: async (req: { title: string; options: Array<{ title: string; value: string; description?: string }> }) => {
+            dialogCalls.push(req)
+            return scriptedChoices.shift()
+          },
+          confirm: async (req: { title: string; message: string }) => {
+            confirmCalls.push(req)
+            return scriptedConfirms.shift()
+          },
+        },
+        toast: { show: (t: { variant?: string; title?: string; message: string }) => { toasts.push(t) } },
+      },
+    } as unknown as Parameters<typeof registerTuiOwnerOrder>[0]
+
+    // Without WRITHELM_PRIMARY_ROOT the surface is a no-op and registers nothing.
+    delete process.env.WRITHELM_PRIMARY_ROOT
+    const noopClose = registerTuiOwnerOrder(ctx)
+    await noopClose()
+    assert.equal(capturedLayer, undefined)
+
+    process.env.WRITHELM_PRIMARY_ROOT = primaryRoot
+    const close = registerTuiOwnerOrder(ctx)
+    try {
+      const getLayer = (): typeof capturedLayer => capturedLayer
+      const cmd = getLayer()?.commands?.find((c: { id?: string }) => c.id === "writhelm-owner-order") as unknown as { enabled: () => boolean; run: () => Promise<void> } | undefined
+      assert.ok(cmd, "keymap command writhelm-owner-order is registered")
+      assert.equal(typeof cmd.enabled, "function")
+      assert.equal(cmd.enabled(), true)
+      assert.ok(slotRender && slotRender() === null, "initial banner is empty")
+      assert.equal(rpcCalls.length, 0, "registration does not fire an immediate background RPC")
+
+      // 1. Confirm cancelled (false) -> zero select RPC, one menu select, one confirm.
+      scriptedChoices.push("choose")
+      scriptedConfirms.push(false)
+      await cmd.run()
+      assert.equal(rpcCalls.filter(r => r.method === "select").length, 0)
+      assert.equal(dialogCalls.length, 1)
+      assert.equal(confirmCalls.length, 1)
+      for (const option of dialogCalls[0]!.options) {
+        assert.ok(!option.title.includes("\u001b") && !(option.description ?? "").includes("\u001b"),
+          "ANSI escape sequences from task objective are stripped from dialog options")
+      }
+      assert.ok(dialogCalls[0]!.options.some(o => o.title.includes("Fix red auth")), "sanitized objective remains readable")
+
+      // 2. Confirm dismissed (undefined / Esc) -> still zero select RPC.
+      scriptedChoices.push("choose")
+      scriptedConfirms.push(undefined)
+      await cmd.run()
+      assert.equal(rpcCalls.filter(r => r.method === "select").length, 0)
+      assert.equal(dialogCalls.length, 2)
+      assert.equal(confirmCalls.length, 2)
+
+      // 3. Explicit confirm (true) -> exactly one select RPC with exact payload and location, success toast.
+      scriptedChoices.push("choose")
+      scriptedConfirms.push(true)
+      await cmd.run()
+      const selectCalls = rpcCalls.filter(r => r.method === "select")
+      assert.equal(selectCalls.length, 1)
+      assert.deepEqual(selectCalls[0]!.input, { sessionID, proposalId, proposalDigest, expectedDecision: "" })
+      const selectOptions = selectCalls[0]!.options as { location?: { directory?: string }; signal?: unknown }
+      assert.deepEqual(selectOptions.location, { directory })
+      assert.ok(selectOptions.signal instanceof AbortSignal)
+      assert.ok(toasts.some(t => t.variant === "success" && t.message === "Порядок выбран. Запуск всё ещё требует текущего допуска сервиса."))
+
+      // 4. Empty pending view and unavailable view -> toasts only, no extra dialog or select.
+      scriptedViews.push(emptyView, { ok: false, code: "STALE_VIEW", pageJSON: "" })
+      const dialogsBefore = dialogCalls.length
+      await cmd.run()
+      await cmd.run()
+      assert.equal(dialogCalls.length, dialogsBefore)
+      assert.equal(rpcCalls.filter(r => r.method === "select").length, 1)
+      assert.ok(toasts.some(t => t.message === "Нет ожидающего выбора порядка запуска для этого чата."))
+      assert.ok(toasts.some(t => t.message === "Панель недоступна: STALE_VIEW"))
+    } finally { await close() }
+    assert.equal(slotDisposed, 1)
+    await close()
+    assert.equal(slotDisposed, 1, "cleanup is idempotent")
+  } finally {
+    if (previousRoot === undefined) delete process.env.WRITHELM_PRIMARY_ROOT
+    else process.env.WRITHELM_PRIMARY_ROOT = previousRoot
+  }
 })

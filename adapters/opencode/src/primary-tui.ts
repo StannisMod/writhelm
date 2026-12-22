@@ -3,7 +3,227 @@ import { Plugin } from "@opencode/plugin/tui"
 import { Service } from "@opencode/client/service"
 import { createHash } from "node:crypto"
 import { PlannerRegistration, isRpcUnavailable } from "./planner-registration.js"
+import { OwnerOrderRpc } from "./primary-rpc.js"
 import type { TuiPresentation } from "./tui-presentation.js"
+
+/** Native owner-order UI surface (variant T1, GUI-free, .cjs-free). The owner opens the dialog
+ * explicitly by keymap command/palette/slash; a read-only 5s poller only updates the banner and
+ * sends at most one soft toast per new proposal digest, never calls select and never mutates
+ * permissions. All server calls go to this TUI's own serve via OwnerOrderRpc for the currently
+ * routed session; the server resolves binding, project and agent key from sessionID itself. */
+export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
+  if(process.env.WRITHELM_PRIMARY_ROOT===undefined)return async()=>{}
+  let closed=false,bannerText:string|null=null,timer:ReturnType<typeof setInterval>|undefined,offSlot:(()=>void)|undefined
+  const abort=new AbortController()
+  const lastToastBySession=new Map<string,string>()
+  const sanitizeText=(value:unknown,max:number):string=>{
+    if(typeof value!=="string")return ""
+    return value.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g,"").replace(/\x1b/g,"")
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g," ").replace(/\s+/g," ").trim().slice(0,max)
+  }
+  const sanitizeCode=(value:unknown):string=>{
+    const code=sanitizeText(value,64)
+    return /^[A-Za-z0-9_]{1,64}$/.test(code)?code:"UNAVAILABLE"
+  }
+  const currentSessionID=():string|undefined=>{
+    try{const route=ctx.ui.router.current();return route.type==="session"?route.sessionID:undefined}
+    catch{return undefined}
+  }
+  const sessionLocation=async(sessionID:string):Promise<{directory:string}|undefined>=>{
+    try{
+      const info=await ctx.client.session.get({sessionID})
+      const directory=(info as {location?:{directory?:unknown}}).location?.directory
+      return typeof directory==="string"&&directory.length>0?{directory}:undefined
+    }catch{return undefined}
+  }
+  interface OrderTaskLine{readonly title:string;readonly description:string;readonly detail:string}
+  interface OrderPageView{
+    readonly proposalId:string;readonly proposalDigest:string;readonly expectedDecision:string
+    readonly selected:boolean;readonly taskCount:number;readonly lines:readonly OrderTaskLine[]
+  }
+  const safeParseView=(reply:unknown):{ok:boolean;code:string;pageJSON:string}|undefined=>{
+    if(!reply||typeof reply!=="object")return undefined
+    const r=reply as {ok?:unknown;code?:unknown;pageJSON?:unknown}
+    if(typeof r.ok!=="boolean"||typeof r.code!=="string"||typeof r.pageJSON!=="string")return undefined
+    return {ok:r.ok,code:r.code,pageJSON:r.pageJSON}
+  }
+  const parsePage=(pageJSON:string):OrderPageView|undefined=>{
+    try{
+      const raw:unknown=JSON.parse(pageJSON)
+      if(!raw||typeof raw!=="object")return undefined
+      const page=raw as {selection?:unknown;proposalDigest?:unknown;expectedDecision?:unknown;selected?:unknown;records?:unknown}
+      if(!page.selection||typeof page.selection!=="object")return undefined
+      const selection=page.selection as {proposalId?:unknown;tasks?:unknown}
+      if(typeof selection.proposalId!=="string"||!selection.proposalId||typeof page.proposalDigest!=="string"||!page.proposalDigest)return undefined
+      if(!Array.isArray(selection.tasks)||!selection.tasks.length||!Array.isArray(page.records))return undefined
+      if(page.records.length!==selection.tasks.length)return undefined
+      const tasks:Array<{after:string[];taskId:string}>=[],indexByTaskId=new Map<string,number>()
+      for(let i=0;i<selection.tasks.length;i++){
+        const t:unknown=selection.tasks[i]
+        if(!t||typeof t!=="object")return undefined
+        const row=t as {taskJSON?:unknown;after?:unknown}
+        if(typeof row.taskJSON!=="string"||!Array.isArray(row.after))return undefined
+        const after:string[]=[]
+        for(const id of row.after){if(typeof id!=="string")return undefined;after.push(id)}
+        let taskId=""
+        try{
+          const ref:unknown=JSON.parse(row.taskJSON)
+          const key=ref&&typeof ref==="object"?(ref as {key?:unknown}).key:undefined
+          const id=key&&typeof key==="object"?(key as {taskId?:unknown}).taskId:undefined
+          if(typeof id==="string")taskId=id
+        }catch{/* display falls back to task position */}
+        if(taskId)indexByTaskId.set(taskId,i+1)
+        tasks.push({after,taskId})
+      }
+      const lines:OrderTaskLine[]=[]
+      for(let i=0;i<tasks.length;i++){
+        const t=tasks[i]!
+        let title="",objective=""
+        try{
+          const rawRecord:unknown=page.records[i]
+          const rec:unknown=typeof rawRecord==="string"?JSON.parse(rawRecord):rawRecord
+          const data=rec&&typeof rec==="object"?(rec as {data?:unknown}).data:undefined
+          const payload=data&&typeof data==="object"?(data as {payload?:unknown}).payload:undefined
+          if(payload&&typeof payload==="object"){
+            const p=payload as {objective?:unknown;title?:unknown}
+            if(typeof p.title==="string"&&p.title.trim())title=sanitizeText(p.title,120)
+            if(!title)title=sanitizeText(p.objective,120)
+            if(typeof p.objective==="string")objective=sanitizeText(p.objective,380)
+          }
+        }catch{/* fall back to task identity below */}
+        if(!title)title=t.taskId?"task "+sanitizeText(t.taskId,48):"задача "+(i+1)
+        const afterText=t.after.length
+          ?"После запуска задач: "+t.after.map(id=>indexByTaskId.has(id)?String(indexByTaskId.get(id)):sanitizeText(id,12)).join(", ")
+          :"Без ограничения порядка владельцем"
+        const detail=sanitizeText(`Задача ${i+1}${t.taskId?" ("+t.taskId+")":""}: ${objective||title}. ${afterText}.`,500)
+        lines.push({title:sanitizeText(`${i+1}. ${title} · ${afterText}`,200),description:detail,detail})
+      }
+      return {proposalId:selection.proposalId,proposalDigest:page.proposalDigest,
+        expectedDecision:typeof page.expectedDecision==="string"?page.expectedDecision:"",
+        selected:page.selected===true,taskCount:tasks.length,lines}
+    }catch{return undefined}
+  }
+  const openDialog=async():Promise<void>=>{
+    if(closed)return
+    const sessionID=currentSessionID()
+    const location=sessionID?await sessionLocation(sessionID):undefined
+    if(closed)return
+    if(!sessionID||!location){
+      ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Откройте зарегистрированный чат планировщика, чтобы выбрать порядок запуска."})
+      return
+    }
+    const rpcOptions=()=>({location:{directory:location.directory},signal:AbortSignal.any([abort.signal,AbortSignal.timeout(20000)])})
+    let reply:unknown
+    try{reply=await ctx.client.rpc(OwnerOrderRpc).view({sessionID},rpcOptions())}
+    catch{
+      if(!closed)ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Панель недоступна: RPC"})
+      return
+    }
+    if(closed)return
+    const view=safeParseView(reply)
+    if(!view||!view.ok){
+      ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Панель недоступна: "+sanitizeCode(view?view.code:"UNAVAILABLE")})
+      return
+    }
+    if(view.pageJSON===""){
+      ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Нет ожидающего выбора порядка запуска для этого чата."})
+      return
+    }
+    const page=parsePage(view.pageJSON)
+    if(!page){
+      ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Панель недоступна: STALE_VIEW"})
+      return
+    }
+    while(!closed){
+      const options:Array<{title:string;value:string;description?:string;disabled?:boolean}>=page.lines.map((line,i)=>({
+        title:line.title,value:"inspect:"+i,description:line.description,
+      }))
+      if(!page.selected)options.push({title:"Выбрать показанный точный порядок запуска",value:"choose",
+        description:sanitizeText("Точный proposalId "+page.proposalId+"; выбор не отменяет проверки допуска сервиса",200)})
+      else options.push({title:"Порядок уже выбран владельцем (просмотр)",value:"already-selected",
+        description:"Этот точный порядок запуска уже выбран; повторный выбор не требуется",disabled:true})
+      options.push({title:"Закрыть",value:"close",description:"Закрыть без изменения порядка"})
+      const choice=await ctx.ui.dialog.select<string>({
+        title:"Порядок запуска Writhelm"+(page.selected?" (уже выбран)":""),options,
+      }).catch(()=>undefined)
+      if(!choice||choice==="close"||closed)return
+      if(choice.startsWith("inspect:")){
+        const index=Number(choice.slice("inspect:".length))
+        if(Number.isInteger(index)&&index>=0&&index<page.lines.length)
+          ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm — задача "+(index+1),message:page.lines[index]!.detail})
+        continue
+      }
+      if(choice!=="choose")continue
+      const confirmed=await ctx.ui.dialog.confirm({
+        title:"Подтвердить точный порядок запуска?",
+        message:sanitizeText(`Будет выбран предложенный порядок из ${page.taskCount} задач (proposal ${page.proposalId}). Выбор записывается владельцем; запуск всё ещё требует текущего допуска сервиса.`,1000),
+        label:{confirm:"Подтвердить",cancel:"Отмена"},
+      }).catch(()=>undefined)
+      // A cancelled confirmation closes the dialog without writing any owner decision.
+      if(confirmed!==true||closed)return
+      let selected:unknown
+      try{selected=await ctx.client.rpc(OwnerOrderRpc).select({
+        sessionID,proposalId:page.proposalId,proposalDigest:page.proposalDigest,expectedDecision:page.expectedDecision,
+      },rpcOptions())}catch{selected=undefined}
+      if(closed)return
+      if(selected&&typeof selected==="object"&&(selected as {ok?:unknown}).ok===true){
+        bannerText=null
+        ctx.ui.toast.show({variant:"success",title:"Порядок запуска Writhelm",message:"Порядок выбран. Запуск всё ещё требует текущего допуска сервиса."})
+      }else{
+        const code=selected&&typeof selected==="object"?sanitizeCode((selected as {code?:unknown}).code):"UNAVAILABLE"
+        ctx.ui.toast.show({variant:"error",title:"Порядок запуска Writhelm",message:"Выбор не подтверждён: "+code})
+      }
+      return
+    }
+  }
+  ctx.keymap.layer(()=>({
+    mode:"global",priority:50,enabled:()=>!closed,
+    commands:[{
+      id:"writhelm-owner-order",title:"Порядок запуска Writhelm",group:"Writhelm",bind:"<leader>wo",
+      description:"Показать предложенный порядок запуска Writhelm и подтвердить выбор владельца.",
+      palette:true,slash:{name:"writhelm_owner_order"},
+      enabled:()=>!closed&&currentSessionID()!==undefined,
+      run:async()=>{if(!closed)await openDialog().catch(()=>{})},
+    }],
+  }))
+  offSlot=ctx.ui.slot({append:"session.composer.top",render:()=>{try{return closed?null:bannerText}catch{return null}}})
+  const tick=async():Promise<void>=>{
+    if(closed)return
+    try{
+      const sessionID=currentSessionID()
+      if(!sessionID){bannerText=null;return}
+      const location=await sessionLocation(sessionID)
+      if(!location||closed)return
+      const reply:unknown=await ctx.client.rpc(OwnerOrderRpc).view({sessionID},
+        {location:{directory:location.directory},signal:AbortSignal.any([abort.signal,AbortSignal.timeout(10000)])})
+      if(closed)return
+      const view=safeParseView(reply)
+      if(!view||!view.ok||view.pageJSON===""){bannerText=null;return}
+      const page=parsePage(view.pageJSON)
+      if(!page){bannerText=null;return}
+      bannerText=page.selected?null:"Writhelm: ждёт выбора порядка запуска [<leader>wo]"
+      if(!page.selected&&lastToastBySession.get(sessionID)!==page.proposalDigest){
+        lastToastBySession.set(sessionID,page.proposalDigest)
+        if(lastToastBySession.size>32){
+          const oldest=lastToastBySession.keys().next().value
+          if(oldest!==undefined)lastToastBySession.delete(oldest)
+        }
+        ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",
+          message:"Предложен новый порядок запуска. Откройте «Порядок запуска Writhelm» (<leader>wo), чтобы посмотреть граф и выбрать порядок."})
+      }
+    }catch{/* soft poll failure never rejects into host */}
+  }
+  timer=setInterval(()=>{void tick()},5000)
+  timer.unref()
+  return async()=>{
+    if(closed)return
+    closed=true
+    if(timer!==undefined)clearInterval(timer)
+    abort.abort()
+    try{offSlot?.()}catch{/* teardown is best-effort */}
+    bannerText=null
+  }
+}
 
 /** Native New session is normally a lazy draft. Persist the ordinary user session before routing
  * to it, then register it as the project's Writhelm planner through the serve-side registration
@@ -163,6 +383,9 @@ export default Plugin.define({id:"writhelm-automatic-client-ui",async setup(ctx)
     process.stderr.write("writhelm-automatic-client-ui: the presentation composition is unavailable in this host ("+
       String((error as {message?:unknown})?.message ?? error)+")\n")
   }
+  let closeOwnerOrder:(()=>Promise<void>)|undefined
+  try{closeOwnerOrder=registerTuiOwnerOrder(ctx)}
+  catch{process.stderr.write("writhelm-owner-order-ui: owner order surface unavailable in this host\n")}
   const hold=async(stage:string)=>{
     if(presentation!==undefined){await presentation.softCreationFailure(stage);return}
     process.stderr.write("writhelm-automatic-client-ui: creation held at "+stage+
@@ -193,6 +416,7 @@ export default Plugin.define({id:"writhelm-automatic-client-ui",async setup(ctx)
   flow=registerAutomaticClientUI(wrappedContext,hold)
   await flow.initial
   return async()=>{
+    try{await closeOwnerOrder?.()}catch{/* teardown is best-effort */}
     closed=true
     try{flow?.close()}catch{/* teardown is best-effort, like the base flow's close */}
     await presentation?.dispose()

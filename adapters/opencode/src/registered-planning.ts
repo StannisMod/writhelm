@@ -17,6 +17,7 @@ import { selectReviewDisplay } from "./review-display.js"
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
 import { closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
+import type { NativePlannerActivity } from "./native-planner-progress.js"
 
 /** Planner request-lane on the registered satellite (H1-PLANNER-REQUEST-LANE-001): the
  * knowledge-read / propose / review / open-approval / schema tools a registered chat's
@@ -34,31 +35,24 @@ import { closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-c
 const bootstrapKeys = ["formatVersion", "storeId", "serviceOrigin", "nativeOrigin", "nativeRegistrationFile",
   "enrollmentProof", "clientPolicyFile", "schemas"] as const
 
-/** Instruction-consistency contract (the live finding this task closes): every writhelm_*
- * tool the delivered planner instructions name must exist on this serve's registered surface
- * or be recorded here with the concrete governed machinery it still lacks. The regression
- * test in tests/registered-planning.test.ts enforces this mechanically, so a future
- * instruction edit can never again promise a tool the satellite does not carry without an
- * explicit recorded decision. The request-lane family this task registers is deliberately
- * NOT here; the entries below are the governed-only surfaces re-pointing is still pending
- * for (A4/B work with their own gates). */
-export const satelliteInstructionExclusions: Readonly<Record<string, string>> = Object.freeze({
-  writhelm_request_launch_order: "owner decision 2026-12-21: per-binding launch admission is a separate design (the governor's single controllerSessionID plus NativeLaunchAdmission)",
-  writhelm_recovery_status: "governed recovery machinery (continuation/worker-reconstruction state of startProtectedNativeRuntime)",
-  writhelm_prepare_project: "governed preparation stack (deployment custody and model qualification of startProtectedNativeRuntime)",
-  writhelm_prepare_task: "governed preparation stack (task preparation custody of startProtectedNativeRuntime)",
-  writhelm_prepare_staged_task: "governed preparation stack (task preparation custody of startProtectedNativeRuntime)",
-  writhelm_resume_task: "governed preparation stack (retained task preparation recovery of startProtectedNativeRuntime)",
-  writhelm_prepare_checks: "governed project-check profile machinery of startProtectedNativeRuntime",
-  writhelm_project_checks: "governed project-check profile machinery of startProtectedNativeRuntime",
-  writhelm_prepare_dispatch: "governed dispatch-plan preparation machinery of startProtectedNativeRuntime",
-  writhelm_activate_dispatch: "governed dispatch activation and retained-plan reconciliation of startProtectedNativeRuntime",
-  writhelm_activate_candidate: "governed candidate assembly/check machinery of startProtectedNativeRuntime",
-  writhelm_prepare_review_inputs: "governed composed-review basis machinery of startProtectedNativeRuntime",
-  writhelm_resume_review_inputs: "governed composed-review basis recovery of startProtectedNativeRuntime",
-  writhelm_start_candidate_review: "governed service-bound reviewer lifecycle of startProtectedNativeRuntime",
-  writhelm_candidate_review_report: "governed reviewer report custody of startProtectedNativeRuntime",
-})
+/** The trusted automatic bootstrap's custody and current raw record, validated against the
+ * closed eight-key shape and formatVersion 1. This is the single trust criterion shared by the
+ * request lane and the cycle tool surface: absent record returns undefined, while a corrupt or
+ * unreadable bootstrap throws to the caller's own catch. */
+export async function readSatelliteTrustedBootstrap(root: string, serveDirectory: string): Promise<{ bootstrap: LinuxNativeCustody; raw: string } | undefined> {
+  const bootstrap = new LinuxNativeCustody(path.join(root, "bootstrap"), [serveDirectory])
+  await bootstrap.initialize()
+  const raw = await bootstrap.read("automatic-bootstrap", "current")
+  if (raw === undefined) return undefined
+  const cfg = closedObject(exactJSON(raw, () => { throw new Error("bootstrap integrity") }), bootstrapKeys)
+  if (!isLosslessNumber(cfg.formatVersion) || cfg.formatVersion.value !== "1") throw new Error("bootstrap integrity")
+  return { bootstrap, raw }
+}
+
+/** Quiet boolean view of the trusted bootstrap criterion for registration gating. */
+export async function hasSatelliteTrustedBootstrap(root: string, serveDirectory: string): Promise<boolean> {
+  try { return (await readSatelliteTrustedBootstrap(root, serveDirectory)) !== undefined } catch { return false }
+}
 
 /** Custody identity of this chat's planning-knowledge lane: the registration's exact
  * store/project/controller/session, in the same JSON shape the work channel's identity uses,
@@ -156,11 +150,13 @@ const openApproval = async (requestId: string, actual: ToolContext, channel: Reg
  * channel. Original-command retention is the channel's own custody discipline (the retained
  * bytes are the resume path after an uncertain reply), the ready-review gate keeps raw legacy
  * review commands recovery-only, and a settled review request asks for the native panel
- * exactly like the governed lane. No planner-activity journal exists on the satellite; the
- * service receipt is the record. */
+ * exactly like the governed lane. When plannerActivityFor resolves an activity journal for this
+ * caller, each command is journaled before dispatch and after the original service reply (exact
+ * governed pairing); without it the channel retention and service receipt remain the record. */
 const sendKnowledge = async (raw: string, actual: ToolContext, channel: RegisteredPlanningChannel,
   reads: ModelReads, reviewDisplay: ReviewDisplayCustody | undefined, approvalDelivery: ApprovalDelivery | undefined,
-  typedAuthoring: boolean) => {
+  typedAuthoring: boolean,
+  plannerActivityFor?: (actual: ToolContext) => Promise<Pick<NativePlannerActivity, "before" | "after"> | undefined>) => {
   const command = exactJSON(raw, nativeUnavailable)
   if (!planningKnowledgeCommands.has(command.operation) || command.projectId !== channel.binding.projectId) nativeUnavailable()
   if (["request_approval", "submit_review"].includes(command.operation)) {
@@ -169,7 +165,13 @@ const sendKnowledge = async (raw: string, actual: ToolContext, channel: Register
       throw new ReviewPreparationHold("READY_REVIEW_REQUIRED",
         "New reviews must use writhelm_request_review with complete exact targets, normative context and interface-language presentation. Raw legacy commands are recovery-only.")
   }
-  const result = await channel.send("commands", raw, actual.signal)
+  let original = raw
+  const activity = plannerActivityFor ? await plannerActivityFor(actual) : undefined
+  const result = await channel.send("commands", raw, actual.signal, activity ? async retained => {
+    original = retained
+    await activity.before(retained)
+  } : undefined)
+  if (activity) await activity.after(original, result)
   if (["request_approval", "submit_review"].includes(command.operation) && approvalDelivery) {
     const outcome = exactJSON(result, nativeUnavailable)
     if (outcome.kind === "settled" && outcome.outcome?.kind === "success") {
@@ -192,18 +194,18 @@ const sendKnowledge = async (raw: string, actual: ToolContext, channel: Register
  * share (retained keys are namespaced per lane identity). Any unresolved dependency degrades
  * to an absent surface — the serve's plugin load and every other tool stay intact. */
 export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root: string, serveDirectory: string,
-  requests: WorkRequestCustody, reads: ModelReads | undefined): Promise<{ dispose(): Promise<void> }> {
+  requests: WorkRequestCustody, reads: ModelReads | undefined,
+  plannerActivityFor?: (actual: ToolContext) => Promise<Pick<NativePlannerActivity, "before" | "after"> | undefined>):
+  Promise<{ dispose(): Promise<void>; addedTools: readonly string[] }> {
+  const addedTools: string[] = []
   try {
     if (typeof root !== "string" || !path.isAbsolute(root) || reads === undefined) throw new Error("planning lane dependencies unavailable")
     // The schema source is the installation's own selection, never an invented bundle and
     // never a governed-config path: the trusted bootstrap plus its contract-release records,
     // resolved by the same function the governed primary server uses.
-    const bootstrap = new LinuxNativeCustody(path.join(root, "bootstrap"), [serveDirectory])
-    await bootstrap.initialize()
-    const raw = await bootstrap.read("automatic-bootstrap", "current")
-    if (raw === undefined) throw new Error("planning lane schema source unavailable")
-    const cfg = closedObject(exactJSON(raw, () => { throw new Error("bootstrap integrity") }), bootstrapKeys)
-    if (!isLosslessNumber(cfg.formatVersion) || cfg.formatVersion.value !== "1") throw new Error("bootstrap integrity")
+    const loaded = await readSatelliteTrustedBootstrap(root, serveDirectory)
+    if (!loaded) throw new Error("planning lane schema source unavailable")
+    const { bootstrap, raw } = loaded
     const schemas = await selectedContractSchemas(bootstrap, raw)
     if (!Object.keys(schemas).length) throw new Error("planning lane schema source empty")
     // Shared per-binding display and delivery custody: the same primary-root records the
@@ -224,7 +226,8 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
     const resolver = registeredPlanningResolver(root, requests)
     const modelKnowledge = new ModelKnowledge(reads)
     const registration = await ctx.tool.transform(editor => {
-      editor.add({ name: "writhelm_knowledge_read",
+      const add = (tool: Parameters<typeof editor.add>[0]) => { editor.add(tool); addedTools.push(tool.name) }
+      add({ name: "writhelm_knowledge_read",
         description: "Typed current-authorized knowledge read with FLAT parameters: operation plus its named parameters (cursor, pageSize, pendingOnly, documentId, revisionId, clauseId, id, exact digests), or an exact wr1_ reference. Never nest or JSON-encode parameters; the adapter composes the exact subject and injects project/version. Readable output by default; no manual hashes or latest fallback. Operation help uses writhelm_schema(name='knowledge-read1').",
         input: typedKnowledgeReadInput,
         execute: async (input, actual: ToolContext) => {
@@ -239,7 +242,7 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
           }
         }, options: { codemode: false } })
       for (const [name, operation] of [["writhelm_propose_document", "propose_document"], ["writhelm_request_review", "request_review"]] as const)
-        editor.add({ name, description: operation === "propose_document"
+        add({ name, description: operation === "propose_document"
            ? "Propose English contract clauses: one independently discussable norm per permanent ID, not one topic section. context is a normative dependency, NOT introductory prose. Adapter prepares exact bytes/spans/digests. Stable intentId retries the SAME proposal; not approval."
            : "Request review of exact sources. New requests need reviewLanguage + complete presentations with sourceLanguage=en. Initial unapproved normative context must be both a context reference and a decision item. Substantive alternatives/consequences may be empty; no answer-button or workflow filler. Stable intentId; never approves.",
            input: operationSchema("authoring", operation), execute: async (input, actual: ToolContext) => {
@@ -248,7 +251,7 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
                const channel = await resolver.resolve(actual)
                if (channel === undefined) nativeUnavailable()
                phase = "knowledge-channel"
-               const send = async (raw: string) => { phase = "command-admission"; return sendKnowledge(raw, actual, channel, reads, reviewDisplay, approvalDelivery, true) }
+               const send = async (raw: string) => { phase = "command-admission"; return sendKnowledge(raw, actual, channel, reads, reviewDisplay, approvalDelivery, true, plannerActivityFor) }
                return await (operation === "propose_document"
                  ? modelKnowledge.propose(input, channel, actual.sessionID, actual.signal, send)
                  : modelKnowledge.review(input, channel, actual.sessionID, actual.signal, send,
@@ -266,7 +269,7 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
                throw error
              }
            }, options: { codemode: false } })
-      if (approvalDelivery) editor.add({ name: "writhelm_open_approval",
+      if (approvalDelivery) add({ name: "writhelm_open_approval",
         description: "Open an existing exact approval in this chat's native panel. Supply only requestId; the adapter resolves and checks immutable request/packet digests. No owner decision is submitted. requested is not rendered/approved.",
         input: { type: "object", additionalProperties: false, required: ["requestId"], properties: { requestId: { type: "string", maxLength: 36 } } },
         execute: async (input, actual: ToolContext) => {
@@ -280,7 +283,7 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
               "Await the canonical owner resolution; panel delivery is not approval."),
             metadata: { writhelmReviewReference: value.reference } }
         }, options: { codemode: false } })
-      editor.add({ name: "writhelm_schema", description: "Compact operation/definition help. Default is an index, never a source dump. Optional diagnostic source pages use file and offset. No external filesystem read or source-code knowledge required for typed authoring.",
+      add({ name: "writhelm_schema", description: "Compact operation/definition help. Default is an index, never a source dump. Optional diagnostic source pages use file and offset. No external filesystem read or source-code knowledge required for typed authoring.",
         input: { type: "object", additionalProperties: false, required: ["name"], properties: { name: { type: "string", enum: Object.keys(schemas) },
           operation: { type: "string", maxLength: 128 }, definition: { type: "string", maxLength: 128 }, file: { type: "string", maxLength: 256 }, offset: { type: "integer", minimum: 0 } } },
         execute: async (input, actual: ToolContext) => {
@@ -291,9 +294,9 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
         }, options: { codemode: false } })
     })
     await ctx.tool.reload()
-    return registration
+    return { async dispose() { await registration.dispose() }, addedTools }
   } catch {
     process.stderr.write("Writhelm registered-session planning tools unavailable on this serve\n")
-    return { async dispose() { /* nothing was registered */ } }
+    return { async dispose() { /* nothing was registered */ }, addedTools: [] }
   }
 }

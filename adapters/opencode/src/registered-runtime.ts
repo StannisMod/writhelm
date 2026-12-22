@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { createHash } from "node:crypto"
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import { Effect } from "effect"
@@ -14,14 +15,22 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { ModelReads } from "./model-read.js"
 import { primaryInstructions } from "./native-primary.js"
 import { contextJSON } from "./native-context-codec.js"
-import { nativeUnavailable } from "./native-runtime-client.js"
+import { nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
+import { exactJSON } from "./strict-json.js"
 import {
   ensureRegisteredWorkerContext, recoverRegisteredWorkerContexts, registeredAssignmentPreflight,
-  registeredAssignmentResolver, registeredAssignmentRole, registeredStatus, satelliteRegisteredAssignment,
+  registeredAssignmentResolver, registeredAssignmentRole, registeredPlannerActivityFor, registeredStatus,
+  satelliteRegisteredAssignment,
   waitForSatelliteWorkerContext, type RegisteredAssignment, type RegisteredWorkerContext
 } from "./registered-workers.js"
 import { projectStatusPlanner, beginSessionRedemption, awaitSessionRedemption } from "./planner-registration-server.js"
-import { registerRegisteredPlanningTools } from "./registered-planning.js"
+import { hasSatelliteTrustedBootstrap, registerRegisteredPlanningTools } from "./registered-planning.js"
+import { addPlannerCycleTools, type PlannerCycleCallContext } from "./native-runtime.js"
+import { ProjectPreparationHold } from "./project-preparation.js"
+import { retainAndPublishReviewInputs, originalReviewInputJudgment } from "./native-review-inputs.js"
+import { sendContext } from "./native-context-protocol.js"
+import { OwnerOrderRpc } from "./primary-rpc.js"
+import { OwnerOrderHold, type NativeOwnerOrder } from "./native-owner-order.js"
 
 /** Task E3 (E-d): the planner gate's bounded wait for a pending redemption. A healthy
  * redemption (main event hop, redeem RPC, service call and binding write) settles within a
@@ -72,15 +81,40 @@ export function registeredWorkResolver(root: string, requests: WorkRequestCustod
   } }
 }
 
+const ASSIGNMENT_GATE_OPS = new Set(["bind_assignment", "rebind_assignment", "replace_isolated_assignment"])
+const isLaunchAdmissionOp = (op: unknown, payload: any): boolean =>
+  op === "reserve_assignment" || (typeof op === "string" && ASSIGNMENT_GATE_OPS.has(op)) ||
+  (op === "request_native_transition" && ["start", "resume"].includes(payload?.transition))
+
+/** The 15 planner-cycle tools supplied by the shared addPlannerCycleTools factory. */
+export const SATELLITE_CYCLE_TOOL_NAMES = [
+  "writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_staged_task", "writhelm_resume_task",
+  "writhelm_prepare_checks", "writhelm_project_checks", "writhelm_prepare_dispatch", "writhelm_activate_dispatch",
+  "writhelm_activate_candidate", "writhelm_prepare_review_inputs", "writhelm_resume_review_inputs",
+  "writhelm_start_candidate_review", "writhelm_candidate_review_report", "writhelm_recovery_status",
+  "writhelm_request_launch_order",
+] as const
+
+const closedRpcInput = (value: unknown, keys: string): Record<string, unknown> | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  return Object.keys(value).sort().join(",") === keys ? value as Record<string, unknown> : undefined
+}
+
 export interface RegisteredSessionsRuntime { dispose(): Promise<void> }
+
+export interface RegisteredSatelliteRuntimeDeps {
+  ensureWorkerContext?: (ctx: Plugin.Context, root: string, binding: RegisteredSessionBinding) => Promise<RegisteredWorkerContext>
+}
 
 /** Promise-context core of the satellite layer: the session-keyed context gate plus the work
  * tools it exposes. Every fallible step degrades honestly — an unreadable custody leaves the
  * event untouched for that request (the per-execute resolver still refuses execution), and a
  * failed read-reference store leaves work reads in canonical mode — never a broken chat. */
-export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, root: string): Promise<RegisteredSessionsRuntime> {
+export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, root: string,
+  deps: RegisteredSatelliteRuntimeDeps = {}): Promise<RegisteredSessionsRuntime> {
   if (typeof root !== "string" || !path.isAbsolute(root)) throw new Error("registered-session runtime requires an absolute primary root")
   const registrations: Array<{ dispose(): Promise<void> }> = []
+  const ensureContext = deps.ensureWorkerContext ?? ensureRegisteredWorkerContext
   const serveDirectory = await fs.realpath(ctx.location.directory)
   // Satellite-owned operational custody inside the trusted primary root — the placement the
   // desktop main process already uses for import-owner — kept outside this serve's coding tree.
@@ -116,6 +150,8 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
     return plannerLiveBinding(sessionID, bound)
   }
   try {
+    const registeredToolNames = new Set<string>()
+    let instructionSurfaceComplete = false
     registrations.push(await ctx.session.hook("context", async event => {
       let binding: RegisteredSessionBinding | undefined
       try { binding = await registeredSessionBinding(root, event.sessionID) }
@@ -166,7 +202,7 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
       // double-gate the execution of anything that still reaches them. A cut tool the model
       // cannot name is the first gate; the execution gates are the second.
       for (const name of Object.keys(event.tools)) if (!plannerToolAllowed(name)) delete event.tools[name]
-      event.system.push({ type: "text", text: primaryInstructions + "\nCanonical projectId: " + binding.projectId })
+      if (instructionSurfaceComplete) event.system.push({ type: "text", text: primaryInstructions + "\nCanonical projectId: " + binding.projectId })
     }))
     // Assignment admission (B2): every location instance routes its own events for sessions a
     // satellite worker context owns through that context's governed admission machinery — the
@@ -267,39 +303,76 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
       event.effect = "deny"
       event.message = "Writhelm planner cannot execute project/OS actions; use the governed task/worker workflow"
     }))
-    // The planner request-lane (H1-PLANNER-REQUEST-LANE-001): knowledge_read, propose_document,
-    // request_review, open_approval and schema dispatch through a per-binding planning-knowledge
-    // channel built from the SAME registration records the work tools use (scoped agent key,
-    // service origin, satellite custody). The lane resolves its own dependencies from the
-    // trusted primary root — the bootstrap's selected contract schemas, the review-display and
-    // approval-delivery records the interface surfaces read by binding — and any unresolved
-    // dependency leaves it honestly absent, never a broken serve.
-    registrations.push(await registerRegisteredPlanningTools(ctx, root, serveDirectory, requests, reads))
-    // Tools still NOT registered on the satellite, each with the concrete channel/object it
-    // lacks (full re-pointing is A4/B work with its own gates; the machine-checkable list
-    // lives in registered-planning.ts satelliteInstructionExclusions):
-    // - writhelm_request_launch_order: the native owner-order/launch-admission lane
-    //   (owner-orders custody plus NativeLaunchAdmission of the governed runtime); the
-    //   satellite's worker chain relies on the service's own admission plus the registration
-    //   gate (owner decision noted as an open question for B).
-    // - writhelm_prepare_project, writhelm_prepare_task, writhelm_prepare_staged_task,
-    //   writhelm_prepare_checks, writhelm_prepare_dispatch, writhelm_activate_dispatch,
-    //   writhelm_activate_candidate, writhelm_prepare_review_inputs,
-    //   writhelm_resume_review_inputs, writhelm_start_candidate_review,
-    //   writhelm_candidate_review_report, writhelm_project_checks, writhelm_resume_task,
-    //   writhelm_recovery_status: registered only inside startProtectedNativeRuntime; their
-    //   handlers close over governed-serve machinery the registration records cannot name.
-    //   writhelm_prepare_worker and writhelm_start_worker ARE delivered here (B2) through the
-    //   satellite worker contexts; writhelm_status is the read-only planner view.
-    // - writhelm_import_command, writhelm_import_read: importer-role tools gated by the
-    //   governed import-mode machinery.
+    // On a trusted bootstrap the satellite surface carries the full planner family: the three
+    // work tools plus prepare_worker/start_worker/status, the request lane (when its own schema
+    // and delivery dependencies resolve) and the 15 cycle tools from addPlannerCycleTools.
+    // writhelm_import_command/import_read stay importer-mode only and are not part of planner
+    // instructions. primaryInstructions are delivered verbatim ONLY when every writhelm_* tool
+    // they name was actually registered on this serve (instructionSurfaceComplete below).
+    const plannerActivityFor = async (actual: ToolContext) => {
+      let b: RegisteredSessionBinding | undefined
+      try { b = await registeredSessionBinding(root, actual.sessionID) } catch { return undefined }
+      if (!b || b.sessionId !== actual.sessionID) return undefined
+      if (await plannerLiveBinding(actual.sessionID, b) === undefined) return undefined
+      const { activity } = await registeredPlannerActivityFor(root, b)
+      return activity
+    }
+    const planningRegistration = await registerRegisteredPlanningTools(ctx, root, serveDirectory, requests, reads, plannerActivityFor)
+    registrations.push(planningRegistration)
+    for (const name of planningRegistration.addedTools) registeredToolNames.add(name)
     const assignmentResolver = registeredAssignmentResolver(root, requests, resolver)
     registrations.push(await registerConnectedWorkTools(ctx, assignmentResolver, registeredAssignmentPreflight(), reads,
-      undefined, undefined, async (actual: ToolContext) => {
+      async (raw: string, actual: ToolContext) => {
+        let command: any
+        try { command = exactJSON(raw, nativeUnavailable) } catch { return }
+        const op = command?.operation, p = command?.payload ?? {}
+        let binding: RegisteredSessionBinding | undefined
+        try { binding = await registeredSessionBinding(root, actual.sessionID) }
+        catch (error) {
+          if (isLaunchAdmissionOp(op, p)) throw error
+          return
+        }
+        if (!binding || binding.sessionId !== actual.sessionID) return
+        if (await plannerLiveBinding(actual.sessionID, binding) === undefined) nativeUnavailable()
+        if (isLaunchAdmissionOp(op, p)) {
+          const context = await ensureContext(ctx, root, binding)
+          if (op === "reserve_assignment") {
+            await context.launchAdmission.preparation({ task: p.task, manifest: p.manifest, profile: p.profile, resources: p.resources,
+              reviewSubjects: p.reviewSubjects }, actual.signal)
+          } else if ((typeof op === "string" && ASSIGNMENT_GATE_OPS.has(op)) ||
+            (op === "request_native_transition" && ["start", "resume"].includes(p.transition))) {
+            await context.launchAdmission.assignment({ projectId: binding.projectId, id: p.assignmentId }, p.expectedGeneration, actual.signal)
+          }
+          await context.plannerActivity.before(raw)
+        } else {
+          // Non-launch commands use the same per-controller planner-activity singleton
+          // (registeredPlannerActivityFor is the exact instance context.plannerActivity wraps
+          // in I1) without forcing full worker-context construction for a journal write.
+          const { activity } = await registeredPlannerActivityFor(root, binding)
+          await activity.before(raw)
+        }
+      },
+      async (raw: string, reply: string, actual: ToolContext) => {
+        // Only a bound planner wrote planner-intent in beforeLaunch above; non-planner and
+        // worker commands never entered NativePlannerActivity and must not be settled into it.
+        const binding = await registeredSessionBinding(root, actual.sessionID).catch(() => undefined)
+        if (!binding || binding.sessionId !== actual.sessionID) return
+        let command: any
+        try { command = exactJSON(raw, nativeUnavailable) } catch { return }
+        if (isLaunchAdmissionOp(command?.operation, command?.payload)) {
+          const context = await ensureContext(ctx, root, binding)
+          await context.plannerActivity.after(raw, reply)
+        } else {
+          const { activity } = await registeredPlannerActivityFor(root, binding)
+          await activity.after(raw, reply)
+        }
+      },
+      async (actual: ToolContext) => {
         const found = await satelliteRegisteredAssignment(root, actual.sessionID)
         if (found?.context === undefined) throw new Error("Unbound native context observation")
         return await found.context.assignmentDescriptor(actual)
       }))
+    for (const name of ["writhelm_work_command", "writhelm_work_read", "writhelm_work_contract"]) registeredToolNames.add(name)
     // Planner worker surface (B2): prepare/start run the governed machinery of this chat's own
     // satellite worker context; status is read-only over retained custody. Every handler
     // re-verifies the registration binding per execute (the double gate behind the context
@@ -316,13 +389,14 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
             i.preparationId !== undefined && typeof i.preparationId !== "string") nativeUnavailable()
           const binding = await registeredSessionBinding(root, actual.sessionID)
           if (binding === undefined) throw new Error("Unregistered chat")
-          const context = await ensureRegisteredWorkerContext(ctx, root, binding)
+          const context = await ensureContext(ctx, root, binding)
           const caller = await context.registry.resolve(actual)
           if (caller?.scope !== "controller" || actual.sessionID !== binding.sessionId) nativeUnavailable()
           await context.registry.sourceIdentity(actual.sessionID, actual.signal)
-          if (context.preparations === undefined)
-            return { content: contextJSON({ phase: "preparation-held", reason: context.preparationHeldReason ?? "No passive deployment profile is configured; service/native qualification is not inferred" }) }
-          return { content: contextJSON(await context.preparations.run(i.json, actual, i.preparationId)) }
+          const view = await context.resolvePreparationView()
+          if (view.preparations === undefined)
+            return { content: contextJSON({ phase: "preparation-held", reason: view.preparationHeldReason ?? "No passive deployment profile is configured; service/native qualification is not inferred" }) }
+          return { content: contextJSON(await view.preparations.run(i.json, actual, i.preparationId)) }
         },
         options: { codemode: false }
       })
@@ -337,7 +411,7 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
             i.startId !== undefined && typeof i.startId !== "string") nativeUnavailable()
           const binding = await registeredSessionBinding(root, actual.sessionID)
           if (binding === undefined) throw new Error("Unregistered chat")
-          const context = await ensureRegisteredWorkerContext(ctx, root, binding)
+          const context = await ensureContext(ctx, root, binding)
           return { content: contextJSON(await context.initialStart.run(i.json, actual, i.startId)) }
         },
         options: { codemode: false }
@@ -354,6 +428,193 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
         options: { codemode: false }
       })
     }))
+    for (const name of ["writhelm_prepare_worker", "writhelm_start_worker", "writhelm_status"]) registeredToolNames.add(name)
+    // Planner cycle surface (15 tools through the shared governed factory): per-execute binding
+    // and live-session resolution by actual.sessionID (H1-10, never captured per location).
+    if (await hasSatelliteTrustedBootstrap(root, serveDirectory)) {
+      try {
+        const resolveBoundCycle = async (actual: ToolContext): Promise<{ binding: RegisteredSessionBinding; context: RegisteredWorkerContext }> => {
+          let b: RegisteredSessionBinding | undefined
+          try { b = await registeredSessionBinding(root, actual.sessionID) } catch { nativeUnavailable() }
+          if (!b || b.sessionId !== actual.sessionID || await plannerLiveBinding(actual.sessionID, b) === undefined) nativeUnavailable()
+          const context = await ensureContext(ctx, root, b)
+          await context.cycleReady.catch(() => {})
+          return { binding: b, context }
+        }
+        const preparationCallerFor = async (context: RegisteredWorkerContext, b: RegisteredSessionBinding, actual: ToolContext) => {
+          if (!await context.registry.controllerPlanningAdmission(actual.sessionID, actual.signal)) nativeUnavailable()
+          const work = await context.registry.resolve(actual)
+          if (work?.scope !== "controller" || work.projectID !== b.projectId) nativeUnavailable()
+          const preparation = context.projectPreparation, preparationScope = context.preparationScope
+          if (!preparation || !preparationScope) throw new ProjectPreparationHold("PROJECT_REPOSITORY_ADAPTER_UNAVAILABLE")
+          return { work, preparation, scope: preparationScope }
+        }
+        const cyclePreparationCaller = async (actual: ToolContext) => {
+          const { binding: b, context } = await resolveBoundCycle(actual)
+          return preparationCallerFor(context, b, actual)
+        }
+        const satelliteRecordReviewInputs = async (value: any, actual: ToolContext, resume: boolean) => {
+          const { binding: b, context } = await resolveBoundCycle(actual)
+          const { work } = await preparationCallerFor(context, b, actual)
+          const knowledge = await context.registry.planningKnowledgeChannel(actual)
+          const scope = { projectId: b.projectId, sessionID: actual.sessionID, planRefJSON: value.planRefJSON, assemblyId: value.assemblyId, checkPlanId: value.checkPlanId }
+          const rationale = resume ? await originalReviewInputJudgment(scope, context.custody) : value.rationale
+          const proposal = await context.registry.candidateReviewInputPreparation(actual.sessionID, value.planRefJSON, value.assemblyId, value.checkPlanId, rationale, actual.signal)
+          return { content: contextJSON(await retainAndPublishReviewInputs(scope, rationale, proposal, context.custody, work, knowledge, actual.signal)) }
+        }
+        const getContext = async (actual: ToolContext): Promise<PlannerCycleCallContext> => {
+          const { binding: b, context } = await resolveBoundCycle(actual)
+          await context.resolvePreparationView().catch(() => undefined)
+          return {
+            controllerSessionID: b.sessionId,
+            nativeProjectId: await context.resolveNativeProjectId(),
+            candidateDelivery: undefined,
+            dispatch: undefined,
+            registry: context.registry,
+            custody: context.custody,
+            deployment: context.deployment,
+            launchAdmission: context.launchAdmission,
+            canonicalDispatch: context.canonicalDispatch,
+            canonicalCandidate: context.canonicalCandidate,
+            candidateReview: context.candidateReview,
+            roles: context.roles,
+            plannerWait: context.plannerWait,
+            refreshProjectChecks: () => context.refreshProjectChecks(),
+            get projectCheckProfile() { try { return context.getProjectChecks().profile } catch { return undefined } },
+            get projectCheckProfileDigest() { try { return context.getProjectChecks().digest } catch { return null } },
+            get workerRecoveryState() { return context.getRecoveryObservation().selectedWorkerObservation },
+            get workerRecoveryStage() { return context.getRecoveryObservation().workerRecoveryStage },
+            get workerReconstruction() { return context.getRecoveryObservation().lastWorkerReconstruction },
+          }
+        }
+        const cycleRegistration = await ctx.tool.transform(editor => {
+          addPlannerCycleTools(editor, { preparationCaller: cyclePreparationCaller, recordReviewInputs: satelliteRecordReviewInputs, getContext })
+        })
+        try { await ctx.tool.reload() } catch (error) {
+          await cycleRegistration.dispose().catch(() => { /* best-effort cleanup of unconfirmed transform */ })
+          throw error
+        }
+        registrations.push(cycleRegistration)
+        for (const name of SATELLITE_CYCLE_TOOL_NAMES) registeredToolNames.add(name)
+      } catch {
+        process.stderr.write("Writhelm satellite cycle tools unavailable on this serve\n")
+      }
+    }
+    // Per-location experimental.idle delegation to the singleton roles/plannerWait of the
+    // owning controller context. Location dispose only removes this hook — never close()es
+    // the singleton context or roles shared with other locations (and never context hooks).
+    registrations.push(await ctx.session.hook("experimental.idle", async event => {
+      try {
+        let b: RegisteredSessionBinding | undefined
+        try { b = await registeredSessionBinding(root, event.sessionID) } catch { return }
+        if (b && b.sessionId === event.sessionID && await plannerLiveBinding(event.sessionID, b) !== undefined) {
+          const context = await ensureContext(ctx, root, b)
+          await context.cycleReady.catch(() => {})
+          await context.roles.onIdle(event, sid => context.plannerWait.afterIdle(sid))
+          return
+        }
+        const found = await satelliteRegisteredAssignment(root, event.sessionID).catch(() => undefined)
+        if (found?.context !== undefined) {
+          const context = found.context
+          await context.roles.onIdle(event, sid => context.plannerWait.afterIdle(sid))
+        }
+      } catch { /* idle continuation never throws into the host loop */ }
+    }))
+    // Native owner-order RPC for the native UI surfaces (never a model tool). Session and
+    // binding resolve per call; task reads use the controller's agent-token contextChannel and
+    // are digest-verified before being rendered, exactly like the desktop main order view.
+    try {
+      if (ctx.rpc && typeof ctx.rpc.register === "function") {
+        const sessionIdPattern = /^ses_[A-Za-z0-9_-]{1,128}$/, hex64 = /^[0-9a-f]{64}$/
+        const resolveOrderBindingAndContext = async (sessionID: unknown, _signal: AbortSignal):
+          Promise<{ b: RegisteredSessionBinding; context: RegisteredWorkerContext } | { code: string }> => {
+          if (typeof sessionID !== "string" || !sessionIdPattern.test(sessionID)) return { code: "INVALID_INPUT" }
+          let b: RegisteredSessionBinding | undefined
+          try { b = await registeredSessionBinding(root, sessionID) } catch { return { code: "UNAVAILABLE" } }
+          if (!b || b.sessionId !== sessionID) return { code: "FORBIDDEN" }
+          if (await plannerLiveBinding(sessionID, b) === undefined) return { code: "STALE_SESSION" }
+          const context = await ensureContext(ctx, root, b)
+          await context.cycleReady.catch(() => {})
+          return { b, context }
+        }
+        type PendingOrder = NonNullable<Awaited<ReturnType<NativeOwnerOrder["pending"]>>>
+        const loadFreshOrderView = async (b: RegisteredSessionBinding, context: RegisteredWorkerContext, signal: AbortSignal):
+          Promise<{ pending?: PendingOrder; pageJSON: string } | { code: string }> => {
+          const pending = await context.order.pending()
+          if (pending === undefined) return { pageJSON: "" }
+          try {
+            const channel = await context.registry.contextChannel(b.sessionId, signal)
+            if (channel.scope !== "controller" || channel.projectID !== b.projectId) return { code: "STALE_VIEW" }
+            const records: string[] = []
+            for (const task of pending.selection.tasks) {
+              const ref = exactJSON(task.taskJSON, nativeUnavailable)
+              if (ref?.family !== "task-revisions" || ref.key?.projectId !== b.projectId ||
+                typeof ref.key?.taskId !== "string" || typeof ref.digest !== "string" || !hex64.test(ref.digest)) return { code: "STALE_VIEW" }
+              const reply = await sendContext(channel, "reads", contextJSON({ formatVersion: 2, projectId: b.projectId,
+                operation: "read_task_revisions", subject: { key: ref.key, digest: ref.digest } }), signal)
+              if (reply?.kind !== "read" || reply.data?.family !== "task-revisions" ||
+                contextJSON(reply.data.key) !== contextJSON(ref.key) ||
+                createHash("sha256").update(contextJSON(reply.data)).digest("hex") !== ref.digest) return { code: "STALE_VIEW" }
+              records.push(contextJSON(reply))
+            }
+            return { pending, pageJSON: contextJSON({ ...pending, records }) }
+          } catch { return { code: "STALE_VIEW" } }
+        }
+        const rpcHandle = await ctx.rpc.register(OwnerOrderRpc, {
+          view: async (input) => {
+            const obj = closedRpcInput(input, "sessionID")
+            if (!obj) return { ok: false, code: "INVALID_INPUT", pageJSON: "" }
+            const signal = AbortSignal.timeout(30000)
+            try {
+              const r = await resolveOrderBindingAndContext(obj.sessionID, signal)
+              if ("code" in r) return { ok: false, code: r.code, pageJSON: "" }
+              const v = await loadFreshOrderView(r.b, r.context, signal)
+              if ("code" in v) return { ok: false, code: v.code, pageJSON: "" }
+              return { ok: true, code: "OK", pageJSON: v.pageJSON }
+            } catch { return { ok: false, code: "UNAVAILABLE", pageJSON: "" } }
+          },
+          select: async (input) => {
+            const obj = closedRpcInput(input, "expectedDecision,proposalDigest,proposalId,sessionID")
+            if (!obj || typeof obj.proposalId !== "string" || !uuidPattern.test(obj.proposalId) ||
+              typeof obj.proposalDigest !== "string" || !hex64.test(obj.proposalDigest) ||
+              typeof obj.expectedDecision !== "string" || !(obj.expectedDecision === "" || hex64.test(obj.expectedDecision)) ||
+              typeof obj.sessionID !== "string") return { ok: false, code: "INVALID_INPUT" }
+            const proposalId = obj.proposalId, proposalDigest = obj.proposalDigest, expectedDecision = obj.expectedDecision
+            const signal = AbortSignal.timeout(30000)
+            try {
+              const r = await resolveOrderBindingAndContext(obj.sessionID, signal)
+              if ("code" in r) return { ok: false, code: r.code }
+              const v = await loadFreshOrderView(r.b, r.context, signal)
+              if ("code" in v) return { ok: false, code: v.code }
+              if (!v.pending) return { ok: false, code: "STALE_VIEW" }
+              if (v.pending.selection.proposalId !== proposalId || v.pending.proposalDigest !== proposalDigest ||
+                (v.pending.expectedDecision ?? "") !== expectedDecision) return { ok: false, code: "STALE_VIEW" }
+              await r.context.order.select(proposalId, proposalDigest, expectedDecision || null)
+              try { r.context.wakeOrder() } catch { /* best-effort nudge; timer also reconciles */ }
+              return { ok: true, code: "OK" }
+            } catch (error) {
+              return { ok: false, code: error instanceof OwnerOrderHold && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : "UNAVAILABLE" }
+            }
+          },
+          wake: async (input) => {
+            const obj = closedRpcInput(input, "sessionID")
+            if (!obj || typeof obj.sessionID !== "string") return { ok: false, code: "INVALID_INPUT" }
+            try {
+              const r = await resolveOrderBindingAndContext(obj.sessionID, AbortSignal.timeout(30000))
+              if ("code" in r) return { ok: false, code: r.code }
+              r.context.wakeOrder()
+              return { ok: true, code: "OK" }
+            } catch { return { ok: false, code: "UNAVAILABLE" } }
+          },
+        })
+        registrations.push({ async dispose() { try { if (rpcHandle && typeof rpcHandle.dispose === "function") await rpcHandle.dispose() } catch { /* best-effort RPC teardown */ } } })
+      }
+    } catch { process.stderr.write("Writhelm owner-order UI RPC unavailable on this serve\n") }
+    // Anti-lying instruction gate: instructions are delivered verbatim if and only if every
+    // writhelm_* tool they name was actually registered on this serve.
+    const instructionNamedTools = [...new Set([...primaryInstructions.matchAll(/writhelm_[a-z_]+/g)].map(match => match[0]))]
+    instructionSurfaceComplete = instructionNamedTools.every(name => registeredToolNames.has(name))
+    if (!instructionSurfaceComplete) process.stderr.write("Writhelm satellite planner surface incomplete on this serve; planner instructions withheld\n")
     // Load-time recovery (D5): reconstruct retained worker contexts in the background so a
     // restarted serve re-attaches its assignments before they are needed. Failures stay holds.
     void recoverRegisteredWorkerContexts(ctx, root).catch(() => { /* held recovery never breaks the chat */ })

@@ -238,13 +238,15 @@ test("assignment role gate: executors keep work tools, reviewers keep the read/r
     assert.equal((await fireHeld(ordinary)).length, 0)
     assert.deepEqual(Object.keys(ordinary.tools).sort(), ["bash", "edit", "read"])
     double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
-    // A registered chat's real surface carries exactly the tools this layer registers — the
-    // work tools plus the three B2 planner tools (prepare_task is never registered here) — on
-    // the E4 read-only builtin surface (write-capable ordinary tools are cut from the planner).
+    // Anti-lying gate on this no-bootstrap fixture: the registered chat keeps its allowed
+    // E4 tools (the context hook never adds tools), but primaryInstructions promising the
+    // unregistered planner/cycle tools are withheld. Verbatim delivery on a complete 26-tool
+    // bootstrap surface is asserted in registered-planning.test.ts and registered-runtime.test.ts.
     const registered = contextEvent(fixture.sessionId, [...workTools, ...plannerTools.slice(0, 3)])
     assert.equal((await fireHeld(registered)).length, 0)
     assert.deepEqual(Object.keys(registered.tools).sort(), ["read", ...workTools, ...plannerTools.slice(0, 3)].sort())
-    assert.ok(registered.system.length === 2 && registered.system[1]!.text.includes("Canonical projectId"))
+    assert.equal(registered.system.length, 1, "no primaryInstructions on an incomplete no-bootstrap surface")
+    assert.ok(!registered.system.some(part => part.text.includes("Canonical projectId")))
   } finally { await runtime.dispose() }
 })
 

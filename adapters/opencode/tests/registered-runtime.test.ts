@@ -11,13 +11,22 @@ import assert from "node:assert/strict"
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import * as http from "node:http"
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { Effect } from "effect"
 import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { registerRegisteredSessionsRuntime, registerSatelliteRegisteredRuntime } from "../src/registered-runtime.js"
-import { registeredSessionBinding, registeredSessionDirectory } from "../src/registered-sessions.js"
-import { primaryInstructions } from "../src/native-primary.js"
+import { registeredSessionBinding, registeredSessionDirectory, type RegisteredSessionBinding } from "../src/registered-sessions.js"
+import { primaryInstructions, primaryTools } from "../src/native-primary.js"
+import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import { boundedWorkChannel, LinuxWorkRequestCustody, type BoundWorkChannel } from "../src/connected-tools.js"
+import { contextJSON } from "../src/native-context-codec.js"
+import { NativeOwnerOrder, OwnerOrderHold } from "../src/native-owner-order.js"
+import { NativeLaunchAdmission } from "../src/native-launch-admission.js"
+import { NativePlannerActivity } from "../src/native-planner-progress.js"
+import { OwnerOrderRpc } from "../src/primary-rpc.js"
+import type { NativeCredentialRegistry } from "../src/native-credentials.js"
+import type { RegisteredWorkerContext } from "../src/registered-workers.js"
 
 const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
 
@@ -52,11 +61,14 @@ const startService = (respond: (call: ServiceCall) => { status: number; body: st
 }
 
 interface Fixture {
-  root: string; serve: string; directory: string; sessionId: string; target: string
+  root: string; serve: string; directory: string; sessionId: string; target: string; controllerId: string; origin: string
   storeId: string; projectId: string; agentToken: string; ownerToken: string
 }
 
-const prepare = async (prefix: string, origin: string): Promise<Fixture> => {
+const schemaBundle = (namespace: string) => JSON.stringify({ formatVersion: 1, kind: "canonical-codec-source-v1",
+  namespace, notice: "unit fixture", files: [] })
+
+const prepare = async (prefix: string, origin: string, withBootstrap = false, controllerId = id(3)): Promise<Fixture> => {
   const area = await fs.mkdtemp(path.join(base, prefix + "-"))
   const root = path.join(area, "primary")
   const serve = path.join(area, "serve")
@@ -69,12 +81,38 @@ const prepare = async (prefix: string, origin: string): Promise<Fixture> => {
   await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
   await fs.mkdir(target, { mode: 0o700 })
   // Keys sorted exactly as the service's enrollment broker writes them.
-  await fs.writeFile(path.join(target, "binding.json"), JSON.stringify({ controllerId: id(3), directory,
+  await fs.writeFile(path.join(target, "binding.json"), JSON.stringify({ controllerId, directory,
     formatVersion: 1, projectId, projectRoot: directory, sessionId: session, storeId }))
   await fs.writeFile(path.join(target, "profile.json"), JSON.stringify({ active: { credentialId: id(5), token: ownerToken },
     agent: { credentialId: agentCredentialId, principalId: id(6), token: agentToken },
     formatVersion: 1, origin, pending: null, principalId: id(7), projectId, storeId }))
-  return { root, serve, directory, sessionId: session, target, storeId, projectId, agentToken, ownerToken }
+  if (withBootstrap) {
+    const bootstrap = new LinuxNativeCustody(path.join(root, "bootstrap"), [directory])
+    await bootstrap.initialize()
+    await bootstrap.retain("automatic-bootstrap", "current", JSON.stringify({
+      formatVersion: 1, storeId, serviceOrigin: origin, nativeOrigin: "http://127.0.0.1:18691",
+      nativeRegistrationFile: path.join(area, "registration.json"),
+      enrollmentProof: randomBytes(32).toString("base64url"), clientPolicyFile: path.join(area, "policy.json"),
+      schemas: { "knowledge-command1": schemaBundle("knowledge-command1"), "knowledge-read1": schemaBundle("knowledge-read1") } }))
+  }
+  return { root, serve, directory, sessionId: session, target, controllerId, origin, storeId, projectId, agentToken, ownerToken }
+}
+
+/** A second registered planner chat in the SAME project/serve (H1-10): own sessionId and
+ * controllerId under the shared primary root, with its own scoped agent credential. */
+const addSecondChat = async (fixture: Fixture, sessionB: string, controllerB: string) => {
+  const target = registeredSessionDirectory(fixture.root, sessionB)
+  await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
+  await fs.mkdir(target, { mode: 0o700 })
+  const agentCredentialId = randomUUID(), agentToken = token(fixture.storeId, agentCredentialId)
+  await fs.writeFile(path.join(target, "binding.json"), JSON.stringify({ controllerId: controllerB, directory: fixture.directory,
+    formatVersion: 1, projectId: fixture.projectId, projectRoot: fixture.directory, sessionId: sessionB, storeId: fixture.storeId }))
+  await fs.writeFile(path.join(target, "profile.json"), JSON.stringify({ active: { credentialId: id(5), token: fixture.ownerToken },
+    agent: { credentialId: agentCredentialId, principalId: randomUUID(), token: agentToken },
+    formatVersion: 1, origin: fixture.origin, pending: null, principalId: randomUUID(), projectId: fixture.projectId, storeId: fixture.storeId }))
+  const binding = await registeredSessionBinding(fixture.root, sessionB)
+  assert.ok(binding !== undefined, "second chat binding verifies under shared root")
+  return binding
 }
 
 /** Promise-plugin context double: captures every context hook in registration order, the tools
@@ -86,14 +124,18 @@ const harness = async (prefix: string) => {
   const serve = await fs.mkdtemp(path.join(base, prefix + "-"))
   const tools = new Map<string, { name: string; execute(input: unknown, actual: ToolContext): Promise<{ content?: unknown }> }>()
   const contextHooks: Array<(event: unknown) => Promise<void>> = []
+  const idleHooks: Array<(event: { sessionID: string; background: readonly { sessionID: string }[] }) => Promise<void>> = []
   const executeHooks: Array<(event: unknown) => Promise<void>> = []
   const permissionHooks: Array<(event: unknown) => Promise<void>> = []
+  const rpcRegistrations: Array<{ spec: unknown; handlers: Record<string, (input: unknown) => Promise<unknown>> }> = []
+  const sessionUpdates = { count: 0 }
   const sessions = new Map<string, { location: { directory: string }; parentID?: string; fork?: boolean; revert?: boolean }>()
   const ctx = {
     location: { directory: serve },
     session: {
-      hook: async (name: string, callback: (event: unknown) => Promise<void>) => {
-        if (name === "context") contextHooks.push(callback)
+      hook: async (name: string, callback: (event: never) => Promise<void>) => {
+        if (name === "context") contextHooks.push(callback as (event: unknown) => Promise<void>)
+        else if (name === "experimental.idle") idleHooks.push(callback as unknown as (event: { sessionID: string; background: readonly { sessionID: string }[] }) => Promise<void>)
         return { dispose: async () => { } }
       },
       get: async ({ sessionID }: { sessionID: string }) => {
@@ -101,6 +143,7 @@ const harness = async (prefix: string) => {
         if (!found) throw Error("session not found on this serve")
         return found
       },
+      update: async () => { sessionUpdates.count++ },
     },
     tool: {
       reload: async () => { },
@@ -120,8 +163,14 @@ const harness = async (prefix: string) => {
         return { dispose: async () => { } }
       },
     },
+    rpc: {
+      register: async (spec: unknown, handlers: Record<string, (input: unknown) => Promise<unknown>>) => {
+        rpcRegistrations.push({ spec, handlers })
+        return { dispose: async () => { } }
+      },
+    },
   } as unknown as Plugin.Context
-  return { serve, tools, contextHooks, executeHooks, permissionHooks, sessions, ctx }
+  return { serve, tools, contextHooks, idleHooks, executeHooks, permissionHooks, rpcRegistrations, sessionUpdates, sessions, ctx }
 }
 
 const event = (sessionID: string, extraTools: string[] = []) => ({
@@ -129,8 +178,25 @@ const event = (sessionID: string, extraTools: string[] = []) => ({
   tools: Object.fromEntries(["bash", "edit", ...extraTools].map(name => [name, { description: name, input: {} }])),
 })
 const writhelm = ["writhelm_work_command", "writhelm_work_contract", "writhelm_work_read"]
-const actual = (sessionID: string) => ({ sessionID, messageID: "msg_layer", id: "call_layer",
+const workSurface6 = [...writhelm, "writhelm_prepare_worker", "writhelm_start_worker", "writhelm_status"]
+const planningSurface5 = ["writhelm_knowledge_read", "writhelm_propose_document", "writhelm_request_review",
+  "writhelm_open_approval", "writhelm_schema"]
+const cycleSurface15 = ["writhelm_prepare_project", "writhelm_prepare_task", "writhelm_prepare_staged_task",
+  "writhelm_resume_task", "writhelm_prepare_checks", "writhelm_project_checks", "writhelm_prepare_dispatch",
+  "writhelm_activate_dispatch", "writhelm_activate_candidate", "writhelm_prepare_review_inputs",
+  "writhelm_resume_review_inputs", "writhelm_start_candidate_review", "writhelm_candidate_review_report",
+  "writhelm_recovery_status", "writhelm_request_launch_order"]
+const fullSurface26 = [...workSurface6, ...planningSurface5, ...cycleSurface15]
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
+const settledForCommand = (raw: string) => {
+  const c = JSON.parse(raw) as { projectId: string; operation: string; requestKey: string }
+  return JSON.stringify({ formatVersion: 3, kind: "settled",
+    identity: { projectId: c.projectId, operation: c.operation, requestKey: c.requestKey, principalId: id(6) },
+    outcome: { kind: "success" } })
+}
+const actualFor = (sessionID: string, tag = "default") => ({ sessionID, messageID: "msg_layer_" + tag, id: "call_layer_" + tag,
   signal: new AbortController().signal }) as unknown as ToolContext
+const actual = (sessionID: string) => actualFor(sessionID)
 
 test("unregistered chats keep ordinary tools, rights and system; only writhelm_* is cut", async () => {
   const fixture = await prepare("layer-unregistered", "http://127.0.0.1:18682")
@@ -151,26 +217,45 @@ test("unregistered chats keep ordinary tools, rights and system; only writhelm_*
 })
 
 test("registered chats receive the planner instructions, projectId and the E4 planner tool surface", async () => {
-  const fixture = await prepare("layer-registered", "http://127.0.0.1:18683")
+  const fixture = await prepare("layer-registered", "http://127.0.0.1:18683", true)
   const double = await harness("layer-serve-registered")
   double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
   const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
   try {
-    // Task E4: the model-visible surface of a registered planner chat is exactly the read-only
-    // ordinary tools plus every writhelm_*; the write-capable ordinary tools and the subagent
-    // spawner are cut from the list the model can name.
+    // Task E4: the model-visible surface of a registered planner chat on a trusted bootstrap is
+    // the read-only ordinary tools plus all 26 registered writhelm_* tools; write-capable
+    // ordinary tools and the subagent spawner are cut from the list the model can name.
+    assert.equal(double.contextHooks.length, 3)
     const registered = event(fixture.sessionId,
-      [...writhelm, "read", "glob", "grep", "question", "write", "patch", "shell", "subagent", "webfetch"])
+      [...fullSurface26, "read", "glob", "grep", "question", "write", "patch", "shell", "subagent", "webfetch"])
     for (const hook of double.contextHooks) await hook(registered)
-    assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm, "read", "glob", "grep", "question"].sort())
+    assert.deepEqual(Object.keys(registered.tools).sort(), [...fullSurface26, "read", "glob", "grep", "question"].sort())
     assert.equal(registered.system.length, 2)
     assert.equal(registered.system[0].text, "base prompt")
-    assert.ok(registered.system[1].text.startsWith(primaryInstructions), "exact planner instructions are delivered")
-    assert.ok(registered.system[1].text.endsWith("Canonical projectId: " + fixture.projectId))
-    // The delivered surface is the three scoped-key work tools plus the B2 planner worker
-    // surface (prepare/start run the satellite machinery, status is read-only custody).
-    assert.deepEqual([...double.tools.keys()].sort(), [...writhelm, "writhelm_prepare_worker",
-      "writhelm_start_worker", "writhelm_status"].sort())
+    assert.equal(registered.system[1].text, primaryInstructions + "\nCanonical projectId: " + fixture.projectId,
+      "exact verbatim planner instructions are delivered on the complete surface")
+    assert.deepEqual([...double.tools.keys()].sort(), [...fullSurface26].sort(),
+      "all 26 planner tools (6 work/worker + 5 request-lane + 15 cycle) are registered")
+    assert.equal(double.tools.size, 26)
+    for (const name of [...primaryTools].filter(n => n.startsWith("writhelm_")))
+      assert.ok(double.tools.has(name), name + " from primaryTools is registered on the satellite")
+  } finally { await runtime.dispose() }
+})
+
+test("a no-bootstrap serve withholds primaryInstructions while keeping workSurface for a live bound chat", async () => {
+  const fixture = await prepare("layer-no-bootstrap-surface", "http://127.0.0.1:18690", false)
+  const double = await harness("layer-serve-no-bootstrap-surface")
+  double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+  const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
+  try {
+    assert.deepEqual([...double.tools.keys()].sort(), [...workSurface6].sort())
+    assert.equal(double.contextHooks.length, 3, "context hook count is still 3 without bootstrap")
+    const registered = event(fixture.sessionId, [...workSurface6, "read", "glob"])
+    for (const hook of double.contextHooks) await hook(registered)
+    assert.deepEqual(Object.keys(registered.tools).sort(), [...workSurface6, "read", "glob"].sort())
+    assert.equal(registered.system.length, 1)
+    assert.ok(!registered.system.some(item => item.text.startsWith(primaryInstructions)),
+      "primaryInstructions are withheld on a degraded no-bootstrap surface even for a bound chat")
   } finally { await runtime.dispose() }
 })
 
@@ -226,7 +311,9 @@ test("smuggled executions of cut tools are refused at both E4 execution gates fo
 })
 
 test("a live session diverging from its registration is cut like an unregistered chat", async () => {
-  const fixture = await prepare("layer-diverged", "http://127.0.0.1:18684")
+  // Trusted bootstrap gives a complete serve surface, so open degradation below can still
+  // deliver truthful primaryInstructions while diverged sessions remain cut without them.
+  const fixture = await prepare("layer-diverged", "http://127.0.0.1:18684", true)
   const double = await harness("layer-serve-diverged")
   const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
   try {
@@ -250,6 +337,7 @@ test("a live session diverging from its registration is cut like an unregistered
     for (const hook of double.contextHooks) await hook(registered)
     assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm].sort())
     assert.equal(registered.system.length, 2)
+    assert.equal(registered.system[1].text, primaryInstructions + "\nCanonical projectId: " + fixture.projectId)
   } finally { await runtime.dispose() }
 })
 
@@ -279,9 +367,9 @@ test("work tools dispatch through the scoped agent key and refuse once the bindi
     basis: { algorithm: "sha1", hex: "a".repeat(40) },
     data: { snapshotId: id(12), nextCursor: null, complete: true, items: [] } })
   const { server, origin, seen } = await startService(call =>
-    call.url === "/api/v1/reads" ? { status: 200, body: listEnvelope } : { status: 200, body: '{"kind":"settled"}' })
+    call.url === "/api/v1/reads" ? { status: 200, body: listEnvelope } : { status: 200, body: settledForCommand(call.raw) })
   try {
-    const fixture = await prepare("layer-dispatch", origin)
+    const fixture = await prepare("layer-dispatch", origin, false, randomUUID())
     const double = await harness("layer-serve-dispatch")
     double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
     const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
@@ -333,7 +421,7 @@ test("the Effect shell loads the layer through the SDK promise bridge and degrad
   const untouched = new Proxy({}, { get: () => { throw new Error("guard must not touch the context") } })
   const previousRoot = process.env.WRITHELM_PRIMARY_ROOT
   const previousWorker = process.env.WRITHELM_WORKER_ROOT
-  const fixture = await prepare("layer-shell", "http://127.0.0.1:18686")
+  const fixture = await prepare("layer-shell", "http://127.0.0.1:18686", true)
   try {
     delete process.env.WRITHELM_PRIMARY_ROOT
     await Effect.runPromise(Effect.scoped(registerSatelliteRegisteredRuntime(untouched as never)))
@@ -376,17 +464,18 @@ test("the Effect shell loads the layer through the SDK promise bridge and degrad
     const exit = await Effect.runPromise(Effect.exit(Effect.scoped(
       Effect.gen(function* () { yield* registerSatelliteRegisteredRuntime(ctx as never) }))))
     assert.equal(exit._tag, "Success", "the bridge loads the whole layer without dying")
-    assert.deepEqual([...tools.keys()].sort(), [...writhelm, "writhelm_prepare_worker",
-      "writhelm_start_worker", "writhelm_status"].sort())
-    assert.equal(hooks.length, 3, "gate hook, assignment admission hook plus tool specialization hook through the bridge")
+    assert.deepEqual([...tools.keys()].sort(), [...fullSurface26].sort(),
+      "all 26 planner tools register through the SDK promise bridge on a trusted bootstrap")
+    assert.equal(hooks.length, 3, "gate hook, assignment admission hook plus tool specialization hook through the bridge (idle hook is not context)")
     const fire = async (event: { sessionID: string; tools: Record<string, unknown> }) => {
       for (const hook of hooks) await Effect.runPromise(hook(event))
     }
-    const registered = event(fixture.sessionId, [...writhelm, "read", "glob", "grep", "question", "write", "shell"])
+    const registered = event(fixture.sessionId, [...fullSurface26, "read", "glob", "grep", "question", "write", "shell"])
     await fire(registered)
     assert.ok(registered.system.at(-1)!.text.startsWith(primaryInstructions))
     assert.ok(registered.system.at(-1)!.text.includes("Canonical projectId: " + fixture.projectId))
-    assert.deepEqual(Object.keys(registered.tools).sort(), [...writhelm, "read", "glob", "grep", "question"].sort())
+    assert.equal(registered.system.at(-1)!.text, primaryInstructions + "\nCanonical projectId: " + fixture.projectId)
+    assert.deepEqual(Object.keys(registered.tools).sort(), [...fullSurface26, "read", "glob", "grep", "question"].sort())
     const ordinary = event("ses_ordinary_shell", writhelm)
     await fire(ordinary)
     assert.deepEqual(Object.keys(ordinary.tools).sort(), ["bash", "edit"])
@@ -397,4 +486,480 @@ test("the Effect shell loads the layer through the SDK promise bridge and degrad
     if (previousWorker === undefined) delete process.env.WRITHELM_WORKER_ROOT
     else process.env.WRITHELM_WORKER_ROOT = previousWorker
   }
+})
+
+interface CycleFakeContext {
+  context: RegisteredWorkerContext
+  order: NativeOwnerOrder
+  launchAdmission: NativeLaunchAdmission
+  plannerStore: LinuxNativeCustody
+  workChannel: BoundWorkChannel
+  knowledgeChannel: BoundWorkChannel
+  taskCalls: Array<{ input: unknown; work: BoundWorkChannel; knowledge: BoundWorkChannel }>
+  idleCalls: string[]
+  afterIdleCalls: string[]
+  counters: { wake: number; contextClose: number; rolesClose: number }
+  setPlan(planJSON: string, entries: Array<{ taskJSON: string; selectionJSON: string }>): void
+  setRpcChannel(channel: BoundWorkChannel): void
+  setPlanningAdmission(value: boolean): void
+  setPreparationView(preparations: { run(json: string): Promise<unknown> } | undefined, reason: string | undefined): void
+}
+
+/** DI RegisteredWorkerContext with REAL custody, NativeOwnerOrder, NativeLaunchAdmission and
+ * NativePlannerActivity — no Service.discover, no serve process, no model call. Only project
+ * preparation / roles / registry edges are scripted test doubles. */
+const makeCycleFakeContext = async (fixture: Fixture, sessionID: string, controllerId: string,
+  orderCustody: LinuxNativeCustody): Promise<CycleFakeContext> => {
+  const forbidden = [fixture.directory]
+  const custody = new LinuxNativeCustody(path.join(fixture.root, "test-native", controllerId), forbidden)
+  const deployment = new LinuxNativeCustody(path.join(fixture.root, "test-deployment", controllerId), forbidden)
+  const plannerStore = new LinuxNativeCustody(path.join(fixture.root, "test-planner-store", controllerId), forbidden)
+  await custody.initialize()
+  await deployment.initialize()
+  await plannerStore.initialize()
+  const scope = { storeId: fixture.storeId, projectId: fixture.projectId, controllerId, sessionID }
+  const order = new NativeOwnerOrder(orderCustody, scope)
+  const plannerActivity = new NativePlannerActivity(plannerStore, scope)
+  const workChannel: BoundWorkChannel = { scope: "controller", projectID: fixture.projectId,
+    send: async () => JSON.stringify({ kind: "settled", outcome: { kind: "success" } }) }
+  const knowledgeChannel: BoundWorkChannel = { scope: "controller", projectID: fixture.projectId,
+    send: async () => JSON.stringify({ kind: "settled", outcome: { kind: "success" } }) }
+  let rpcChannel: BoundWorkChannel | undefined
+  let planningAdmission = true
+  const planData: { planJSON: string; entries: Array<{ taskJSON: string; selectionJSON: string }> } = { planJSON: "", entries: [] }
+  const registry = {
+    controllerPlanningAdmission: async () => planningAdmission,
+    resolve: async () => workChannel,
+    sourceIdentity: async () => ({}),
+    planningKnowledgeChannel: async () => knowledgeChannel,
+    contextChannel: async () => rpcChannel ?? knowledgeChannel,
+    dispatchContext: async () => ({ planJSON: planData.planJSON, entries: planData.entries }),
+  }
+  const launchAdmission = new NativeLaunchAdmission(order, registry as unknown as NativeCredentialRegistry,
+    sessionID, fixture.projectId, custody)
+  const taskCalls: Array<{ input: unknown; work: BoundWorkChannel; knowledge: BoundWorkChannel }> = []
+  const projectPreparation = {
+    prepare: async (intentId: string) => ({ phase: "project-prepared", intentId }),
+    task: async (input: unknown, work: BoundWorkChannel, knowledge: BoundWorkChannel) => {
+      taskCalls.push({ input, work, knowledge })
+      return { phase: "task-prepared", input }
+    },
+    resumeTask: async (intentId: string) => ({ phase: "task-resumed", intentId }),
+    plan: async (intentId: string) => ({ phase: "plan-prepared", intentId }),
+  }
+  const preparationScope = { storeId: fixture.storeId, projectId: fixture.projectId, controllerId, sessionID,
+    root: fixture.root, workRoot: fixture.directory, worktreeParent: path.join(fixture.root, "worktrees"), repositoryId: randomUUID() }
+  let preparationView: { preparations: { run(json: string): Promise<unknown> } | undefined; preparationHeldReason: string | undefined } =
+    { preparations: undefined, preparationHeldReason: "No passive deployment profile is configured; service/native qualification is not inferred" }
+  const counters = { wake: 0, contextClose: 0, rolesClose: 0 }
+  const idleCalls: string[] = [], afterIdleCalls: string[] = []
+  const roles = {
+    recoveryStatus: (sid: string) => ({ sessionID: sid, state: "unobserved", marker: "role-marker-" + sid }),
+    onIdle: async (ev: { sessionID: string }, after?: (sid: string) => Promise<void>) => {
+      idleCalls.push(ev.sessionID)
+      await after?.(ev.sessionID)
+    },
+    close: () => { counters.rolesClose++ },
+  }
+  const plannerWait = { lastFailure: null as string | null, afterIdle: async (sid: string) => { afterIdleCalls.push(sid) } }
+  // Static preparations is deliberately a DIFFERENT non-undefined stub: prepare_worker reading
+  // stale context.preparations instead of resolvePreparationView() would wrongly call it.
+  const staleStaticPreparations = { run: async () => ({ phase: "stale-static-stack-wrongly-used" }) }
+  const context = {
+    controllerId, storeId: fixture.storeId, projectId: fixture.projectId, sessionId: sessionID,
+    custody, deployment, plannerStore, registry, order, launchAdmission, plannerActivity, roles, plannerWait,
+    projectPreparation, preparationScope, preparations: staleStaticPreparations,
+    candidateReview: { start: async () => ({}), report: async () => ({}) },
+    canonicalDispatch: undefined, canonicalCandidate: undefined,
+    initialStart: { run: async () => ({}) },
+    initial: {}, connected: {},
+    directTargets: new Set<Plugin.Context>(),
+    cycleReady: Promise.resolve(),
+    refreshProjectChecks: async () => { },
+    getProjectChecks: () => ({ profile: undefined, digest: null as string | null }),
+    resolveNativeProjectId: async () => fixture.projectId,
+    resolvePreparationView: async () => preparationView,
+    getRecoveryObservation: () => ({ selectedWorkerObservation: "not-selected", plannerWaitHold: null,
+      workerRecoveryStage: "unobserved", lastWorkerReconstruction: null }),
+    wakeOrder: () => { counters.wake++ },
+    close: async () => { counters.contextClose++ },
+  } as unknown as RegisteredWorkerContext
+  return {
+    context, order, launchAdmission, plannerStore, workChannel, knowledgeChannel, taskCalls,
+    idleCalls, afterIdleCalls, counters,
+    setPlan(planJSON, entries) { planData.planJSON = planJSON; planData.entries = entries },
+    setRpcChannel(channel) { rpcChannel = channel },
+    setPlanningAdmission(value) { planningAdmission = value },
+    setPreparationView(preparations, reason) { preparationView = { preparations, preparationHeldReason: reason } },
+  }
+}
+
+const initOrderCustody = async (root: string, directory: string) => {
+  const custody = new LinuxNativeCustody(path.join(root, "owner-orders"), [directory])
+  await custody.initialize()
+  return custody
+}
+
+const taskFixture = (projectId: string, taskId: string, objective: string) => {
+  const record = { family: "task-revisions", key: { projectId, taskId, revision: 0 }, payload: { objective, scope: "unit scope" } }
+  const raw = contextJSON(record)
+  const ref = { family: "task-revisions", key: record.key, digest: sha256(contextJSON(record)) }
+  return { record, raw, taskJSON: contextJSON(ref), key: record.key }
+}
+
+test("satellite beforeLaunch holds reserve_assignment before HTTP until owner select and journals pairs", async () => {
+  const { server, origin, seen } = await startService(call =>
+    call.url === "/api/v1/commands" ? { status: 200, body: settledForCommand(call.raw) }
+      : { status: 200, body: contextJSON({ formatVersion: 2, kind: "read", operation: "list_work_records",
+          data: { items: [], complete: true, nextCursor: null } }) })
+  const controllerId = randomUUID()
+  try {
+    const fixture = await prepare("layer-launch-admission", origin, true, controllerId)
+    const double = await harness("layer-serve-launch-admission")
+    double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+    const orderCustody = await initOrderCustody(fixture.root, fixture.directory)
+    const fake = await makeCycleFakeContext(fixture, fixture.sessionId, fixture.controllerId, orderCustody)
+
+    const planId = id(801), task1Id = id(802), task2Id = id(803)
+    const task1 = taskFixture(fixture.projectId, task1Id, "Selected launch task")
+    const task2 = taskFixture(fixture.projectId, task2Id, "Unselected launch task")
+    const planRecord = { family: "dispatch-plans", key: { projectId: fixture.projectId, id: planId }, payload: { controllerId: fixture.controllerId } }
+    const planJSON = contextJSON(planRecord)
+    const planRefJSON = contextJSON({ family: "dispatch-plans", key: planRecord.key, digest: sha256(contextJSON(planRecord)) })
+    const selection1 = { task: task1.key, manifest: { ref: "manifest-1" }, profile: { ref: "profile-1" }, resources: [], reviewSubjects: [] }
+    const selection2 = { task: task2.key, manifest: { ref: "manifest-2" }, profile: { ref: "profile-2" }, resources: [], reviewSubjects: [] }
+    fake.setPlan(planJSON, [
+      { taskJSON: task1.raw, selectionJSON: contextJSON(selection1) },
+      { taskJSON: task2.raw, selectionJSON: contextJSON(selection2) },
+    ])
+    const proposal = await fake.order.propose({ proposalId: id(804), planRefJSON, tasks: [{ taskJSON: task1.taskJSON, after: [] }] })
+
+    const ensureCalls: string[] = []
+    const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root, {
+      ensureWorkerContext: async (_ctx, root, binding) => {
+        assert.equal(root, fixture.root)
+        ensureCalls.push(binding.sessionId)
+        assert.equal(binding.sessionId, fixture.sessionId, "DI context resolved strictly by caller binding.sessionId")
+        return fake.context
+      },
+    })
+    const commandCalls = () => seen.filter(c => c.url === "/api/v1/commands")
+    const reserveJson = (selection: unknown, keyNum: number) => JSON.stringify({ formatVersion: 3,
+      projectId: fixture.projectId, requestKey: id(keyNum), operation: "reserve_assignment", payload: selection })
+    try {
+      assert.deepEqual([...double.tools.keys()].sort(), [...fullSurface26].sort())
+      assert.ok(![...double.tools.keys()].some(n => n.includes("owner_order")),
+        "no model tool can select an owner launch order")
+      const workCommand = double.tools.get("writhelm_work_command")!
+
+      // 1. Before owner select: OWNER_ORDER_REQUIRED before HTTP and before plannerActivity.before.
+      const blocked = await workCommand.execute({ json: reserveJson(selection1, 811) }, actualFor(fixture.sessionId, "pre-select"))
+      const blockedJson = JSON.parse(String(blocked.content))
+      assert.equal(blockedJson.kind, "error")
+      assert.equal(blockedJson.code, "OWNER_ORDER_REQUIRED")
+      assert.equal(commandCalls().length, 0, "launchAdmission refused reserve_assignment BEFORE any HTTP POST")
+      assert.equal((await fake.plannerStore.scan("planner-intent")).length, 0, "refused admission writes no orphan planner-intent")
+      assert.equal((await fake.plannerStore.scan("planner-settled")).length, 0)
+
+      // 2. Owner records selection outside model tools (native-main order.select equivalent).
+      await fake.order.select(proposal.proposalId, proposal.proposalDigest, null)
+      const allowed = await workCommand.execute({ json: reserveJson(selection1, 812) }, actualFor(fixture.sessionId, "post-select"))
+      assert.equal(JSON.parse(String(allowed.content)).kind, "settled")
+      assert.equal(commandCalls().length, 1, "selected task reserve_assignment dispatched once over HTTP")
+      assert.equal(commandCalls()[0]!.authorization, "Bearer " + fixture.agentToken, "dispatch uses scoped agent token")
+      assert.notEqual(commandCalls()[0]!.authorization, "Bearer " + fixture.ownerToken, "owner active token never used")
+      assert.equal(ensureCalls.length, 3, "launch path resolved worker context for pre-select admission and post-select before+after pair")
+
+      // Real planner journal custody records paired intent/settled for the dispatched command.
+      const intents = await fake.plannerStore.scan("planner-intent")
+      const settled = await fake.plannerStore.scan("planner-settled")
+      assert.equal(intents.length, 1)
+      assert.equal(settled.length, 1, "planner-intent and planner-settled are paired 1:1")
+      assert.equal(JSON.parse(settled[0]!.raw).success, true)
+
+      // 3. Task outside owner selection is refused before HTTP and before journaling.
+      const outside = await workCommand.execute({ json: reserveJson(selection2, 813) }, actualFor(fixture.sessionId, "outside"))
+      const outsideJson = JSON.parse(String(outside.content))
+      assert.equal(outsideJson.kind, "error")
+      assert.equal(outsideJson.code, "OWNER_ORDER_TASK_NOT_SELECTED")
+      assert.equal(commandCalls().length, 1, "unselected task never reached HTTP")
+      assert.equal((await fake.plannerStore.scan("planner-intent")).length, 1, "unselected task did not journal planner-intent")
+
+      // 4. Non-launch planner command (record_memory) still runs and journals via singleton planner store.
+      const ensureBeforeNonLaunch = ensureCalls.length
+      const memory = await workCommand.execute({ json: JSON.stringify({ formatVersion: 3, projectId: fixture.projectId,
+        requestKey: id(814), operation: "record_memory", payload: { note: "paired non-launch note" } }) },
+      actualFor(fixture.sessionId, "non-launch"))
+      assert.equal(JSON.parse(String(memory.content)).kind, "settled")
+      assert.equal(commandCalls().length, 2)
+      assert.equal(ensureCalls.length, ensureBeforeNonLaunch, "non-launch journal uses lightweight singleton without worker-context construction")
+      const singletonPlannerStore = new LinuxNativeCustody(
+        path.join(fixture.root, "controllers", "controller-" + fixture.controllerId, "planner-state"), [fixture.directory])
+      await singletonPlannerStore.initialize()
+      const nonLaunchIntents = await singletonPlannerStore.scan("planner-intent")
+      const nonLaunchSettled = await singletonPlannerStore.scan("planner-settled")
+      assert.equal(nonLaunchIntents.length, 1)
+      assert.equal(nonLaunchSettled.length, nonLaunchIntents.length, "non-launch plannerActivity before/after pair also matches")
+      assert.equal(double.sessionUpdates.count, 0, "session.permission/session.update never called")
+    } finally { await runtime.dispose() }
+  } finally { server.close() }
+})
+
+test("work_command keeps TASK_PREPARATION_REQUIRED while prepare_task uses preparationCaller and prepare_worker fresh view", async () => {
+  const { server, origin, seen } = await startService(() => ({ status: 500, body: "{}" }))
+  const controllerId = randomUUID()
+  try {
+    const fixture = await prepare("layer-cycle-preparation", origin, true, controllerId)
+    const double = await harness("layer-serve-cycle-preparation")
+    double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+    const orderCustody = await initOrderCustody(fixture.root, fixture.directory)
+    const fake = await makeCycleFakeContext(fixture, fixture.sessionId, fixture.controllerId, orderCustody)
+    const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root, {
+      ensureWorkerContext: async (_ctx, root, binding) => {
+        assert.equal(root, fixture.root)
+        assert.equal(binding.sessionId, fixture.sessionId)
+        return fake.context
+      },
+    })
+    try {
+      // create_task_revision executable via raw work_command is still held for writhelm_prepare_task.
+      const rawTask = await double.tools.get("writhelm_work_command")!.execute({
+        json: JSON.stringify({ formatVersion: 3, projectId: fixture.projectId, requestKey: id(821),
+          operation: "create_task_revision", payload: { key: { projectId: fixture.projectId, taskId: id(822), revision: 0 }, data: { state: "executable" } } }),
+      }, actualFor(fixture.sessionId, "raw-task"))
+      assert.equal(JSON.parse(String(rawTask.content)).code, "TASK_PREPARATION_REQUIRED")
+      assert.equal(seen.length, 0, "TASK_PREPARATION_REQUIRED refusal never reaches HTTP")
+
+      // writhelm_prepare_task reaches context.projectPreparation.task with preparation work and knowledge channels.
+      const prepareTask = double.tools.get("writhelm_prepare_task")!
+      const prepared = await prepareTask.execute({ intentId: "intent-task-1" }, actualFor(fixture.sessionId, "prep-task-1"))
+      assert.equal(JSON.parse(String(prepared.content)).phase, "task-prepared")
+      assert.equal(fake.taskCalls.length, 1)
+      assert.equal(fake.taskCalls[0]!.work, fake.workChannel, "preparationCaller work came from context.registry.resolve(actual)")
+      assert.equal(fake.taskCalls[0]!.knowledge, fake.knowledgeChannel, "knowledge came from registry.planningKnowledgeChannel(actual)")
+
+      // controllerPlanningAdmission=false refuses before ProjectPreparation.task runs.
+      fake.setPlanningAdmission(false)
+      await assert.rejects(prepareTask.execute({ intentId: "intent-task-2" }, actualFor(fixture.sessionId, "prep-task-2")),
+        /native runtime unavailable or forbidden/)
+      assert.equal(fake.taskCalls.length, 1, "refused planning admission never called ProjectPreparation.task")
+      fake.setPlanningAdmission(true)
+
+      // prepare_worker reads resolvePreparationView() freshly, never stale static context.preparations.
+      const prepareWorker = double.tools.get("writhelm_prepare_worker")!
+      fake.setPreparationView(undefined, "Fresh passive view hold reason")
+      const held = await prepareWorker.execute({ json: "{}" }, actualFor(fixture.sessionId, "worker-held"))
+      assert.deepEqual(JSON.parse(String(held.content)), { phase: "preparation-held", reason: "Fresh passive view hold reason" })
+      fake.setPreparationView({ run: async (json: string) => ({ phase: "ran-fresh-stack", json }) }, undefined)
+      const ran = await prepareWorker.execute({ json: "{\"task\":1}" }, actualFor(fixture.sessionId, "worker-run"))
+      assert.deepEqual(JSON.parse(String(ran.content)), { phase: "ran-fresh-stack", json: "{\"task\":1}" })
+      assert.equal(seen.length, 0, "no HTTP reached service for preparation caller/worker stubs")
+    } finally { await runtime.dispose() }
+  } finally { server.close() }
+})
+
+test("OwnerOrderRpc view/select/wake verify digests, agent key and CAS without model tools or session updates", async () => {
+  let tamper = false
+  const controllerId = randomUUID()
+  const taskId = id(831), planId = id(832), projectId = id(2)
+  const record = { family: "task-revisions", key: { projectId, taskId, revision: 0 },
+    payload: { objective: "Exact canonical objective for owner order" } }
+  const recordDigest = sha256(contextJSON(record))
+  const { server, origin, seen } = await startService(call => {
+    if (call.url === "/api/v1/commands") return { status: 200, body: settledForCommand(call.raw) }
+    const body = JSON.parse(call.raw)
+    assert.equal(body.operation, "read_task_revisions")
+    assert.equal(body.subject.digest, recordDigest)
+    const data = tamper ? { ...record, payload: { ...record.payload, objective: "Tampered objective" } } : record
+    return { status: 200, body: contextJSON({ formatVersion: 2, kind: "read", operation: "read_task_revisions",
+      basis: { algorithm: "sha1", hex: "a".repeat(40) }, data }) }
+  })
+  try {
+    const fixture = await prepare("layer-owner-order-rpc", origin, true, controllerId)
+    assert.equal(fixture.projectId, projectId)
+    const planRecord = { family: "dispatch-plans", key: { projectId: fixture.projectId, id: planId }, payload: { controllerId: fixture.controllerId } }
+    const selection1 = { task: record.key, manifest: { ref: "m" }, profile: { ref: "p" }, resources: [], reviewSubjects: [] }
+
+    const orderCustody = await initOrderCustody(fixture.root, fixture.directory)
+    const fake = await makeCycleFakeContext(fixture, fixture.sessionId, fixture.controllerId, orderCustody)
+    fake.setPlan(contextJSON(planRecord), [{ taskJSON: contextJSON(record), selectionJSON: contextJSON(selection1) }])
+    fake.setRpcChannel(boundedWorkChannel(fixture.projectId, "controller", origin, fixture.agentToken, 4 * 1024 * 1024,
+      new LinuxWorkRequestCustody(path.join(fixture.root, "test-rpc-requests"), [fixture.directory]), "rpc-test-channel"))
+
+    const double = await harness("layer-serve-owner-order-rpc")
+    double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+    const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root, {
+      ensureWorkerContext: async (_ctx, root, binding) => {
+        assert.equal(root, fixture.root)
+        assert.equal(binding.sessionId, fixture.sessionId)
+        return fake.context
+      },
+    })
+    const asReply = (value: unknown) => value as { ok: boolean; code: string; pageJSON?: string }
+    try {
+      // Propose via the actual cycle model tool writhelm_request_launch_order.
+      const toolReply = await double.tools.get("writhelm_request_launch_order")!.execute(
+        { planId, edges: [{ taskId, after: [] }] }, actualFor(fixture.sessionId, "request-order"))
+      assert.match(String(toolReply.content), /awaits explicit native owner selection\. No launch authorized\./)
+      const pending = await fake.order.pending()
+      assert.ok(pending)
+      const proposalId = pending.selection.proposalId, proposalDigest = pending.proposalDigest
+
+      const rpc = double.rpcRegistrations.find(r => r.spec === OwnerOrderRpc)
+      assert.ok(rpc, "OwnerOrderRpc handlers registered once on ctx.rpc")
+      assert.equal(double.rpcRegistrations.length, 1)
+
+      // view returns verified selection + records and used the AGENT bearer token on HTTP.
+      const view = asReply(await rpc.handlers.view!({ sessionID: fixture.sessionId }))
+      assert.equal(view.ok, true)
+      assert.equal(view.code, "OK")
+      const page = JSON.parse(view.pageJSON!)
+      assert.equal(page.selection.proposalId, proposalId)
+      assert.equal(page.proposalDigest, proposalDigest)
+      assert.equal(page.records.length, 1)
+      assert.equal(JSON.parse(page.records[0]).data.payload.objective, record.payload.objective)
+      const readCalls = seen.filter(c => c.url === "/api/v1/reads")
+      assert.ok(readCalls.length >= 1)
+      for (const call of readCalls) {
+        assert.equal(call.authorization, "Bearer " + fixture.agentToken, "task reads use scoped agent token")
+        assert.notEqual(call.authorization, "Bearer " + fixture.ownerToken, "owner active token is never sent")
+      }
+
+      // Tampered record body under the same requested digest is refused with STALE_VIEW, never shown.
+      tamper = true
+      const tampered = asReply(await rpc.handlers.view!({ sessionID: fixture.sessionId }))
+      assert.deepEqual(tampered, { ok: false, code: "STALE_VIEW", pageJSON: "" })
+      tamper = false
+
+      // Strict closed input shapes.
+      assert.deepEqual(asReply(await rpc.handlers.view!({ sessionID: fixture.sessionId, extra: 1 })),
+        { ok: false, code: "INVALID_INPUT", pageJSON: "" })
+      assert.deepEqual(asReply(await rpc.handlers.select!({ sessionID: fixture.sessionId, proposalId,
+        proposalDigest, expectedDecision: "", extra: true })), { ok: false, code: "INVALID_INPUT" })
+      assert.deepEqual(asReply(await rpc.handlers.view!({ sessionID: "not-a-session" })),
+        { ok: false, code: "INVALID_INPUT", pageJSON: "" })
+
+      // Before select there is no current decision; wrong expectedDecision is STALE_VIEW and changes nothing.
+      await assert.rejects(fake.order.current(), (e: unknown) => e instanceof OwnerOrderHold && e.code === "OWNER_ORDER_REQUIRED")
+      const stale = asReply(await rpc.handlers.select!({ sessionID: fixture.sessionId, proposalId,
+        proposalDigest, expectedDecision: "b".repeat(64) }))
+      assert.deepEqual(stale, { ok: false, code: "STALE_VIEW" })
+      await assert.rejects(fake.order.current(), (e: unknown) => e instanceof OwnerOrderHold && e.code === "OWNER_ORDER_REQUIRED")
+      assert.equal(fake.counters.wake, 0)
+
+      // Exact CAS select succeeds and nudges wakeOrder; model tool surface has no order-selection tool.
+      const selected = asReply(await rpc.handlers.select!({ sessionID: fixture.sessionId, proposalId,
+        proposalDigest, expectedDecision: "" }))
+      assert.deepEqual(selected, { ok: true, code: "OK" })
+      const current = await fake.order.current()
+      assert.equal(current.selection.proposalId, proposalId)
+      assert.ok(fake.counters.wake >= 1)
+      assert.ok(![...double.tools.keys()].some(n => n.includes("owner_order")))
+      assert.equal(double.sessionUpdates.count, 0, "OwnerOrderRpc never mutates session.permission or session.update")
+    } finally { await runtime.dispose() }
+  } finally { server.close() }
+})
+
+test("OwnerOrderRpc and experimental.idle isolate two planner chats of one project by sessionID (H1-10)", async () => {
+  const projectId = id(2), taskId = id(841), planId = id(842)
+  const record = { family: "task-revisions", key: { projectId, taskId, revision: 0 },
+    payload: { objective: "Shared project task objective" } }
+  const digest = sha256(contextJSON(record))
+  const { server, origin, seen } = await startService(call =>
+    call.url === "/api/v1/reads"
+      ? { status: 200, body: contextJSON({ formatVersion: 2, kind: "read", operation: "read_task_revisions",
+          basis: { algorithm: "sha1", hex: "a".repeat(40) }, data: record }) }
+      : { status: 200, body: settledForCommand(call.raw) })
+  try {
+    const controllerA = randomUUID(), controllerB = randomUUID(), sessionB = "ses_layer_chat_b"
+    const fixture = await prepare("layer-h110-isolation", origin, true, controllerA)
+    assert.equal(fixture.projectId, projectId)
+    const planRecord = { family: "dispatch-plans", key: { projectId: fixture.projectId, id: planId }, payload: { controllerId: controllerA } }
+    const selection1 = { task: record.key, manifest: { ref: "m1" }, profile: { ref: "p1" }, resources: [], reviewSubjects: [] }
+
+    const orderCustody = await initOrderCustody(fixture.root, fixture.directory)
+    const fakeA = await makeCycleFakeContext(fixture, fixture.sessionId, fixture.controllerId, orderCustody)
+    const fakeB = await makeCycleFakeContext(fixture, sessionB, controllerB, orderCustody)
+    const channelA = boundedWorkChannel(fixture.projectId, "controller", origin, fixture.agentToken, 4 * 1024 * 1024,
+      new LinuxWorkRequestCustody(path.join(fixture.root, "test-rpc-a"), [fixture.directory]), "rpc-a")
+    fakeA.setRpcChannel(channelA)
+    fakeA.setPlan(contextJSON(planRecord), [{ taskJSON: contextJSON(record), selectionJSON: contextJSON(selection1) }])
+    fakeB.setPlan(contextJSON(planRecord), [{ taskJSON: contextJSON(record), selectionJSON: contextJSON(selection1) }])
+
+    const bindingB = await addSecondChat(fixture, sessionB, controllerB)
+    assert.equal(bindingB.sessionId, sessionB)
+    assert.notEqual(bindingB.controllerId, fixture.controllerId)
+
+    const double = await harness("layer-serve-h110-isolation")
+    for (const sid of [fixture.sessionId, sessionB])
+      double.sessions.set(sid, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+
+    // Custom server responder for A's read_task_revisions via a fresh loopback channel on this server.
+    const ensureCalls: string[] = []
+    const ensureWorkerContext = async (_ctx: Plugin.Context, root: string, binding: RegisteredSessionBinding) => {
+      assert.equal(root, fixture.root)
+      ensureCalls.push(binding.sessionId)
+      if (binding.sessionId === fixture.sessionId) return fakeA.context
+      if (binding.sessionId === sessionB) return fakeB.context
+      throw new Error("DI received an unexpected binding session")
+    }
+    const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root, { ensureWorkerContext })
+    const asReply = (value: unknown) => value as { ok: boolean; code: string; pageJSON?: string }
+    try {
+      assert.equal(double.contextHooks.length, 3)
+      assert.equal(double.idleHooks.length, 1)
+      const rpc = double.rpcRegistrations.find(r => r.spec === OwnerOrderRpc)!
+      assert.ok(rpc)
+
+      // Proposal only in chat A through the cycle tool.
+      await double.tools.get("writhelm_request_launch_order")!.execute({ planId, edges: [{ taskId, after: [] }] },
+        actualFor(fixture.sessionId, "chat-a-order"))
+      const pendingA = await fakeA.order.pending()
+      assert.ok(pendingA)
+      const proposalA = pendingA.selection.proposalId, digestA = pendingA.proposalDigest
+
+      // B sees NO pending from A even though both use the SAME owner-orders custody directory.
+      const viewB0 = asReply(await rpc.handlers.view!({ sessionID: sessionB }))
+      assert.deepEqual(viewB0, { ok: true, code: "OK", pageJSON: "" })
+      const viewA0 = asReply(await rpc.handlers.view!({ sessionID: fixture.sessionId }))
+      assert.equal(viewA0.ok, true)
+      assert.equal(JSON.parse(viewA0.pageJSON!).selection.proposalId, proposalA)
+
+      // B cannot select A's proposal; A remains unselected and unwoken.
+      const selectB = asReply(await rpc.handlers.select!({ sessionID: sessionB, proposalId: proposalA,
+        proposalDigest: digestA, expectedDecision: "" }))
+      assert.equal(selectB.ok, false)
+      await assert.rejects(fakeA.order.current(), (e: unknown) => e instanceof OwnerOrderHold && e.code === "OWNER_ORDER_REQUIRED")
+      assert.equal(fakeA.counters.wake, 0)
+
+      // wake targets only the requested chat's context.
+      assert.deepEqual(asReply(await rpc.handlers.wake!({ sessionID: sessionB })), { ok: true, code: "OK" })
+      assert.equal(fakeB.counters.wake, 1)
+      assert.equal(fakeA.counters.wake, 0)
+      assert.deepEqual(asReply(await rpc.handlers.wake!({ sessionID: fixture.sessionId })), { ok: true, code: "OK" })
+      assert.equal(fakeA.counters.wake, 1)
+      assert.equal(fakeB.counters.wake, 1)
+
+      // experimental.idle routes only to the idle session's context and its plannerWait.afterIdle.
+      for (const hook of double.idleHooks) await hook({ sessionID: sessionB, background: [] })
+      assert.deepEqual(fakeB.idleCalls, [sessionB])
+      assert.deepEqual(fakeA.idleCalls, [])
+      assert.deepEqual(fakeB.afterIdleCalls, [sessionB])
+      assert.deepEqual(fakeA.afterIdleCalls, [])
+      for (const hook of double.idleHooks) await hook({ sessionID: fixture.sessionId, background: [] })
+      assert.deepEqual(fakeA.idleCalls, [fixture.sessionId])
+      assert.deepEqual(fakeB.idleCalls, [sessionB])
+
+      assert.ok(ensureCalls.includes(sessionB) && ensureCalls.includes(fixture.sessionId))
+      assert.ok(ensureCalls.every(sid => sid === sessionB || sid === fixture.sessionId))
+      assert.ok(seen.filter(c => c.url === "/api/v1/reads").every(c => c.authorization === "Bearer " + fixture.agentToken),
+        "only chat A's agent key was used for A's task reads; B never read A's records")
+      assert.equal(double.sessionUpdates.count, 0)
+    } finally { await runtime.dispose() }
+    // Location dispose removed hooks/RPC handles but NEVER closed singleton contexts or roles.
+    assert.equal(fakeA.counters.contextClose, 0)
+    assert.equal(fakeB.counters.contextClose, 0)
+    assert.equal(fakeA.counters.rolesClose, 0)
+    assert.equal(fakeB.counters.rolesClose, 0)
+  } finally { server.close() }
 })
