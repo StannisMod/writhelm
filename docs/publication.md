@@ -875,3 +875,13 @@ neither is evidence of production retention, candidate assembly or H1 acceptance
 private task or session history, runtime store, actual result/worktree, credentials, logs, generated
 output or toolchain is admitted. Local task records remain ignored. This is not authorization for a
 public push, live model call, installed host or pilot. Exact staged contents require review.
+
+## Host-neutral Ipc contracts regression scope P38 — local source checkpoint
+
+Admit the single newly authored test path `adapters/opencode/tests/contracts-host-neutral.test.ts`
+(already matched by its exact `.gitignore` exception) alongside changes to already admitted
+`contracts.ts`, `primary-tui.ts` and publication bookkeeping. It verifies that shared Ipc contracts,
+presentation core, bridge and the TUI composition load under a host module policy that withholds
+`@opencode/plugin/gui`. No production endpoint, credential, store schema or permission is introduced;
+it is not evidence of live Bun/terminal compatibility or host qualification. This is not authorization
+for a public push, live model call or installed host update. Exact staged contents require review.

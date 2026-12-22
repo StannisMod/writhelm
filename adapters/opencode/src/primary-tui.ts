@@ -142,13 +142,14 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
  * WRITHELM_PRIMARY_ROOT the entry contributes no surface at all — the creation flow and
  * its session.new override included, so the host's own New session stays the untouched
  * path — and no serve is even discovered — the gate runs before the composition is even
- * loaded. That composition loads lazily behind the gates because its shared graph
- * (presentation-core → contracts) runtime-imports @opencode/plugin/gui's Ipc.define, and
- * the terminal host does not provide that entry to plugins: measured on the 2.2.5 CLI
- * (opencode.log, role=cli: "plugin operation failed … is not provided by OpenCode;
- * plugins must use the host's effect and @opencode/plugin modules"), the host supplies
- * plugins only its own non-gui effect/@opencode/plugin modules and rejects gui loads
- * resolved from the plugin's node_modules. A host refusal there is therefore a soft
+ * loaded. That composition loads lazily behind the version and WRITHELM_PRIMARY_ROOT
+ * gates as defense-in-depth (the gates are unchanged and needed independently, owner
+ * decision (10) 2026-12-21): its shared graph (presentation-core → contracts) no longer
+ * runtime-imports @opencode/plugin/gui — contracts builds its Ipc tokens with a local
+ * host-neutral factory equivalent to Ipc.define, keeping only a type-only GUI import,
+ * so the composition graph now loads in a terminal host that withholds the GUI entry
+ * (CLI 2.2.5 supplies plugins only non-gui effect/@opencode/plugin modules). If a host
+ * refusal still occurs on the dynamic import, the catch below settles it as a soft
  * absent surface, never a plugin failure: the creation flow below is host-clean and
  * keeps running, and the hold falls back to this entry's stderr witness. */
 export default Plugin.define({id:"writhelm-automatic-client-ui",async setup(ctx){

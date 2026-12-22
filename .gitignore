@@ -342,3 +342,5 @@
 # H1-PLANNER-RESOLUTION-CONTINUATION-001: satellite planner continuation after owner decision settle and planner incidents.
 !/adapters/opencode/src/planner-continuation.ts
 !/adapters/opencode/tests/planner-continuation.test.ts
+# H1-TUI-PARITY-IPC-SPLIT-001: host-neutral Ipc token contracts load without @opencode/plugin/gui at runtime.
+!/adapters/opencode/tests/contracts-host-neutral.test.ts

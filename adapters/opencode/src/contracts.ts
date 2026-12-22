@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Schema } from "effect"
-import { Ipc } from "@opencode/plugin/gui"
+import type { Ipc, IpcSpec } from "@opencode/plugin/gui"
+
+// Host-neutral equivalent of Ipc.define (SDK gui/core.js returns { kind: "ipc", id: spec.id, spec } with
+// signature <const S extends IpcSpec>(spec: S) => Ipc<S>). Keeps contracts free of a runtime gui import.
+const defineIpc = <const S extends IpcSpec>(spec: S): Ipc<S> => ({ kind: "ipc", id: spec.id, spec })
 
 // Actual SDK codecs, not host declarations. Strictness is retained even if a host's default Struct
 // decoding strips excess fields: the declaration validates the original input with strict options.
@@ -43,7 +47,7 @@ export const Inputs = {
   workOpen: closed(Schema.Struct(workSelector)),
   workBody: closed(Schema.Struct({ ...workSelector, bodyDigest: digest })),
 }
-export const Review = Ipc.define({ id: "writhelm-opencode.review", methods: {
+export const Review = defineIpc({ id: "writhelm-opencode.review", methods: {
   status: { input: Inputs.status, output: Reply }, connect: { input: Inputs.connect, output: Reply },
   pending: { input: Inputs.pending, output: Reply }, open: { input: Inputs.open, output: Reply },
   answer: { input: Inputs.answer, output: Reply }, reconcile: { input: Inputs.reconcile, output: Reply },
@@ -63,7 +67,7 @@ export const ImportInputs={
   freeze:closed(Schema.Struct({session:Session,version:text(19),targetControllerId:uuid,targetSessionId:text(256),hostId:uuid})),
   activate:closed(Schema.Struct({session:Session,version:text(19)})),
 }
-export const ImportPresentation=Ipc.define({id:"writhelm-opencode.import",methods:{
+export const ImportPresentation=defineIpc({id:"writhelm-opencode.import",methods:{
   view:{input:ImportInputs.view,output:Reply},start:{input:ImportInputs.start,output:Reply},
   answer:{input:ImportInputs.answer,output:Reply},
   cleanup:{input:ImportInputs.cleanup,output:Reply},checkpoint:{input:ImportInputs.checkpoint,output:Reply},
@@ -76,14 +80,14 @@ export const PresentationRequest=closed(Schema.Struct({session:Session,
   language:Schema.optional(text(12).check(Schema.isPattern(/^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2}|-[0-9]{3})?$/)))}))
 export const PresentationShown=closed(Schema.Struct({session:Session,requestId:uuid,requestDigest:digest,packetDigest:digest,
   language:text(12).check(Schema.isPattern(/^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2}|-[0-9]{3})?$/))}))
-export const ApprovalPresentation=Ipc.define({id:"writhelm-opencode.approval-presentation",methods:{
+export const ApprovalPresentation=defineIpc({id:"writhelm-opencode.approval-presentation",methods:{
   requested:{input:PresentationRequest,output:Reply},
   shown:{input:PresentationShown,output:Reply},
 }})
 export const PlannerIncidentInput=closed(Schema.Struct({session:Session,
   stage:Schema.Literals(["approval-poll","approval-render","approval-ack","review-operation","owner-order"]),
   code:text(64).check(Schema.isPattern(/^[A-Z_]{1,64}$/)),reference:Schema.optional(text(1024))}))
-export const PlannerIncident=Ipc.define({id:"writhelm-opencode.planner-incident",methods:{
+export const PlannerIncident=defineIpc({id:"writhelm-opencode.planner-incident",methods:{
   report:{input:PlannerIncidentInput,output:Reply},
 }})
 const draftComments=Schema.Array(Schema.Struct({itemId:uuid,text:text(4096)})).check(Schema.isMaxLength(16))
@@ -93,14 +97,14 @@ export const DraftInputs={
   save:closed(Schema.Struct({...draftRef,expectedDigest:text(64).check(Schema.isPattern(/^(|[a-f0-9]{64})$/)),
     comments:draftComments,reason:text(4096)})),
 }
-export const ReviewDrafts=Ipc.define({id:"writhelm-opencode.review-drafts",methods:{
+export const ReviewDrafts=defineIpc({id:"writhelm-opencode.review-drafts",methods:{
   load:{input:DraftInputs.load,output:Reply},save:{input:DraftInputs.save,output:Reply},
 }})
 export const OwnerOrderInputs={
   view:Inputs.status,
   select:closed(Schema.Struct({session:Session,proposalId:uuid,proposalDigest:digest,expectedDecision:text(64)})),
 }
-export const OwnerOrderPresentation=Ipc.define({id:"writhelm-opencode.owner-order",methods:{
+export const OwnerOrderPresentation=defineIpc({id:"writhelm-opencode.owner-order",methods:{
   view:{input:OwnerOrderInputs.view,output:Reply},
   select:{input:OwnerOrderInputs.select,output:Reply},
 }})
@@ -131,7 +135,7 @@ export const PlannerProjectInput=closed(Schema.Struct({directory:text(4096)}))
 export const RegistrationStates=["unknown","planner","unregistered","unavailable","error-unresolved"] as const
 export const RegistrationState=Schema.Struct({state:Schema.Literals(RegistrationStates)})
 export type RegistrationStateValue=typeof RegistrationState.Type["state"]
-export const PlannerRegistrationIpc=Ipc.define({id:"writhelm-opencode.planner-registration",methods:{
+export const PlannerRegistrationIpc=defineIpc({id:"writhelm-opencode.planner-registration",methods:{
   register:{input:PlannerRegistrationInput,output:Reply},
   availability:{input:PlannerRegistrationAvailability,output:Reply},
   projectOpen:{input:PlannerProjectInput,output:Reply},
@@ -146,7 +150,7 @@ export const PlannerRegistrationIpc=Ipc.define({id:"writhelm-opencode.planner-re
  * own environment manifest) and the fixed argv, spawns without a shell and logs every call. */
 export const PlannerServiceStatusInput=closed(Schema.Struct({directory:text(4096)}))
 export const PlannerServiceActionInput=closed(Schema.Struct({action:Schema.Literals(["stop","retry","recover"])}))
-export const PlannerServiceIpc=Ipc.define({id:"writhelm-opencode.planner-service",methods:{
+export const PlannerServiceIpc=defineIpc({id:"writhelm-opencode.planner-service",methods:{
   status:{input:PlannerServiceStatusInput,output:Reply},
   action:{input:PlannerServiceActionInput,output:Reply},
 }})
@@ -163,7 +167,7 @@ export const BridgeEnvelope=closed(Schema.Struct({
   method:text(96).check(Schema.isPattern(/^[a-z][a-z0-9-]{0,63}\.[a-zA-Z][a-zA-Z0-9]{0,63}$/)),
   payload:Schema.Unknown}))
 export type BridgeEnvelope=typeof BridgeEnvelope.Type
-export const Bridge=Ipc.define({id:"writhelm-opencode.bridge",methods:{
+export const Bridge=defineIpc({id:"writhelm-opencode.bridge",methods:{
   call:{input:BridgeEnvelope,output:Reply}}})
 /** The one runtime table of envelope methods — the whole wire surface after the E-g-1 collapse.
  * Rows are the former per-contract input schemas; the main-side dispatch and the gui-side wrapper
