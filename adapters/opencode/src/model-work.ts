@@ -64,10 +64,10 @@ export class WorkModelContracts {
     const field=kind==="commands"?"payload":"subject"
     const shape=operation?workOperationSchema(kind,operation):{type:"object"}
     const {$defs,...body}=shape
-    return {type:"object",additionalProperties:false,required:kind==="commands"?["operation","requestKey",field]:["operation",field],
+    return normalizeModelToolSchema({type:"object",additionalProperties:false,required:kind==="commands"?["operation","requestKey",field]:["operation",field],
       properties:{operation:operation?{const:operation}:{type:"string",enum:modelWorkOperations[kind]},
         ...(kind==="commands"?{requestKey:{type:"string",pattern:"^[a-f0-9-]{36}$"}}:{format:{type:"string",enum:["readable","canonical"]}}),
-        [field]:body},...($defs?{$defs}:{})}
+        [field]:body},...($defs?{$defs}:{})})
   }
   describe(sessionID:string,input:any):string {
     if(!input||typeof input!=="object"||Object.keys(input).some(k=>!["kind","operation","definition"].includes(k))||
@@ -86,4 +86,172 @@ export class WorkModelContracts {
       inputLoaded:true,integerRule:"Int64 fields are canonical decimal strings in typed tools; adapter preserves exact original integer wire encoding.",
       limits:"Shape is not authority, approval, readiness or execution permission. Current service domain checks remain mandatory."})
   }
+}
+
+/** Model-facing JSON Schema normalization for Moonshot Flavored JSON Schema (MFJS).
+ * Measured root cause (2026-12-22, stand satellite CLI 2.4.2, kimi-code-plan-global/k3.2-flash):
+ * Moonshot's gateway validates tool `parameters` with walle's pre-fix ref-termination check
+ * (MoonshotAI/walle @ e5c4ecf341 `checkRefTermination`), where only `type`, `anyOf` (not `oneOf`)
+ * and `$ref` drive termination, and a node without scalar `type` (`{const:...}` or `{oneOf:[...]}`)
+ * falls through to `return false` ("detected infinite recursion without termination condition"),
+ * reported at the `$ref` property path that reached it (ours: `properties.payload.properties.data`).
+ * Host 2.4.2 passes plain JSON Schema tool `input` unchanged, so model-facing `input` must be clean.
+ * Semantics-preserving steps:
+ *  1. `const` without `type` gains the exact JSON type of its literal (identity);
+ *  2. homogeneous `enum` without `type` gains its common element type (identity);
+ *  3. `oneOf` becomes `anyOf` ONLY when all branch pairs are provably pairwise disjoint by sound
+ *     structural rules over `$ref` resolution; non-proven `oneOf` nodes stay untouched.
+ * Server-side validation (`prepareTypedWork`, `validateModelContract`) never reads this `input`
+ * and keeps validating the original packaged contract unchanged. */
+const mfjsSchemaMapKeys=new Set(["properties","$defs","definitions","patternProperties","dependentSchemas"])
+const mfjsSchemaListKeys=new Set(["oneOf","anyOf","allOf","prefixItems"])
+const mfjsSchemaNodeKeys=new Set(["items","additionalProperties","unevaluatedProperties","unevaluatedItems","contains","not","if","then","else","propertyNames"])
+const isPlainSchema=(v:unknown):v is Schema=>typeof v==="object"&&v!==null&&!Array.isArray(v)
+const literalType=(v:unknown):string|undefined=>{
+  if(v===null)return "null"
+  if(typeof v==="boolean")return "boolean"
+  if(typeof v==="number")return Number.isInteger(v)?"integer":"number"
+  if(typeof v==="string")return "string"
+  return undefined
+}
+function typesOverlap(a:Set<string>,b:Set<string>):boolean {
+  for(const x of a)for(const y of b){
+    if(x===y)return true
+    if((x==="integer"&&y==="number")||(x==="number"&&y==="integer"))return true
+  }
+  return false
+}
+function intersectTypes(a:Set<string>|undefined,b:Set<string>):Set<string> {
+  if(!a)return new Set(b)
+  const out=new Set<string>()
+  for(const x of a)for(const y of b){
+    if(x===y)out.add(x)
+    else if((x==="number"&&y==="integer")||(x==="integer"&&y==="number"))out.add("integer")
+  }
+  return out
+}
+function resolveSchemaPtr(root:Schema,ref:string):unknown {
+  let t:unknown=root
+  for(const raw of ref.slice(2).split("/")){
+    const seg=raw.replace(/~1/g,"/").replace(/~0/g,"~")
+    if(!isPlainSchema(t)&&!Array.isArray(t))return undefined
+    t=(t as Record<string,unknown>)[seg]
+  }
+  return t
+}
+function schemaTypeSet(node:unknown,root:Schema,depth=0):Set<string>|undefined {
+  if(!isPlainSchema(node)||depth>30)return undefined
+  if(typeof node.$ref==="string"&&node.$ref.startsWith("#/")){
+    const base=schemaTypeSet(resolveSchemaPtr(root,node.$ref),root,depth+1)
+    if(!base)return undefined
+    const sibs:Schema={...node};delete sibs.$ref
+    if(Object.keys(sibs).length===0)return base
+    const st=schemaTypeSet(sibs,root,depth+1)
+    return st?intersectTypes(base,st):base
+  }
+  let ts:Set<string>|undefined
+  if(typeof node.type==="string")ts=new Set([node.type])
+  else if(Array.isArray(node.type))ts=new Set(node.type.filter((x:unknown):x is string=>typeof x==="string"))
+  if("const" in node){
+    const ct=literalType(node.const)
+    if(!ct)return undefined
+    ts=ts?intersectTypes(ts,ct==="integer"?new Set(["integer","number"]):new Set([ct])):(ct==="integer"?new Set(["integer","number"]):new Set([ct]))
+  } else if(Array.isArray(node.enum)&&node.enum.length){
+    const ets=new Set<string>()
+    for(const v of node.enum){
+      const ct=literalType(v)
+      if(!ct)return undefined
+      ets.add(ct);if(ct==="integer")ets.add("number")
+    }
+    ts=ts?intersectTypes(ts,ets):ets
+  }
+  if(ts)return ts
+  for(const key of ["oneOf","anyOf"]){
+    const br=(node as Schema)[key]
+    if(Array.isArray(br)&&br.length){
+      const acc=new Set<string>()
+      for(const b of br){
+        const bts=schemaTypeSet(b,root,depth+1)
+        if(!bts)return undefined
+        for(const t of bts)acc.add(t)
+      }
+      return acc
+    }
+  }
+  return undefined
+}
+function forbidsProperty(node:Schema,key:string):boolean {
+  if(node.additionalProperties!==false)return false
+  if(isPlainSchema(node.properties)&&Object.hasOwn(node.properties,key))return false
+  if(isPlainSchema(node.patternProperties)){
+    for(const pat of Object.keys(node.patternProperties)){
+      try{if(new RegExp(pat).test(key))return false}catch{return false}
+    }
+  }
+  return true
+}
+/** Sound sufficient condition: no JSON instance can satisfy both a and b. */
+function schemaDisjoint(a:unknown,b:unknown,root:Schema,depth=0):boolean {
+  if(!isPlainSchema(a)||!isPlainSchema(b)||depth>30)return false
+  for(const side of [0,1]){
+    const x=side===0?a:b,y=side===0?b:a
+    if(!("$ref" in x)&&Object.keys(x).every(k=>["oneOf","anyOf","description","title"].includes(k))){
+      const br=Array.isArray(x.oneOf)&&x.oneOf.length?x.oneOf:Array.isArray(x.anyOf)&&x.anyOf.length?x.anyOf:undefined
+      if(br)return br.every(item=>schemaDisjoint(item,y,root,depth+1))
+    }
+  }
+  if(typeof a.$ref==="string"&&a.$ref.startsWith("#/"))
+    return Object.keys(a).length===1?schemaDisjoint(resolveSchemaPtr(root,a.$ref),b,root,depth+1):false
+  if(typeof b.$ref==="string"&&b.$ref.startsWith("#/"))
+    return Object.keys(b).length===1?schemaDisjoint(a,resolveSchemaPtr(root,b.$ref),root,depth+1):false
+  if("const" in a&&"const" in b)return JSON.stringify(a.const)!==JSON.stringify(b.const)
+  const ta=schemaTypeSet(a,root),tb=schemaTypeSet(b,root)
+  if(ta&&tb&&ta.size>0&&tb.size>0&&!typesOverlap(ta,tb))return true
+  if("const" in a&&Array.isArray(b.enum)&&b.enum.every(v=>JSON.stringify(a.const)!==JSON.stringify(v)))return true
+  if("const" in b&&Array.isArray(a.enum)&&a.enum.every(v=>JSON.stringify(b.const)!==JSON.stringify(v)))return true
+  const objA=ta?.size===1&&ta.has("object"),objB=tb?.size===1&&tb.has("object")
+  if(objA&&objB&&!("$ref" in a)&&!("$ref" in b)){
+    const ra=Array.isArray(a.required)?a.required:[],rb=Array.isArray(b.required)?b.required:[]
+    for(const k of ra)if(typeof k==="string"&&forbidsProperty(b,k))return true
+    for(const k of rb)if(typeof k==="string"&&forbidsProperty(a,k))return true
+    if(isPlainSchema(a.properties)&&isPlainSchema(b.properties)){
+      for(const k of ra)if(typeof k==="string"&&rb.includes(k)&&k in a.properties&&k in b.properties&&schemaDisjoint(a.properties[k],b.properties[k],root,depth+1))return true
+    }
+  }
+  return false
+}
+export function normalizeModelToolSchema(schema:Schema):Schema {
+  const root:Schema=structuredClone(schema)
+  const walk=(node:unknown):unknown=>{
+    if(!isPlainSchema(node))return node
+    const out:Schema={}
+    for(const [k,v] of Object.entries(node)){
+      if(mfjsSchemaMapKeys.has(k)&&isPlainSchema(v)){
+        const mapped:Schema={}
+        for(const [nk,nv] of Object.entries(v))mapped[nk]=walk(nv)
+        out[k]=mapped
+      } else if(mfjsSchemaListKeys.has(k)&&Array.isArray(v))out[k]=v.map(item=>walk(item))
+      else if(mfjsSchemaNodeKeys.has(k))out[k]=walk(v)
+      else out[k]=v
+    }
+    if("$ref" in out)return out
+    if("const" in out&&!("type" in out)){
+      const ct=literalType(out.const)
+      if(ct)return {type:ct,...out}
+    }
+    if(Array.isArray(out.enum)&&out.enum.length&&!("type" in out)){
+      const cts=new Set(out.enum.map(literalType))
+      if(!cts.has(undefined)){
+        if(cts.size===1)return {type:[...cts][0],...out}
+        if([...cts].every(t=>t==="integer"||t==="number"))return {type:"number",...out}
+      }
+    }
+    if(Array.isArray(out.oneOf)&&!("anyOf" in out)){
+      const br=out.oneOf
+      const ok=br.length>0&&br.every((bi,i)=>br.every((bj,j)=>i===j||schemaDisjoint(bi,bj,root)))
+      if(ok){const {oneOf,...rest}=out;return {...rest,anyOf:oneOf}}
+    }
+    return out
+  }
+  return walk(root) as Schema
 }

@@ -8,7 +8,7 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import * as fs from "node:fs/promises"
 import { ModelReadFault, modelReadInput, readInput, type ModelReads } from "./model-read.js"
 import { OwnerOrderHold } from "./native-owner-order.js"
-import {WorkModelContracts,prepareTypedWork} from "./model-work.js"
+import {WorkModelContracts,normalizeModelToolSchema,prepareTypedWork} from "./model-work.js"
 import {ModelContractFault} from "./model-contracts.js"
 import {setTimeout as delay} from "node:timers/promises"
 import {contextJSON} from "./native-context-codec.js"
@@ -212,11 +212,11 @@ export async function registerConnectedWorkTools(ctx: Plugin.Context, resolver: 
   const contracts=new WorkModelContracts()
   const readSchema=(sessionID?:string)=>{
     const {$defs,...shape}=contracts.input("reads",sessionID)
-    return {type:"object",...($defs?{$defs}:{}),anyOf:[shape,
+    return normalizeModelToolSchema({type:"object",...($defs?{$defs}:{}),anyOf:[shape,
        {type:"object",additionalProperties:false,required:["reference"],properties:{
          reference:{type:"string",pattern:"^wr1_[A-Za-z0-9_-]{24}$"},format:{type:"string",enum:["readable","canonical"]}}},
        ...(nativeContextObservation?[{type:"object",additionalProperties:false,required:["nativeContext"],
-         properties:{nativeContext:{const:"current"}}}]:[])]}
+         properties:{nativeContext:{const:"current"}}}]:[])]})
   }
   const registration = await ctx.tool.transform(editor => {
     editor.add({name:"writhelm_work_contract",
