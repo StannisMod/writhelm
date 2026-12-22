@@ -339,3 +339,6 @@
 !/adapters/opencode/src/tui-presentation.ts
 !/adapters/opencode/src/tui-peer-stubs.d.ts
 !/adapters/opencode/tests/tui-presentation.test.ts
+# H1-PLANNER-RESOLUTION-CONTINUATION-001: satellite planner continuation after owner decision settle and planner incidents.
+!/adapters/opencode/src/planner-continuation.ts
+!/adapters/opencode/tests/planner-continuation.test.ts

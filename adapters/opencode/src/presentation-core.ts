@@ -27,6 +27,7 @@ import {controlPlaneOnlyInstallation} from "./planner-registration-server.js"
 import {PlannerRegistration,rpcFailure,isRpcUnavailable,type RefusalCode} from "./planner-registration.js"
 import {closedObject} from "./native-runtime-client.js"
 import type { PresentationPorts } from "./presentation-ports.js"
+import { PlannerContinuation } from "./planner-continuation.js"
 
 /** H1-TUI-PARITY-001 T1 (owner-approved design §1): the transport-agnostic presentation core.
  * Everything the former monolithic desktop entry ran — all 35 bridge handler rows of the eight
@@ -81,6 +82,13 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
     await custody.initialize()
     return new ApprovalDelivery(custody)
   }
+  /** H1-PLANNER-RESOLUTION-CONTINUATION-001 (owner-approved design v1): automatic planner wake
+   * after a confirmed owner decision settle or a retained planner incident. Lives in the shared
+   * core so the desktop bridge and the terminal composition's in-process call (the T3 seam) share
+   * one trigger, one client getter and one custody routing. Absent without a primary root. */
+  const continuation = automaticRoot !== undefined ? new PlannerContinuation({
+    client: getClient, primaryRoot: automaticRoot, forbidden: projects, log,
+  }) : undefined
   provideBridge(PlannerIncident,{
     report:async(i,c)=>{
       let phase="input"
@@ -101,8 +109,10 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
         phase="custody"
         await custody.initialize()
         phase="retention"
-        await new PlannerIncidents(custody).retain({storeId:client.storeId,projectId:client.projectId,
-          controllerId:client.controllerId,sessionID:i.session.id},i.stage,i.code,i.reference??"")
+        const scope={storeId:client.storeId,projectId:client.projectId,
+          controllerId:client.controllerId,sessionID:i.session.id}
+        const incidentId=await new PlannerIncidents(custody).retain(scope,i.stage,i.code,i.reference??"")
+        continuation?.incidentRecorded(i.session,scope,incidentId,i.stage,i.code,i.reference??"")
         return reply()
       }catch(e){return reply(e instanceof Fault?e.code:"UNAVAILABLE",{
         pageJSON:JSON.stringify({kind:"incident-delivery-error",phase})})}
@@ -706,6 +716,11 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
     const target=automatic?(await automatic.get(input.session,caller.window)).controller:controller
     if(!automatic)await ensure(input.session)
     const result=await target.dispatch(name,input,caller)
+    // H1-PLANNER-RESOLUTION-CONTINUATION-001: target.dispatch returned, so Controller.dispatch's
+    // finally already released its reservation. decisionSettled only starts a background wake and
+    // is never awaited: the panel reply and every later command never wait on native input I/O.
+    if(continuation&&(name==="answer"||name==="reconcile"))
+      continuation.decisionSettled(input.session,name==="answer"?(input as Input<"answer">).choice:undefined,result)
     if(name==="open"&&result.ok&&automatic){
       const client=await automatic.get(input.session,caller.window),i=input as Input<"open">
       const raw=await (await display(i.session)).sourceLanguage({storeId:client.storeId,projectId:client.projectId,
@@ -906,6 +921,6 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
     return await handler(envelope.payload, caller)
   })
   lifecycle.onWindowClose(window => {controller.closeWindow(window.id);automatic?.closeWindow(window.id)})
-  const dispose = async() => {await automatic?.close();await controller.close()}
+  const dispose = async() => {continuation?.close();await automatic?.close();await controller.close()}
   return { call, dispose }
 }

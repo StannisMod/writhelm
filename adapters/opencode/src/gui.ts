@@ -221,7 +221,7 @@ export default Plugin.define({ main, stores:{
         setLinks(before=>Object.fromEntries(Object.entries(before).filter(([key])=>key!==session.key)))
       const stored=ctx.stores?.reviewLink(mounted)
       if(stored?.value?.reference===approvalReference(ref))stored.set({reference:""})
-      toast({title:message,description:"Результат сохранён. Дальнейший шаг — в чате.",variant:"success"})
+      toast({title:message,description:"Результат сохранён. Планировщик продолжит автоматически.",variant:"success"})
     },async(bound,code)=>{
       const mounted=props.session
       if(mounted.id!==bound.id||mounted.key!==bound.key)throw Error("incident session mismatch")
