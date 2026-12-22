@@ -15,7 +15,20 @@ import {validateModelContract} from "../src/model-contracts.js"
 import {verificationProfile} from "../src/contract-verification.js"
 import {provisionAutomaticPrimary,provisionProjectPreparationPolicy} from "../src/primary-bootstrap.js"
 import {primaryPermissionRules,primaryPolicyStatements} from "../src/primary-policy.js"
-import {boundedDispatchPlanChannel} from "../src/connected-tools.js"
+import {boundedDispatchPlanChannel,type BoundWorkChannel} from "../src/connected-tools.js"
+import type {Plugin} from "@opencode/plugin"
+import type {ToolContext} from "@opencode/plugin/promise/tool"
+import {addPlannerCycleTools,type PlannerCycleCallContext,type PlannerCycleToolDeps} from "../src/native-runtime.js"
+import {contextJSON} from "../src/native-context-codec.js"
+import {NativeRuntimeReadHold} from "../src/native-runtime-client.js"
+import {CandidateActivationReadHold,type CanonicalCandidateActivation} from "../src/native-candidate-activation.js"
+import type {CanonicalDispatchActivation} from "../src/native-plan-activation.js"
+import type {NativeLaunchAdmission} from "../src/native-launch-admission.js"
+import type {NativeRoleContinuation} from "../src/native-role-continuation.js"
+import type {NativeCandidateReviewLifecycle} from "../src/native-candidate-review.js"
+import {OwnerOrderHold} from "../src/native-owner-order.js"
+import type {NativeCredentialRegistry} from "../src/native-credentials.js"
+import type {ProjectCheckProfile} from "../src/native-project-checks.js"
 
 const scope:PreparationScope={storeId:randomUUID(),projectId:randomUUID(),controllerId:randomUUID(),sessionID:"ses_preparation_unit",root:"/unused/private",
   workRoot:"/unused/source",worktreeParent:"/unused/areas",repositoryId:randomUUID()}
@@ -297,4 +310,357 @@ test("explicit client-policy upgrade preserves original bootstrap and rejects un
   await assert.rejects(()=>provisionProjectPreparationPolicy({...upgrade,expectedPolicyDigest:createHash("sha256").update(owner).digest("hex")}))
   assert.equal(await fs.readFile(config.clientPolicyFile,"utf8"),owner)
   assert.notEqual(owner,next)
+})
+
+// --- H1-SATELLITE-CYCLE-001-I2: pure in-memory tests of addPlannerCycleTools (no servers/git/models) ---
+type MutableCycleContext={-readonly [K in keyof PlannerCycleCallContext]:PlannerCycleCallContext[K]}
+type CycleToolRecord={name:string;description:string;input:{additionalProperties?:boolean};options?:{codemode?:boolean};
+  execute:(input:unknown,actual:ToolContext)=>Promise<{content:string}>}
+type CycleEditor=Parameters<Parameters<Plugin.Context["tool"]["transform"]>[0]>[0]
+
+function fakeCycleChannel(scope:"controller"|"assignment"="controller"):BoundWorkChannel{
+  return {projectID:"project-from-channel",scope,send:async()=>"{}"}
+}
+function cycleProfile(ids:readonly string[]):ProjectCheckProfile{
+  const executable={path:"/usr/bin/node",sha256:"a".repeat(64)}
+  return {formatVersion:1,platform:"linux",nativeProjectId:"native-project-from-binding",sourceRoot:"/unused/source",
+    worktreeParent:"/unused/worktrees",envExecutable:executable,
+    checks:ids.map(id=>({id,executable,args:[],environment:{},timeoutMillis:60000,outputBytes:65536}))}
+}
+const makeCycleActual=(sessionID:string)=>({sessionID,messageID:"msg_cycle_1",id:"call_cycle_1",
+  signal:new AbortController().signal}) as unknown as ToolContext
+
+function cycleFixture(){
+  const bindingSessionID="ses_cycle_binding_controller"
+  const workChannel=fakeCycleChannel("controller")
+  const knowledgeChannel=fakeCycleChannel("controller")
+  const planChannel=fakeCycleChannel("controller")
+  const calls={
+    resolve:[] as ToolContext[],
+    sourceIdentity:[] as Array<[string,AbortSignal|undefined]>,
+    knowledge:[] as ToolContext[],
+    dispatchChannel:[] as string[],
+    propose:[] as Array<{planId:string;edges:ReadonlyArray<{taskId:string;after:readonly string[]}>;proposalId:string}>,
+    getContext:[] as ToolContext[],
+    prepCaller:[] as ToolContext[],
+    refresh:0,
+    reviewInputs:[] as Array<[unknown,ToolContext,boolean]>,
+  }
+  const dispatchActivateCalls:Array<[string,AbortSignal|undefined]>=[]
+  const candidateActivateCalls:Array<[string,AbortSignal|undefined]>=[]
+  const prepMethodCalls:unknown[][]=[]
+  let resolveChannel:BoundWorkChannel|undefined=workChannel
+
+  const registry={
+    resolve:async(actual:ToolContext)=>{calls.resolve.push(actual);return resolveChannel},
+    sourceIdentity:async(sessionID:string,signal?:AbortSignal)=>{calls.sourceIdentity.push([sessionID,signal]);return {}},
+    planningKnowledgeChannel:async(actual:ToolContext)=>{calls.knowledge.push(actual);return knowledgeChannel},
+    dispatchPlanChannel:async(sessionID:string)=>{calls.dispatchChannel.push(sessionID);return planChannel},
+  } as unknown as NativeCredentialRegistry
+
+  const preparationFake={
+    prepare:async(intentId:string,work:BoundWorkChannel,signal:AbortSignal)=>{
+      prepMethodCalls.push(["prepare",intentId,work,signal]);return {kind:"project-prepared",intentId}},
+    task:async(input:unknown,work:BoundWorkChannel,knowledge:BoundWorkChannel,signal:AbortSignal)=>{
+      prepMethodCalls.push(["task",input,work,knowledge,signal]);return {kind:"task-prepared",echoed:input}},
+    resumeTask:async(intentId:string,work:BoundWorkChannel,knowledge:BoundWorkChannel,signal:AbortSignal)=>{
+      prepMethodCalls.push(["resumeTask",intentId,work,knowledge,signal]);return {kind:"task-resumed",intentId}},
+    plan:async(intent:string,taskIntents:readonly string[],checks:readonly {id:string;safeRepeat:boolean;after:readonly string[]}[],
+      allowed:readonly string[],channel:BoundWorkChannel,signal:AbortSignal)=>{
+      prepMethodCalls.push(["plan",intent,taskIntents,checks,allowed,channel,signal]);return {kind:"dispatch-prepared"}},
+  }
+
+  const c:MutableCycleContext={
+    controllerSessionID:bindingSessionID,
+    nativeProjectId:"native-project-from-binding",
+    candidateDelivery:undefined,
+    dispatch:undefined,
+    registry,
+    custody:{} as unknown as LinuxNativeCustody,
+    deployment:{} as unknown as LinuxNativeCustody,
+    launchAdmission:{propose:async(planId:string,edges:ReadonlyArray<{taskId:string;after:readonly string[]}>,proposalId:string)=>{
+      calls.propose.push({planId,edges,proposalId});return {proposalId}},
+    } as unknown as NativeLaunchAdmission,
+    canonicalDispatch:{activate:async(planId:string,signal?:AbortSignal)=>{
+      dispatchActivateCalls.push([planId,signal]);return {phase:"activated"}},
+    } as unknown as CanonicalDispatchActivation,
+    canonicalCandidate:{activate:async(planRefJSON:string,signal?:AbortSignal)=>{
+      candidateActivateCalls.push([planRefJSON,signal]);return {phase:"activated"}},
+      plannerProgress:()=>[],
+    } as unknown as CanonicalCandidateActivation,
+    candidateReview:{} as unknown as NativeCandidateReviewLifecycle,
+    roles:{recoveryStatus:(sessionID:string)=>({sessionID,state:"idle"})} as unknown as NativeRoleContinuation,
+    plannerWait:undefined,
+    refreshProjectChecks:async()=>{calls.refresh++},
+    projectCheckProfile:undefined,
+    projectCheckProfileDigest:null,
+    workerRecoveryState:"observed",
+    workerRecoveryStage:"observed",
+    workerReconstruction:undefined,
+  }
+
+  const deps:PlannerCycleToolDeps={
+    preparationCaller:async(actual:ToolContext)=>{
+      calls.prepCaller.push(actual)
+      return {work:workChannel,preparation:preparationFake as unknown as ProjectPreparation,scope}
+    },
+    recordReviewInputs:async(value:any,actual:ToolContext,resume:boolean)=>{
+      calls.reviewInputs.push([value,actual,resume])
+      return {content:contextJSON({recorded:true,resume})}
+    },
+    getContext:async(actual:ToolContext)=>{
+      calls.getContext.push(actual)
+      return c
+    },
+  }
+  const tools=new Map<string,CycleToolRecord>()
+  addPlannerCycleTools({add:(tool:any)=>{tools.set(tool.name,tool)}} as unknown as CycleEditor,deps)
+  const call=async(name:string,input:unknown,actual:ToolContext)=>{
+    const tool=tools.get(name)
+    assert.ok(tool,`expected registered tool ${name}`)
+    return tool.execute(input,actual)
+  }
+  return {tools,c,calls,call,actual:makeCycleActual(bindingSessionID),bindingSessionID,workChannel,knowledgeChannel,planChannel,
+    prepMethodCalls,dispatchActivateCalls,candidateActivateCalls,
+    setResolveChannel:(channel:BoundWorkChannel|undefined)=>{resolveChannel=channel}}
+}
+
+test("cycle factory registers exactly the 15 cycle tools with closed inputs and codemode disabled",()=>{
+  const {tools}=cycleFixture()
+  const expected=[
+    "writhelm_prepare_project","writhelm_prepare_task","writhelm_prepare_staged_task","writhelm_resume_task",
+    "writhelm_prepare_checks","writhelm_prepare_dispatch","writhelm_request_launch_order","writhelm_project_checks",
+    "writhelm_recovery_status","writhelm_start_candidate_review","writhelm_candidate_review_report",
+    "writhelm_prepare_review_inputs","writhelm_resume_review_inputs","writhelm_activate_candidate","writhelm_activate_dispatch",
+  ]
+  assert.equal(expected.length,15)
+  assert.deepEqual([...tools.keys()].sort(),[...expected].sort())
+  for(const name of expected){
+    const tool=tools.get(name)!
+    assert.equal(tool.options?.codemode,false,name)
+    assert.equal(typeof tool.description,"string",name)
+    assert.ok(tool.description.length>0,name)
+    assert.equal(tool.input.additionalProperties,false,name)
+  }
+})
+
+test("cycle request_launch_order derives session gate and proposalId from getContext binding",async()=>{
+  const f=cycleFixture()
+  await assert.rejects(()=>f.call("writhelm_request_launch_order",{planId:"not-uuid",edges:[]},f.actual))
+  assert.equal(f.calls.propose.length,0)
+  await assert.rejects(()=>f.call("writhelm_request_launch_order",{planId:randomUUID(),edges:[]},makeCycleActual("ses_other_chat")))
+  assert.equal(f.calls.propose.length,0)
+
+  const planId=randomUUID(),taskA=randomUUID(),taskB=randomUUID()
+  const edges=[{taskId:taskB,after:[taskA]}]
+  const res=await f.call("writhelm_request_launch_order",{planId,edges},f.actual)
+  const expectedHex=createHash("sha256").update(contextJSON([f.c.controllerSessionID,f.actual.messageID,f.actual.id])).digest("hex").slice(0,32)
+  const expectedProposalId=`${expectedHex.slice(0,8)}-${expectedHex.slice(8,12)}-${expectedHex.slice(12,16)}-${expectedHex.slice(16,20)}-${expectedHex.slice(20)}`
+  const decoyHex=createHash("sha256").update(contextJSON([scope.sessionID,f.actual.messageID,f.actual.id])).digest("hex").slice(0,32)
+  const decoyProposalId=`${decoyHex.slice(0,8)}-${decoyHex.slice(8,12)}-${decoyHex.slice(12,16)}-${decoyHex.slice(16,20)}-${decoyHex.slice(20)}`
+  assert.notEqual(expectedProposalId,decoyProposalId)
+  assert.match(expectedProposalId,/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  assert.equal(f.calls.propose.length,1)
+  assert.deepEqual(f.calls.propose[0],{planId,edges,proposalId:expectedProposalId})
+  assert.equal(f.calls.sourceIdentity.length,2)
+  assert.equal(f.calls.sourceIdentity.at(-1)?.[0],f.bindingSessionID)
+  assert.equal(f.calls.sourceIdentity.at(-1)?.[1],f.actual.signal)
+  assert.equal(f.calls.getContext.at(-1),f.actual)
+  assert.ok(res.content.includes(expectedProposalId))
+  assert.ok(res.content.includes("No launch authorized."))
+  assert.ok(!res.content.includes(decoyProposalId))
+})
+
+test("cycle project_checks validates closed input first and reads live profile after refresh",async()=>{
+  const f=cycleFixture()
+  f.c.projectCheckProfile=cycleProfile(["old-check"])
+  f.c.projectCheckProfileDigest="digest-old"
+  await assert.rejects(()=>f.call("writhelm_project_checks",{extra:1},f.actual))
+  assert.equal(f.calls.resolve.length,0)
+  assert.equal(f.calls.sourceIdentity.length,0)
+  assert.equal(f.calls.refresh,0)
+
+  f.c.refreshProjectChecks=async()=>{
+    f.c.projectCheckProfile=cycleProfile(["new-check"])
+    f.c.projectCheckProfileDigest="digest-new"
+  }
+  const res=await f.call("writhelm_project_checks",{},f.actual)
+  const body=JSON.parse(res.content)
+  assert.equal(body.available,true)
+  assert.equal(body.profileDigest,"digest-new")
+  assert.deepEqual(body.checks,[{id:"new-check",timeoutMillis:60000,outputBytes:65536}])
+  assert.ok(!res.content.includes("old-check"))
+  assert.equal(f.calls.resolve.length,1)
+  assert.equal(f.calls.sourceIdentity.length,1)
+  assert.equal(f.calls.sourceIdentity[0]?.[0],f.bindingSessionID)
+  assert.equal(f.calls.sourceIdentity[0]?.[1],f.actual.signal)
+
+  f.c.projectCheckProfile=undefined
+  f.c.projectCheckProfileDigest=null
+  f.c.refreshProjectChecks=async()=>{}
+  const missing=JSON.parse((await f.call("writhelm_project_checks",{},f.actual)).content)
+  assert.equal(missing.available,false)
+  assert.equal(missing.profileDigest,null)
+  assert.deepEqual(missing.checks,[])
+
+  f.setResolveChannel(fakeCycleChannel("assignment"))
+  await assert.rejects(()=>f.call("writhelm_project_checks",{},f.actual))
+  f.setResolveChannel(f.workChannel)
+})
+
+test("cycle recovery_status reads live workerRecovery fields from getContext",async()=>{
+  const f=cycleFixture()
+  f.c.workerRecoveryState="held"
+  f.c.workerRecoveryStage="worker-profile-identity"
+  f.c.workerReconstruction={stage:"reconnect",held:true}
+  const body=JSON.parse((await f.call("writhelm_recovery_status",{},f.actual)).content)
+  assert.equal(body.selectedWorkerObservation,"held")
+  assert.equal(body.workerRecoveryStage,"worker-profile-identity")
+  assert.deepEqual(body.lastWorkerReconstruction,{stage:"reconnect",held:true})
+  assert.equal(body.continuation.sessionID,f.bindingSessionID)
+})
+
+test("cycle prepare_dispatch refreshes allowed checks without duplicates and computes verificationConfigured",async()=>{
+  const f=cycleFixture()
+  f.c.projectCheckProfile=cycleProfile(["stale-check"])
+  let refreshed=0
+  f.c.refreshProjectChecks=async()=>{
+    refreshed++
+    f.c.projectCheckProfile=cycleProfile(["custom-project-check","npm-test","custom-project-check"])
+  }
+  const mixedChecks=[{id:"custom-project-check",safeRepeat:true,after:[]},{id:"node-test",safeRepeat:false,after:[]}]
+  const mixed=await f.call("writhelm_prepare_dispatch",
+    {intentId:"intent-dispatch-1",taskIntentIds:["task-intent-1"],checks:mixedChecks},f.actual)
+  assert.equal(JSON.parse(mixed.content).verificationConfigured,false)
+  assert.equal(refreshed,1)
+
+  const profileChecks=[{id:"custom-project-check",safeRepeat:true,after:[]}]
+  const ok=await f.call("writhelm_prepare_dispatch",
+    {intentId:"intent-dispatch-1",taskIntentIds:["task-intent-1"],checks:profileChecks},f.actual)
+  assert.equal(JSON.parse(ok.content).verificationConfigured,true)
+  assert.equal(refreshed,2)
+
+  const planCalls=f.prepMethodCalls.filter(entry=>entry[0]==="plan")
+  assert.equal(planCalls.length,2)
+  const allowed=planCalls[0]?.[4] as readonly string[]
+  assert.deepEqual(allowed,["node-test","python-unittest","npm-test","npm-build","custom-project-check"])
+  assert.equal(allowed.length,new Set(allowed).size)
+  assert.ok(!allowed.includes("stale-check"))
+  assert.equal(planCalls[0]?.[1],"intent-dispatch-1")
+  assert.deepEqual(planCalls[0]?.[2],["task-intent-1"])
+  assert.deepEqual(planCalls[0]?.[3],mixedChecks)
+  assert.equal(planCalls[0]?.[5],f.planChannel)
+  assert.equal(planCalls[0]?.[6],f.actual.signal)
+  assert.deepEqual(f.calls.dispatchChannel,[f.bindingSessionID,f.bindingSessionID])
+})
+
+test("cycle activate_dispatch enforces legacy/canonical gates and softens read holds but not OwnerOrderHold",async()=>{
+  const f=cycleFixture()
+  const planId=randomUUID()
+  f.c.canonicalDispatch=undefined
+  f.c.dispatch=undefined
+  await assert.rejects(()=>f.call("writhelm_activate_dispatch",{planId},f.actual))
+  assert.equal(f.dispatchActivateCalls.length,0)
+
+  f.c.canonicalDispatch={activate:async(planId:string,signal?:AbortSignal)=>{
+    f.dispatchActivateCalls.push([planId,signal]);return {phase:"activated"}}} as unknown as CanonicalDispatchActivation
+  f.c.dispatch={legacy:true}
+  await assert.rejects(()=>f.call("writhelm_activate_dispatch",{planId},f.actual))
+  assert.equal(f.dispatchActivateCalls.length,0)
+
+  f.c.dispatch=undefined
+  const activated=JSON.parse((await f.call("writhelm_activate_dispatch",{planId},f.actual)).content)
+  assert.deepEqual(activated,{phase:"dispatch-activated",planId})
+  assert.equal(f.dispatchActivateCalls.length,1)
+  assert.equal(f.dispatchActivateCalls[0]?.[1],f.actual.signal)
+
+  f.c.canonicalDispatch={activate:async()=>{throw new NativeRuntimeReadHold(429)}} as unknown as CanonicalDispatchActivation
+  const held429=JSON.parse((await f.call("writhelm_activate_dispatch",{planId},f.actual)).content)
+  assert.equal(held429.phase,"dispatch-held")
+  assert.equal(held429.planId,planId)
+  assert.equal(held429.httpStatus,429)
+  assert.equal(held429.reason,"native-service-read-admission-limit")
+  assert.equal(held429.effectsAsserted,false)
+
+  f.c.canonicalDispatch={activate:async()=>{throw new NativeRuntimeReadHold(503)}} as unknown as CanonicalDispatchActivation
+  const held503=JSON.parse((await f.call("writhelm_activate_dispatch",{planId},f.actual)).content)
+  assert.equal(held503.phase,"dispatch-held")
+  assert.equal(held503.httpStatus,503)
+  assert.equal(held503.reason,"native-service-read-unavailable")
+  assert.equal(held503.effectsAsserted,false)
+
+  const ownerHold=new OwnerOrderHold("OWNER_ORDER_SELECTION_REQUIRED")
+  f.c.canonicalDispatch={activate:async()=>{throw ownerHold}} as unknown as CanonicalDispatchActivation
+  await assert.rejects(()=>f.call("writhelm_activate_dispatch",{planId},f.actual),(error)=>error===ownerHold)
+})
+
+test("cycle activate_candidate gates candidateDelivery and softens CandidateActivationReadHold 429/503",async()=>{
+  const f=cycleFixture()
+  const planRefJSON='{"family":"dispatch-plans","key":"ref"}'
+  f.c.candidateDelivery={enabled:true}
+  await assert.rejects(()=>f.call("writhelm_activate_candidate",{planRefJSON},f.actual))
+  assert.equal(f.candidateActivateCalls.length,0)
+
+  f.c.candidateDelivery=undefined
+  f.c.canonicalCandidate=undefined
+  await assert.rejects(()=>f.call("writhelm_activate_candidate",{planRefJSON},f.actual))
+
+  f.c.canonicalCandidate={activate:async()=>{throw new CandidateActivationReadHold("result-selection",429)}} as unknown as CanonicalCandidateActivation
+  const held429=JSON.parse((await f.call("writhelm_activate_candidate",{planRefJSON},f.actual)).content)
+  assert.equal(held429.phase,"candidate-delivery-held")
+  assert.equal(held429.httpStatus,429)
+  assert.equal(held429.reason,"native-service-read-admission-limit")
+  assert.equal(held429.effectsAsserted,false)
+
+  f.c.canonicalCandidate={activate:async()=>{throw new CandidateActivationReadHold("check-plan",503)}} as unknown as CanonicalCandidateActivation
+  const held503=JSON.parse((await f.call("writhelm_activate_candidate",{planRefJSON},f.actual)).content)
+  assert.equal(held503.phase,"candidate-delivery-held")
+  assert.equal(held503.httpStatus,503)
+  assert.equal(held503.reason,"native-service-read-unavailable")
+  assert.equal(held503.effectsAsserted,false)
+})
+
+test("cycle preparation tools delegate work, knowledge, input and signal from per-call deps/context",async()=>{
+  const f=cycleFixture()
+  const proj=await f.call("writhelm_prepare_project",{intentId:"proj-intent-1"},f.actual)
+  assert.equal(JSON.parse(proj.content).intentId,"proj-intent-1")
+  assert.equal(f.prepMethodCalls.length,1)
+  assert.equal(f.prepMethodCalls[0]?.[0],"prepare")
+  assert.equal(f.prepMethodCalls[0]?.[1],"proj-intent-1")
+  assert.equal(f.prepMethodCalls[0]?.[2],f.workChannel)
+  assert.equal(f.prepMethodCalls[0]?.[3],f.actual.signal)
+
+  await assert.rejects(()=>f.call("writhelm_prepare_project",{intentId:"proj-intent-1",extra:1},f.actual))
+  assert.equal(f.prepMethodCalls.length,1)
+  assert.equal(f.calls.prepCaller.length,1)
+
+  const taskInput={intentId:"task-intent-7",title:"unit"}
+  for(const name of ["writhelm_prepare_task","writhelm_prepare_staged_task"]){
+    const res=await f.call(name,taskInput,f.actual)
+    assert.equal(JSON.parse(res.content).kind,"task-prepared")
+  }
+  assert.equal(f.prepMethodCalls.length,3)
+  for(const index of [1,2]){
+    assert.equal(f.prepMethodCalls[index]?.[0],"task")
+    assert.equal(f.prepMethodCalls[index]?.[1],taskInput)
+    assert.equal(f.prepMethodCalls[index]?.[2],f.workChannel)
+    assert.equal(f.prepMethodCalls[index]?.[3],f.knowledgeChannel)
+    assert.equal(f.prepMethodCalls[index]?.[4],f.actual.signal)
+  }
+
+  const resumed=await f.call("writhelm_resume_task",{intentId:"resume-intent-9"},f.actual)
+  assert.equal(JSON.parse(resumed.content).intentId,"resume-intent-9")
+  assert.equal(f.prepMethodCalls.length,4)
+  assert.equal(f.prepMethodCalls[3]?.[0],"resumeTask")
+  assert.equal(f.prepMethodCalls[3]?.[1],"resume-intent-9")
+  assert.equal(f.prepMethodCalls[3]?.[2],f.workChannel)
+  assert.equal(f.prepMethodCalls[3]?.[3],f.knowledgeChannel)
+  assert.equal(f.prepMethodCalls[3]?.[4],f.actual.signal)
+
+  const reviewInput={planRefJSON:"{}",assemblyId:"a",checkPlanId:"c",rationale:"attributed assessment"}
+  await f.call("writhelm_prepare_review_inputs",reviewInput,f.actual)
+  await f.call("writhelm_resume_review_inputs",{planRefJSON:"{}",assemblyId:"a",checkPlanId:"c"},f.actual)
+  assert.equal(f.calls.reviewInputs.length,2)
+  assert.deepEqual(f.calls.reviewInputs[0],[reviewInput,f.actual,false])
+  assert.deepEqual(f.calls.reviewInputs[1],[{planRefJSON:"{}",assemblyId:"a",checkPlanId:"c"},f.actual,true])
 })

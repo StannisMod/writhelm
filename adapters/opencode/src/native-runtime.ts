@@ -6,7 +6,7 @@ import type { Plugin } from "@opencode/plugin"
 import { NativeRuntimeClient, NativeRuntimeReadHold, nativeUnavailable } from "./native-runtime-client.js"
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { createNativeCredentialRegistry } from "./native-host-identity.js"
-import { LinuxWorkRequestCustody, registerConnectedWorkTools } from "./connected-tools.js"
+import { LinuxWorkRequestCustody, registerConnectedWorkTools, type BoundWorkChannel } from "./connected-tools.js"
 import { ModelReads } from "./model-read.js"
 import { NativeOwnerOrder, OwnerOrderHold } from "./native-owner-order.js"
 import { NativeLaunchAdmission } from "./native-launch-admission.js"
@@ -283,6 +283,241 @@ export class NativeSessionToolRouter {
     }})
   }
   close(){this.closed=true;this.entries.clear()}
+}
+
+type CycleToolEditor = Parameters<Parameters<Plugin.Context["tool"]["transform"]>[0]>[0]
+
+export interface PlannerCycleCallContext {
+  readonly controllerSessionID: string
+  readonly nativeProjectId: string
+  readonly candidateDelivery: unknown
+  readonly dispatch: unknown
+  readonly registry: NativeCredentialRegistry
+  readonly custody: LinuxNativeCustody
+  readonly deployment: LinuxNativeCustody
+  readonly launchAdmission: NativeLaunchAdmission
+  readonly canonicalDispatch: CanonicalDispatchActivation | undefined
+  readonly canonicalCandidate: CanonicalCandidateActivation | undefined
+  readonly candidateReview: NativeCandidateReviewLifecycle
+  readonly roles: NativeRoleContinuation
+  readonly plannerWait: NativePlannerWait | undefined
+  readonly refreshProjectChecks: () => Promise<void>
+  readonly projectCheckProfile: ProjectCheckProfile | undefined
+  readonly projectCheckProfileDigest: string | null
+  readonly workerRecoveryState: string
+  readonly workerRecoveryStage: string
+  readonly workerReconstruction: unknown
+}
+
+export interface PlannerCycleToolDeps {
+  preparationCaller: (actual: ToolContext) => Promise<{
+    work: BoundWorkChannel
+    preparation: ProjectPreparation
+    scope: PreparationScope
+  }>
+  recordReviewInputs: (value: any, actual: ToolContext, resume: boolean) => Promise<{ content: string }>
+  getContext: (actual: ToolContext) => Promise<PlannerCycleCallContext>
+}
+
+export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycleToolDeps): void {
+  const { preparationCaller, recordReviewInputs, getContext } = deps
+      const intentSchema={type:"object",additionalProperties:false,required:["intentId"],
+        properties:{intentId:{type:"string",minLength:1,maxLength:128}}}
+      const reviewInputProperties={planRefJSON:{type:"string",minLength:1,maxLength:8192},
+        assemblyId:{type:"string",pattern:"^[0-9a-f-]{36}$"},checkPlanId:{type:"string",pattern:"^[0-9a-f-]{36}$"}}
+      editor.add({name:"writhelm_prepare_project",
+        description:"Observe and pin this chat's clean source base and actual selected native model settings; create its canonical unqualified profile and prepare deployment where current configuration allows. No owner key, model wake or launch. Dirty source holds without staging/committing it. Retry identical intentId.",
+        input:intentSchema,execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          closedObject(input,["intentId"])
+          const {work,preparation}=await preparationCaller(actual)
+          return {content:contextJSON(await preparation.prepare((input as any).intentId,work,actual.signal))}
+        },options:{codemode:false}})
+      for(const staged of [false,true])editor.add({name:staged?"writhelm_prepare_staged_task":"writhelm_prepare_task",
+        description:"Prepare one exact executable task with contract-coverage-v1: criterion-specific approved packet/clause selectors, finite cases with contract-derived expected results, check IDs, method/boundary/stage, justified context-only clauses, test-adequacy review scope and planner acceptance rationale. Full mandatory input closure is retained separately. No blanket coverage or invented execution evidence. Correct existing tasks with a successor revision/new intent; resume retained originals with writhelm_resume_task. The staged variant retains an unfinished draft task: finalize it with the existing taskId and a successor revision. Retry identical intentId.",
+        input:projectTaskSchema(staged),execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const {work,preparation}=await preparationCaller(actual)
+          const knowledge=await registry.planningKnowledgeChannel(actual)
+          const result=await preparation.task(input,work,knowledge,actual.signal)
+          return {content:contextJSON(result)}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_prepare_review_inputs",
+        description:"Record your attributed compatibility assessment for ALL service-selected producer results of an exact checked candidate. Preserve every producer's inputs/provenance in a new review-owned basis. Missing/uncertain/conflicting meaning must be escalated, never guessed from IDs or hashes. Uses ordinary canonical commands; does not start a reviewer, approve, accept or integrate.",
+        input:{type:"object",additionalProperties:false,required:["planRefJSON","assemblyId","checkPlanId","rationale"],properties:{
+          ...reviewInputProperties,rationale:{type:"string",minLength:1,maxLength:65536}}},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["planRefJSON","assemblyId","checkPlanId","rationale"])
+          return recordReviewInputs(value,actual,false)
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_resume_review_inputs",
+        description:"Recover this exact chat's retained composed-review assessment and original command bytes after lost acknowledgement/restart. Supply only the original plan/assembly/check IDs; never invent a replacement rationale or fresh operation. Current authority and the complete exact selection are rechecked. No reviewer start, acceptance or integration.",
+        input:{type:"object",additionalProperties:false,required:["planRefJSON","assemblyId","checkPlanId"],properties:reviewInputProperties},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["planRefJSON","assemblyId","checkPlanId"])
+          return recordReviewInputs(value,actual,true)
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_resume_task",
+        description:"Recover this exact chat's already retained task preparation by original intentId only, including historical legacy terms. Never creates a new legacy task, retargets inputs or upgrades old coverage/commands. Missing original refuses; corrections require a successor task revision and new intent.",
+        input:intentSchema,execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["intentId"])
+          const {work,preparation}=await preparationCaller(actual)
+          const knowledge=await registry.planningKnowledgeChannel(actual)
+          return {content:contextJSON(await preparation.resumeTask(value.intentId,work,knowledge,actual.signal))}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_prepare_checks",
+        description:"Select fixed trusted test/build recipes for this project within the agreed technical design. No arbitrary paths, argv, secrets, dependency installation or test execution. An empty project may select its future test recipe. Existing conflicting policy holds; this never authorizes model/worker launch.",
+        input:{type:"object",additionalProperties:false,required:["intentId","recipes"],properties:{
+          intentId:{type:"string",minLength:1,maxLength:128},recipes:{type:"array",minItems:1,maxItems:projectCheckRecipes.length,
+            uniqueItems:true,items:{type:"string",enum:[...projectCheckRecipes]}}}},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["intentId","recipes"])
+          const {scope}=await preparationCaller(actual)
+          const result=await prepareProjectChecks(scope,deployment,custody,value.intentId,value.recipes,nativeProjectId,
+            {signal:actual.signal,authorize:async()=>{await preparationCaller(actual)}})
+          await registry.sourceIdentity(actual.sessionID,actual.signal)
+          await refreshProjectChecks()
+          return {content:contextJSON(result)}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_prepare_dispatch",
+        description:"Record this chat's exact prepared-task graph and bounded candidate-check plan. Generates original preparation/start/resource identities; no worker, reservation, owner choice or model call. safeRepeat is an explicit planner assessment, not inferred from a test name. Then show the graph and request native launch-order selection.",
+        input:{type:"object",additionalProperties:false,required:["intentId","taskIntentIds","checks"],properties:{
+          intentId:{type:"string",minLength:1,maxLength:128},
+          taskIntentIds:{type:"array",minItems:1,maxItems:128,uniqueItems:true,items:{type:"string",minLength:1,maxLength:128}},
+          checks:{type:"array",minItems:1,maxItems:128,items:{type:"object",additionalProperties:false,required:["id","safeRepeat","after"],
+            properties:{id:{type:"string",minLength:1,maxLength:128},safeRepeat:{type:"boolean"},
+              after:{type:"array",maxItems:128,uniqueItems:true,items:{type:"string",minLength:1,maxLength:128}}}}}}},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["intentId","taskIntentIds","checks"])
+          const {preparation}=await preparationCaller(actual)
+          await refreshProjectChecks()
+          const allowed=[...new Set([...projectCheckRecipes,...(c.projectCheckProfile?.checks.map(c=>c.id)??[])])]
+          const channel=await registry.dispatchPlanChannel(actual.sessionID)
+          const result=await preparation.plan(value.intentId,value.taskIntentIds,value.checks,allowed,channel,actual.signal)
+          return {content:contextJSON({...result,verificationConfigured:value.checks.every((check:any)=>c.projectCheckProfile?.checks.some(p=>p.id===check.id))})}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_request_launch_order",
+        description:"Propose the exact dispatch plan/task graph for native owner selection; this cannot authorize launch. Empty edges preserve ready-task parallelism; explicit after edges wait for predecessor launch, not result acceptance.",
+        input:{type:"object",additionalProperties:false,required:["planId","edges"],properties:{
+          planId:{type:"string",maxLength:36},edges:{type:"array",maxItems:128,items:{
+            type:"object",additionalProperties:false,required:["taskId","after"],properties:{
+              taskId:{type:"string",maxLength:36},after:{type:"array",maxItems:128,items:{type:"string",maxLength:36}}}}}}},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          if(actual.sessionID!==controllerSessionID)nativeUnavailable()
+          await registry.sourceIdentity(actual.sessionID,actual.signal)
+          const value=closedObject(input,["planId","edges"])
+          if(!uuidPattern.test(value.planId)||!Array.isArray(value.edges))nativeUnavailable()
+          for(const edge of value.edges){closedObject(edge,["taskId","after"])
+            if(!uuidPattern.test(edge.taskId)||!Array.isArray(edge.after)||edge.after.some((id:unknown)=>typeof id!=="string"||!uuidPattern.test(id)))nativeUnavailable()}
+          const call=createHash("sha256").update(contextJSON([controllerSessionID,actual.messageID,actual.id])).digest("hex").slice(0,32)
+          const proposalId=`${call.slice(0,8)}-${call.slice(8,12)}-${call.slice(12,16)}-${call.slice(16,20)}-${call.slice(20)}`
+          const proposal=await launchAdmission.propose(value.planId,value.edges,proposalId)
+          return {content:`Launch-order proposal ${proposal.proposalId} awaits explicit native owner selection. No launch authorized.`}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_project_checks",description:"List the protected approved project-check IDs available to this controller. Plan project-check-v1 with exactly one listed ID; do not invent executables or arguments. Missing profile is an explicit hold, not permission for arbitrary shell execution.",
+        input:{type:"object",additionalProperties:false,properties:{}},execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          closedObject(input,[])
+          const caller=await registry.resolve(actual)
+          if(caller?.scope!=="controller"||actual.sessionID!==controllerSessionID)nativeUnavailable()
+          await registry.sourceIdentity(actual.sessionID,actual.signal)
+          await refreshProjectChecks()
+          return {content:contextJSON({available:c.projectCheckProfile!==undefined,profileDigest:c.projectCheckProfileDigest,
+            checks:c.projectCheckProfile?.checks.map(check=>({id:check.id,timeoutMillis:check.timeoutMillis,outputBytes:check.outputBytes}))??[]})}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_recovery_status",description:"Read this original planner session's operational recovery state, exact last continuation selector and safe reconciliation actions. Read-only: does not resend, reset markers, release claims, grant permissions or assert completion.",
+        input:{type:"object",additionalProperties:false,properties:{}},execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          closedObject(input,[])
+          const caller=await registry.resolve(actual)
+          if(caller?.scope!=="controller"||actual.sessionID!==controllerSessionID)nativeUnavailable()
+          await registry.sourceIdentity(actual.sessionID,actual.signal)
+          return {content:contextJSON({continuation:roles.recoveryStatus(actual.sessionID),
+            selectedWorkerObservation:c.workerRecoveryState,plannerWaitHold:plannerWait?.lastFailure??null,
+            workerRecoveryStage:c.workerRecoveryStage,
+            lastWorkerReconstruction:c.workerReconstruction??null,
+            candidateProgress:canonicalCandidate?.plannerProgress()??[],
+            message:"Operational observations only. Reconcile current rights and original effects; do not treat a hold or observed host as successful recovery."})}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_start_candidate_review",description:"Issue an exact service-bound final candidate review ticket and start its fresh reviewer through the held native lifecycle. Use candidate activation profile/status for assemblyId, checkPlanId, candidate, selectedJSON, excludedPrincipals and tests.results receipt digests; use canonical reviewer assignment/binding/execution for reviewer identity. No qualification or independence is inferred from supplied fields. Retry the original ticket only.",
+        input:{type:"object",additionalProperties:false,required:["ticketJSON"],properties:{ticketJSON:{type:"string",maxLength:262144}}},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["ticketJSON"])
+          if(typeof value.ticketJSON!=="string"||Buffer.byteLength(value.ticketJSON)>262144)nativeUnavailable()
+          const caller=await registry.resolve(actual)
+          if(caller?.scope!=="controller"||actual.sessionID!==controllerSessionID)nativeUnavailable()
+          return {content:contextJSON(await candidateReview.start(value.ticketJSON,actual.signal))}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_candidate_review_report",description:"Read an exact already-published canonical verification report for a retained final candidate review. Validates service ticket, reviewer/source-cut/candidate/subjects and current access. Never grants acceptance or integration.",
+        input:{type:"object",additionalProperties:false,required:["reviewId","reportRefJSON"],properties:{reviewId:{type:"string",maxLength:36},reportRefJSON:{type:"string",maxLength:4096}}},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["reviewId","reportRefJSON"])
+          if(typeof value.reviewId!=="string"||!uuidPattern.test(value.reviewId)||typeof value.reportRefJSON!=="string"||Buffer.byteLength(value.reportRefJSON)>4096)nativeUnavailable()
+          const caller=await registry.resolve(actual)
+          if(caller?.scope!=="controller"||actual.sessionID!==controllerSessionID)nativeUnavailable()
+          return {content:contextJSON(await candidateReview.report(value.reviewId,value.reportRefJSON,actual.signal))}
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_activate_candidate",description:"Activate candidate assembly and the complete mandatory check plan from an exact canonical dispatch-plan reference. Input is reference JSON only, never a caller-selected result/check subset. Missing results wait; unsupported checks hold. No acceptance or integration authority.",
+        input:{type:"object",additionalProperties:false,required:["planRefJSON"],properties:{planRefJSON:{type:"string",maxLength:4096}}},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["planRefJSON"])
+          if(typeof value.planRefJSON!=="string"||Buffer.byteLength(value.planRefJSON)>4096)nativeUnavailable()
+          try{
+            const caller=await registry.resolve(actual)
+            if(caller?.scope!=="controller"||actual.sessionID!==controllerSessionID||!canonicalCandidate||candidateDelivery)nativeUnavailable()
+            return {content:contextJSON(await canonicalCandidate.activate(value.planRefJSON,actual.signal))}
+          }catch(error){
+            const status=error instanceof NativeRuntimeReadHold?error.status:
+              error instanceof CandidateActivationReadHold?error.status:undefined
+            if(status===undefined)throw error
+            return {content:contextJSON({phase:"candidate-delivery-held",httpStatus:status,
+              reason:status===429?"native-service-read-admission-limit":"native-service-read-unavailable",
+              message:"Reconcile the same exact plan under current authority; do not create a new candidate operation.",
+              effectsAsserted:false})}
+          }
+        },options:{codemode:false}})
+      editor.add({name:"writhelm_activate_dispatch",description:"Activate automatic reconciliation of an existing canonical dispatch plan for this controller chat. No readiness assertion; service qualification gates still apply. Repeated activation/resume reuses the original plan.",
+        input:{type:"object",additionalProperties:false,required:["planId"],properties:{planId:{type:"string",maxLength:36}}},
+        execute:async(input,actual)=>{
+          const c = await getContext(actual)
+          const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
+          const value=closedObject(input,["planId"])
+          if(typeof value.planId!=="string"||!uuidPattern.test(value.planId))nativeUnavailable()
+          try {
+            const caller=await registry.resolve(actual)
+            if(caller?.scope!=="controller"||actual.sessionID!==controllerSessionID||!canonicalDispatch||dispatch)nativeUnavailable()
+            await canonicalDispatch.activate(value.planId,actual.signal)
+            return {content:contextJSON({phase:"dispatch-activated",planId:value.planId})}
+            }catch(error){
+            if(!(error instanceof NativeRuntimeReadHold))throw error
+            return {content:contextJSON({phase:"dispatch-held",planId:value.planId,httpStatus:error.status,
+              reason:error.status===429?"native-service-read-admission-limit":"native-service-read-unavailable",
+              message:error.status===429?"Native service read admission limit reached; retry the same plan under current authority.":
+                "Native service read unavailable; retry the same plan under current authority.",effectsAsserted:false})}
+          }
+        },options:{codemode:false}})
 }
 
 /** Explicit pinned in-process startup composition. Configuration/proofs come from trusted local
@@ -651,10 +886,6 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         if(!projectPreparation||!preparationScope)throw new ProjectPreparationHold("PROJECT_REPOSITORY_ADAPTER_UNAVAILABLE")
         return {work:work!,preparation:projectPreparation!,scope:preparationScope!}
       }
-      const intentSchema={type:"object",additionalProperties:false,required:["intentId"],
-        properties:{intentId:{type:"string",minLength:1,maxLength:128}}}
-      const reviewInputProperties={planRefJSON:{type:"string",minLength:1,maxLength:8192},
-        assemblyId:{type:"string",pattern:"^[0-9a-f-]{36}$"},checkPlanId:{type:"string",pattern:"^[0-9a-f-]{36}$"}}
       const recordReviewInputs=async(value:any,actual:ToolContext,resume:boolean)=>{
         const {work}=await preparationCaller(actual)
         const knowledge=await registry.planningKnowledgeChannel(actual)
@@ -664,171 +895,20 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         const proposal=await registry.candidateReviewInputPreparation(actual.sessionID,value.planRefJSON,value.assemblyId,value.checkPlanId,rationale,actual.signal)
         return {content:contextJSON(await retainAndPublishReviewInputs(scope,rationale,proposal,custody,work,knowledge,actual.signal))}
       }
-      editor.add({name:"writhelm_prepare_project",
-        description:"Observe and pin this chat's clean source base and actual selected native model settings; create its canonical unqualified profile and prepare deployment where current configuration allows. No owner key, model wake or launch. Dirty source holds without staging/committing it. Retry identical intentId.",
-        input:intentSchema,execute:async(input,actual)=>{
-          closedObject(input,["intentId"])
-          const {work,preparation}=await preparationCaller(actual)
-          return {content:contextJSON(await preparation.prepare((input as any).intentId,work,actual.signal))}
-        },options:{codemode:false}})
-      for(const staged of [false,true])editor.add({name:staged?"writhelm_prepare_staged_task":"writhelm_prepare_task",
-        description:"Prepare one exact executable task with contract-coverage-v1: criterion-specific approved packet/clause selectors, finite cases with contract-derived expected results, check IDs, method/boundary/stage, justified context-only clauses, test-adequacy review scope and planner acceptance rationale. Full mandatory input closure is retained separately. No blanket coverage or invented execution evidence. Correct existing tasks with a successor revision/new intent; resume retained originals with writhelm_resume_task. The staged variant retains an unfinished draft task: finalize it with the existing taskId and a successor revision. Retry identical intentId.",
-        input:projectTaskSchema(staged),execute:async(input,actual)=>{
-          const {work,preparation}=await preparationCaller(actual)
-          const knowledge=await registry.planningKnowledgeChannel(actual)
-          const result=await preparation.task(input,work,knowledge,actual.signal)
-          return {content:contextJSON(result)}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_prepare_review_inputs",
-        description:"Record your attributed compatibility assessment for ALL service-selected producer results of an exact checked candidate. Preserve every producer's inputs/provenance in a new review-owned basis. Missing/uncertain/conflicting meaning must be escalated, never guessed from IDs or hashes. Uses ordinary canonical commands; does not start a reviewer, approve, accept or integrate.",
-        input:{type:"object",additionalProperties:false,required:["planRefJSON","assemblyId","checkPlanId","rationale"],properties:{
-          ...reviewInputProperties,rationale:{type:"string",minLength:1,maxLength:65536}}},
-        execute:async(input,actual)=>{
-          const value=closedObject(input,["planRefJSON","assemblyId","checkPlanId","rationale"])
-          return recordReviewInputs(value,actual,false)
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_resume_review_inputs",
-        description:"Recover this exact chat's retained composed-review assessment and original command bytes after lost acknowledgement/restart. Supply only the original plan/assembly/check IDs; never invent a replacement rationale or fresh operation. Current authority and the complete exact selection are rechecked. No reviewer start, acceptance or integration.",
-        input:{type:"object",additionalProperties:false,required:["planRefJSON","assemblyId","checkPlanId"],properties:reviewInputProperties},
-        execute:async(input,actual)=>{
-          const value=closedObject(input,["planRefJSON","assemblyId","checkPlanId"])
-          return recordReviewInputs(value,actual,true)
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_resume_task",
-        description:"Recover this exact chat's already retained task preparation by original intentId only, including historical legacy terms. Never creates a new legacy task, retargets inputs or upgrades old coverage/commands. Missing original refuses; corrections require a successor task revision and new intent.",
-        input:intentSchema,execute:async(input,actual)=>{
-          const value=closedObject(input,["intentId"])
-          const {work,preparation}=await preparationCaller(actual)
-          const knowledge=await registry.planningKnowledgeChannel(actual)
-          return {content:contextJSON(await preparation.resumeTask(value.intentId,work,knowledge,actual.signal))}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_prepare_checks",
-        description:"Select fixed trusted test/build recipes for this project within the agreed technical design. No arbitrary paths, argv, secrets, dependency installation or test execution. An empty project may select its future test recipe. Existing conflicting policy holds; this never authorizes model/worker launch.",
-        input:{type:"object",additionalProperties:false,required:["intentId","recipes"],properties:{
-          intentId:{type:"string",minLength:1,maxLength:128},recipes:{type:"array",minItems:1,maxItems:projectCheckRecipes.length,
-            uniqueItems:true,items:{type:"string",enum:[...projectCheckRecipes]}}}},
-        execute:async(input,actual)=>{
-          const value=closedObject(input,["intentId","recipes"])
-          const {scope}=await preparationCaller(actual)
-          const result=await prepareProjectChecks(scope,deployment,custody,value.intentId,value.recipes,ctx.location.project.id,
-            {signal:actual.signal,authorize:async()=>{await preparationCaller(actual)}})
-          await registry.sourceIdentity(actual.sessionID,actual.signal)
-          await refreshProjectChecks()
-          return {content:contextJSON(result)}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_prepare_dispatch",
-        description:"Record this chat's exact prepared-task graph and bounded candidate-check plan. Generates original preparation/start/resource identities; no worker, reservation, owner choice or model call. safeRepeat is an explicit planner assessment, not inferred from a test name. Then show the graph and request native launch-order selection.",
-        input:{type:"object",additionalProperties:false,required:["intentId","taskIntentIds","checks"],properties:{
-          intentId:{type:"string",minLength:1,maxLength:128},
-          taskIntentIds:{type:"array",minItems:1,maxItems:128,uniqueItems:true,items:{type:"string",minLength:1,maxLength:128}},
-          checks:{type:"array",minItems:1,maxItems:128,items:{type:"object",additionalProperties:false,required:["id","safeRepeat","after"],
-            properties:{id:{type:"string",minLength:1,maxLength:128},safeRepeat:{type:"boolean"},
-              after:{type:"array",maxItems:128,uniqueItems:true,items:{type:"string",minLength:1,maxLength:128}}}}}}},
-        execute:async(input,actual)=>{
-          const value=closedObject(input,["intentId","taskIntentIds","checks"])
-          const {preparation}=await preparationCaller(actual)
-          await refreshProjectChecks()
-          const allowed=[...new Set([...projectCheckRecipes,...(projectCheckProfile?.checks.map(c=>c.id)??[])])]
-          const channel=await registry.dispatchPlanChannel(actual.sessionID)
-          const result=await preparation.plan(value.intentId,value.taskIntentIds,value.checks,allowed,channel,actual.signal)
-          return {content:contextJSON({...result,verificationConfigured:value.checks.every((c:any)=>projectCheckProfile?.checks.some(p=>p.id===c.id))})}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_request_launch_order",
-        description:"Propose the exact dispatch plan/task graph for native owner selection; this cannot authorize launch. Empty edges preserve ready-task parallelism; explicit after edges wait for predecessor launch, not result acceptance.",
-        input:{type:"object",additionalProperties:false,required:["planId","edges"],properties:{
-          planId:{type:"string",maxLength:36},edges:{type:"array",maxItems:128,items:{
-            type:"object",additionalProperties:false,required:["taskId","after"],properties:{
-              taskId:{type:"string",maxLength:36},after:{type:"array",maxItems:128,items:{type:"string",maxLength:36}}}}}}},
-        execute:async(input,actual)=>{
-          if(actual.sessionID!==config.controllerSessionID)nativeUnavailable()
-          await registry.sourceIdentity(actual.sessionID,actual.signal)
-          const value=closedObject(input,["planId","edges"])
-          if(!uuidPattern.test(value.planId)||!Array.isArray(value.edges))nativeUnavailable()
-          for(const edge of value.edges){closedObject(edge,["taskId","after"])
-            if(!uuidPattern.test(edge.taskId)||!Array.isArray(edge.after)||edge.after.some((id:unknown)=>typeof id!=="string"||!uuidPattern.test(id)))nativeUnavailable()}
-          const call=createHash("sha256").update(contextJSON([config.controllerSessionID,actual.messageID,actual.id])).digest("hex").slice(0,32)
-          const proposalId=`${call.slice(0,8)}-${call.slice(8,12)}-${call.slice(12,16)}-${call.slice(16,20)}-${call.slice(20)}`
-          const proposal=await launchAdmission.propose(value.planId,value.edges,proposalId)
-          return {content:`Launch-order proposal ${proposal.proposalId} awaits explicit native owner selection. No launch authorized.`}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_project_checks",description:"List the protected approved project-check IDs available to this controller. Plan project-check-v1 with exactly one listed ID; do not invent executables or arguments. Missing profile is an explicit hold, not permission for arbitrary shell execution.",
-        input:{type:"object",additionalProperties:false,properties:{}},execute:async(input,actual)=>{
-          closedObject(input,[])
-          const caller=await registry.resolve(actual)
-          if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID)nativeUnavailable()
-          await registry.sourceIdentity(actual.sessionID,actual.signal)
-          await refreshProjectChecks()
-          return {content:contextJSON({available:projectCheckProfile!==undefined,profileDigest:projectCheckProfileDigest,
-            checks:projectCheckProfile?.checks.map(check=>({id:check.id,timeoutMillis:check.timeoutMillis,outputBytes:check.outputBytes}))??[]})}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_recovery_status",description:"Read this original planner session's operational recovery state, exact last continuation selector and safe reconciliation actions. Read-only: does not resend, reset markers, release claims, grant permissions or assert completion.",
-        input:{type:"object",additionalProperties:false,properties:{}},execute:async(input,actual)=>{
-          closedObject(input,[])
-          const caller=await registry.resolve(actual)
-          if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID)nativeUnavailable()
-          await registry.sourceIdentity(actual.sessionID,actual.signal)
-          return {content:contextJSON({continuation:roles.recoveryStatus(actual.sessionID),
-            selectedWorkerObservation:workerRecoveryState,plannerWaitHold:plannerWait?.lastFailure??null,
-            workerRecoveryStage,
-            lastWorkerReconstruction:workerReconstruction??null,
-            candidateProgress:canonicalCandidate?.plannerProgress()??[],
-            message:"Operational observations only. Reconcile current rights and original effects; do not treat a hold or observed host as successful recovery."})}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_start_candidate_review",description:"Issue an exact service-bound final candidate review ticket and start its fresh reviewer through the held native lifecycle. Use candidate activation profile/status for assemblyId, checkPlanId, candidate, selectedJSON, excludedPrincipals and tests.results receipt digests; use canonical reviewer assignment/binding/execution for reviewer identity. No qualification or independence is inferred from supplied fields. Retry the original ticket only.",
-        input:{type:"object",additionalProperties:false,required:["ticketJSON"],properties:{ticketJSON:{type:"string",maxLength:262144}}},
-        execute:async(input,actual)=>{
-          const value=closedObject(input,["ticketJSON"])
-          if(typeof value.ticketJSON!=="string"||Buffer.byteLength(value.ticketJSON)>262144)nativeUnavailable()
-          const caller=await registry.resolve(actual)
-          if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID)nativeUnavailable()
-          return {content:contextJSON(await candidateReview.start(value.ticketJSON,actual.signal))}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_candidate_review_report",description:"Read an exact already-published canonical verification report for a retained final candidate review. Validates service ticket, reviewer/source-cut/candidate/subjects and current access. Never grants acceptance or integration.",
-        input:{type:"object",additionalProperties:false,required:["reviewId","reportRefJSON"],properties:{reviewId:{type:"string",maxLength:36},reportRefJSON:{type:"string",maxLength:4096}}},
-        execute:async(input,actual)=>{
-          const value=closedObject(input,["reviewId","reportRefJSON"])
-          if(typeof value.reviewId!=="string"||!uuidPattern.test(value.reviewId)||typeof value.reportRefJSON!=="string"||Buffer.byteLength(value.reportRefJSON)>4096)nativeUnavailable()
-          const caller=await registry.resolve(actual)
-          if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID)nativeUnavailable()
-          return {content:contextJSON(await candidateReview.report(value.reviewId,value.reportRefJSON,actual.signal))}
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_activate_candidate",description:"Activate candidate assembly and the complete mandatory check plan from an exact canonical dispatch-plan reference. Input is reference JSON only, never a caller-selected result/check subset. Missing results wait; unsupported checks hold. No acceptance or integration authority.",
-        input:{type:"object",additionalProperties:false,required:["planRefJSON"],properties:{planRefJSON:{type:"string",maxLength:4096}}},
-        execute:async(input,actual)=>{
-          const value=closedObject(input,["planRefJSON"])
-          if(typeof value.planRefJSON!=="string"||Buffer.byteLength(value.planRefJSON)>4096)nativeUnavailable()
-          try{
-            const caller=await registry.resolve(actual)
-            if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID||!canonicalCandidate||config.candidateDelivery)nativeUnavailable()
-            return {content:contextJSON(await canonicalCandidate.activate(value.planRefJSON,actual.signal))}
-          }catch(error){
-            const status=error instanceof NativeRuntimeReadHold?error.status:
-              error instanceof CandidateActivationReadHold?error.status:undefined
-            if(status===undefined)throw error
-            return {content:contextJSON({phase:"candidate-delivery-held",httpStatus:status,
-              reason:status===429?"native-service-read-admission-limit":"native-service-read-unavailable",
-              message:"Reconcile the same exact plan under current authority; do not create a new candidate operation.",
-              effectsAsserted:false})}
-          }
-        },options:{codemode:false}})
-      editor.add({name:"writhelm_activate_dispatch",description:"Activate automatic reconciliation of an existing canonical dispatch plan for this controller chat. No readiness assertion; service qualification gates still apply. Repeated activation/resume reuses the original plan.",
-        input:{type:"object",additionalProperties:false,required:["planId"],properties:{planId:{type:"string",maxLength:36}}},
-        execute:async(input,actual)=>{
-          const value=closedObject(input,["planId"])
-          if(typeof value.planId!=="string"||!uuidPattern.test(value.planId))nativeUnavailable()
-          try {
-            const caller=await registry.resolve(actual)
-            if(caller?.scope!=="controller"||actual.sessionID!==config.controllerSessionID||!canonicalDispatch||dispatch)nativeUnavailable()
-            await canonicalDispatch.activate(value.planId,actual.signal)
-            return {content:contextJSON({phase:"dispatch-activated",planId:value.planId})}
-            }catch(error){
-            if(!(error instanceof NativeRuntimeReadHold))throw error
-            return {content:contextJSON({phase:"dispatch-held",planId:value.planId,httpStatus:error.status,
-              reason:error.status===429?"native-service-read-admission-limit":"native-service-read-unavailable",
-              message:error.status===429?"Native service read admission limit reached; retry the same plan under current authority.":
-                "Native service read unavailable; retry the same plan under current authority.",effectsAsserted:false})}
-          }
-        },options:{codemode:false}})
+      addPlannerCycleTools(editor, { preparationCaller, recordReviewInputs, getContext: async (_actual) => ({
+        controllerSessionID: config.controllerSessionID,
+        nativeProjectId: ctx.location.project.id,
+        candidateDelivery: config.candidateDelivery,
+        dispatch,
+        registry, custody, deployment, launchAdmission,
+        canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait,
+        refreshProjectChecks,
+        get projectCheckProfile() { return projectCheckProfile },
+        get projectCheckProfileDigest() { return projectCheckProfileDigest },
+        get workerRecoveryState() { return workerRecoveryState },
+        get workerRecoveryStage() { return workerRecoveryStage },
+        get workerReconstruction() { return workerReconstruction },
+      }) })
       editor.add({name:"writhelm_prepare_worker",
        description:"Reserve an exact ready task, create a passive native receiver, enroll its bounded credential and bind. No model wake/start. Input JSON: task key, manifest reference, profile key, resources, reviewSubjects. Retry original preparationId after uncertain reply; never create a new identity to bypass a refusal.",
        input:{type:"object",additionalProperties:false,required:["json"],properties:{json:{type:"string",maxLength:16384},preparationId:{type:"string",maxLength:36}}},

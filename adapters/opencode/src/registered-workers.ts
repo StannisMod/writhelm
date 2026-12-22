@@ -24,8 +24,24 @@ import { NativePassiveWorkers } from "./native-passive-worker.js"
 import { NativeResultRetention } from "./native-result-retention.js"
 import { NativeRuntimeClient, closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
-import { resultSubmissionPreflight } from "./native-runtime.js"
-import { NativeWorkerPreparation } from "./native-worker-preparation.js"
+// Both symbols are pre-existing exports of native-runtime.js on base HEAD (the satellite worker
+// context already imports resultSubmissionPreflight); no I2-added export is referenced.
+import { resultSubmissionPreflight, startCandidateDeliveryLoop } from "./native-runtime.js"
+import { NativeDispatchFrontier, NativeWorkerPreparation } from "./native-worker-preparation.js"
+import { NativeOwnerOrder, OwnerOrderHold } from "./native-owner-order.js"
+import { NativeLaunchAdmission } from "./native-launch-admission.js"
+import { NativeContinuationNotSent, NativeRoleContinuation, observeNativeContinuationAdmission } from "./native-role-continuation.js"
+import { PlannerIncidents } from "./planner-incidents.js"
+import { NativePlannerActivity, NativePlannerProgress } from "./native-planner-progress.js"
+import { NativePlannerWait } from "./native-planner-wait.js"
+import { CanonicalDispatchActivation } from "./native-plan-activation.js"
+import { CanonicalCandidateActivation } from "./native-candidate-activation.js"
+import { NativeCandidateReviewLifecycle } from "./native-candidate-review.js"
+import { NativeAutomaticCandidateReview } from "./native-automatic-review.js"
+import { NativeProjectChecks, bindProjectCheckTemplate, decodeProjectCheckProfile, type ProjectCheckProfile } from "./native-project-checks.js"
+import { ProjectPreparation, type PreparationScope } from "./project-preparation.js"
+import type { WorkerRecoveryReport } from "./native-worker-coordinator.js"
+import { exactLink } from "./link.js"
 import { listenNativeTransport } from "./native-transport.js"
 import { provisionHarnessExecutionDeployment } from "./primary-bootstrap.js"
 import { registeredControllerLocator, type RegisteredControllerLocator } from "./registered-controllers.js"
@@ -96,11 +112,30 @@ export interface RegisteredWorkerContext {
   readonly hostId: string
   readonly sourceRoot: string
   readonly registry: NativeCredentialRegistry
+  /** Unified controller native custody at <CR>/native (also the registry and cycle custody). */
   readonly custody: LinuxNativeCustody
+  readonly deployment: LinuxNativeCustody
+  readonly orderCustody: LinuxNativeCustody
+  readonly launchAdmission: NativeLaunchAdmission
+  readonly order: NativeOwnerOrder
+  readonly plannerStore: LinuxNativeCustody
+  readonly plannerActivity: NativePlannerActivity
+  readonly incidents: PlannerIncidents
+  readonly roles: NativeRoleContinuation
+  readonly plannerWait: NativePlannerWait
+  readonly candidateReview: NativeCandidateReviewLifecycle
+  /** Accessor view of workersState.passive (live view, not a frozen snapshot). Callers that
+   * must trigger lazy qualification should use resolvePreparationView(). */
   readonly passive: NativePassiveWorkers | undefined
   readonly witness: LinuxGitWitness | undefined
+  /** Accessor view of workersState.preparations: populated after resolvePreparationView()
+   * confirms configured agents exist. Prefer resolvePreparationView() to trigger the check. */
   readonly preparations: NativeWorkerPreparation | undefined
   readonly preparationHeldReason: string | undefined
+  readonly projectPreparation: ProjectPreparation | undefined
+  readonly preparationScope: PreparationScope | undefined
+  readonly canonicalDispatch: CanonicalDispatchActivation | undefined
+  readonly canonicalCandidate: CanonicalCandidateActivation | undefined
   readonly initialStart: NativeInitialStart
   readonly initial: NativeInitialAdapter
   readonly connected: ConnectedNativeAdapter
@@ -113,6 +148,14 @@ export interface RegisteredWorkerContext {
   /** Closed native context-observation descriptor for one assignment session's source-cut
    * work read; refuses any session this context does not own. */
   assignmentDescriptor(actual: ToolContext): Promise<unknown>
+  refreshProjectChecks(): Promise<void>
+  getProjectChecks(): { profile: ProjectCheckProfile | undefined; digest: string | null }
+  resolveNativeProjectId(): Promise<string>
+  resolvePreparationView(): Promise<{ preparations: NativeWorkerPreparation | undefined; preparationHeldReason: string | undefined }>
+  getRecoveryObservation(): { selectedWorkerObservation: "unobserved" | "not-selected" | "observed" | "held"; plannerWaitHold: string | null; workerRecoveryStage: string; lastWorkerReconstruction: WorkerRecoveryReport | null }
+  readonly cycleReady: Promise<void>
+  wakeOrder(): void
+  readonly orderStatus: string
   close(): Promise<void>
 }
 
@@ -151,6 +194,142 @@ async function satelliteControllerDirs(root: string): Promise<string[]> {
 }
 
 const satelliteWorkerDirectory = (root: string, controllerId: string) => path.join(root, "satellite-workers", controllerId)
+const controllerDirPattern = /^controller-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/
+const custodyFilePattern = /^[a-z][a-z-]{0,31}-[0-9a-f]{64}\.json$/
+
+/** Per-controller operational root <CR> and unified native custody <CR>/native. */
+export function controllerRootDir(root: string, controllerId: string): string {
+  return path.join(root, "controllers", "controller-" + controllerId)
+}
+export function controllerNativeCustodyDir(root: string, controllerId: string): string {
+  return path.join(controllerRootDir(root, controllerId), "native")
+}
+
+/** Union of retained legacy satellite-worker controller IDs and <CR> controller-<uuid>
+ * directories (the only directories under <P>/controllers that name a controller). */
+async function controllerCandidates(root: string): Promise<string[]> {
+  const legacy = await satelliteControllerDirs(root)
+  const names = await fs.readdir(path.join(root, "controllers")).catch(() => [] as string[])
+  if (names.length > 512) nativeUnavailable()
+  const found = new Set<string>()
+  for (const name of legacy) if (uuidPattern.test(name)) found.add(name)
+  for (const name of names) {
+    const match = controllerDirPattern.exec(name)
+    if (match === null) continue
+    const stat = await fs.lstat(path.join(root, "controllers", name)).catch(() => undefined)
+    if (stat !== undefined && stat.isDirectory() && !stat.isSymbolicLink()) found.add(match[1]!)
+  }
+  if (found.size > 256) nativeUnavailable()
+  return [...found].sort()
+}
+
+/** Raw-byte counterpart of readCustodyRecord: O_NOFOLLOW open, owner/mode/nlink/size and
+ * stat identity around the read, so a symlink window can never substitute bytes. */
+async function readCustodyBytes(file: string, limit: number): Promise<Buffer | undefined> {
+  let handle: fs.FileHandle
+  try { handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    return nativeUnavailable()
+  }
+  try {
+    const before = await handle.stat()
+    if (!before.isFile() || before.uid !== process.getuid!() || (before.mode & 0o077) !== 0 || before.nlink !== 1 || before.size > limit)
+      nativeUnavailable()
+    const bytes = await handle.readFile()
+    const after = await handle.stat()
+    if (after.ino !== before.ino || after.dev !== before.dev ||
+      bytes.length !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs)
+      nativeUnavailable()
+    return bytes
+  } finally { await handle.close() }
+}
+
+/** One-time no-clobber move of legacy <P>/satellite-workers/<id>/native custody files into
+ * <CR>/native before any registry adopt/bind/restoreAll or scan runs on the new root.
+ * Only regular, single-link, owner-only <kind>-<64hex>.json files are linked then unlinked
+ * (nlink returns to 1 before any reader runs); foreign names, directories and symlinks stay
+ * in legacy and only produce a path-only stderr note. Existing identical dst bytes drop the
+ * legacy copy; differing bytes are never overwritten and refuse with nativeUnavailable(). */
+export async function migrateLegacySatelliteCustody(root: string, controllerId: string,
+  forbidden: readonly string[]): Promise<void> {
+  if (typeof root !== "string" || !path.isAbsolute(root) || !uuidPattern.test(controllerId) || !forbidden.length) nativeUnavailable()
+  const legacyDir = path.join(satelliteWorkerDirectory(root, controllerId), "native")
+  let legacyStat
+  try { legacyStat = await fs.lstat(legacyDir) }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error }
+  if (legacyStat.isSymbolicLink() || !legacyStat.isDirectory()) nativeUnavailable()
+  const destination = new LinuxNativeCustody(controllerNativeCustodyDir(root, controllerId), forbidden)
+  await destination.initialize()
+  const names = await fs.readdir(legacyDir)
+  let matched = 0
+  for (const name of names) {
+    if (!custodyFilePattern.test(name)) {
+      process.stderr.write("Writhelm legacy satellite custody non-custody entry retained (not migrated) in " + legacyDir + "\n")
+      continue
+    }
+    if (++matched > 1024) nativeUnavailable()
+    const srcPath = path.join(legacyDir, name), dstPath = path.join(destination.root, name)
+    let stat
+    try { stat = await fs.lstat(srcPath) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error }
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0) {
+      process.stderr.write("Writhelm legacy satellite custody unsafe entry skipped (not migrated) in " + legacyDir + "\n")
+      continue
+    }
+    const srcBytes = await readCustodyBytes(srcPath, 2 * 1024 * 1024)
+    if (srcBytes === undefined) continue
+    let linked = false
+    try { await fs.link(srcPath, dstPath); linked = true }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
+    if (linked) {
+      await fs.unlink(srcPath)
+      const moved = await fs.lstat(dstPath)
+      if (!moved.isFile() || moved.isSymbolicLink() || moved.nlink !== 1 || moved.size !== srcBytes.length) nativeUnavailable()
+    } else {
+      const dstBytes = await readCustodyBytes(dstPath, 2 * 1024 * 1024)
+      if (dstBytes === undefined || !dstBytes.equals(srcBytes)) nativeUnavailable()
+      await fs.unlink(srcPath)
+    }
+  }
+  const dirHandle = await fs.open(destination.root, "r")
+  try { await dirHandle.sync() } finally { await dirHandle.close() }
+  // Best-effort: rmdir removes only an empty directory and never touches requests/ or area.
+  await fs.rmdir(legacyDir).catch(() => undefined)
+}
+
+type RegisteredPlannerActivity = Readonly<{ store: LinuxNativeCustody; activity: NativePlannerActivity }>
+const registeredPlannerActivityKey = Symbol.for("dev.writhelm.registered-planner-activity-v1")
+const registeredPlannerActivityMap = () => processMap<Promise<RegisteredPlannerActivity>>(registeredPlannerActivityKey)
+
+/** One shared per-controller planner custody and NativePlannerActivity instance per process.
+ * ProjectPreparation, roles/plannerProgress and later planning/knowledge lanes share this exact
+ * instance so NativePlannerProgress observes every command's before/after pair (H1-10). */
+export async function registeredPlannerActivityFor(root: string,
+  binding: RegisteredSessionBinding): Promise<{ store: LinuxNativeCustody; activity: NativePlannerActivity }> {
+  if (typeof root !== "string" || !path.isAbsolute(root) || !uuidPattern.test(binding.controllerId)) nativeUnavailable()
+  const map = registeredPlannerActivityMap(), key = binding.controllerId
+  let pending = map.get(key)
+  if (pending === undefined) {
+    pending = (async () => {
+      const workRoot = await fs.realpath(binding.directory)
+      const store = new LinuxNativeCustody(path.join(controllerRootDir(root, binding.controllerId), "planner-state"), [workRoot])
+      await store.initialize()
+      await store.requireOutside(workRoot)
+      const activity = new NativePlannerActivity(store, { storeId: binding.storeId, projectId: binding.projectId,
+        controllerId: binding.controllerId, sessionID: binding.sessionId })
+      return Object.freeze({ store, activity })
+    })()
+    map.set(key, pending)
+    const selected = pending
+    void selected.catch(() => { if (map.get(key) === selected) map.delete(key) })
+  }
+  const entry = await pending
+  if (entry.activity.scope.storeId !== binding.storeId || entry.activity.scope.projectId !== binding.projectId ||
+    entry.activity.scope.sessionID !== binding.sessionId || entry.activity.scope.controllerId !== binding.controllerId)
+    nativeUnavailable()
+  return entry
+}
 
 /** Bounded protected read of one retained satellite custody record (the custody readName
  * discipline: no-follow open, owner/mode/nlink/size checks, stat identity around the read). */
@@ -205,11 +384,15 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
   if (await fs.realpath(root) !== root) nativeUnavailable()
   const sourceRoot = await fs.realpath(binding.directory)
   const serveDirectory = await fs.realpath(ctx.location.directory)
+  if (locator.storeId !== binding.storeId || locator.projectId !== binding.projectId || locator.controllerId !== binding.controllerId)
+    nativeUnavailable()
   const area = satelliteWorkerDirectory(root, binding.controllerId)
   const forbidden = [serveDirectory, sourceRoot]
-  const custody = new LinuxNativeCustody(path.join(area, "native"), forbidden)
+  const custody = new LinuxNativeCustody(controllerNativeCustodyDir(root, binding.controllerId), forbidden)
   const requests = new LinuxWorkRequestCustody(path.join(area, "requests"), forbidden)
-  const deployment = new LinuxNativeCustody(path.join(root, "controllers", `controller-${binding.controllerId}`, "bootstrap"), forbidden)
+  const deployment = new LinuxNativeCustody(path.join(controllerRootDir(root, binding.controllerId), "bootstrap"), forbidden)
+  // Migrate legacy satellite custody into <CR>/native BEFORE the registry scans/restores it.
+  await migrateLegacySatelliteCustody(root, binding.controllerId, forbidden)
   const service = new NativeRuntimeClient(locator.serviceOrigin, locator.serviceProof, locator.storeId,
     locator.projectId, locator.controllerId, locator.hostId)
   const registry = await createNativeCredentialRegistry({ app: ctx.app, session: serve.client.session }, serve.client, serve.origin,
@@ -225,7 +408,16 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
   // then silently skips every retained receiver (registry.inspect finds no assignment binding),
   // their gates are never rebuilt, and each resumed worker round fails closed.
   await registry.restoreAll()
-  const bridge = new ProtectedNativeBridge(registry, custody, binding.sessionId, locator.hostId)
+  const orderCustody = new LinuxNativeCustody(path.join(root, "owner-orders"), forbidden)
+  await orderCustody.initialize()
+  const order = new NativeOwnerOrder(orderCustody, { storeId: binding.storeId, projectId: binding.projectId,
+    controllerId: binding.controllerId, sessionID: binding.sessionId })
+  const launchAdmission = new NativeLaunchAdmission(order, registry, binding.sessionId, binding.projectId, custody)
+  const bridge = new ProtectedNativeBridge(registry, custody, binding.sessionId, locator.hostId, async sessionID => {
+    const frame = await registry.workerContext(sessionID)
+    await launchAdmission.assignment({ projectId: binding.projectId, id: frame.assignmentId }, BigInt(frame.recordGeneration),
+      new AbortController().signal)
+  })
   const sources = new NativeContextSources(registry, custody)
   const connected = new ConnectedNativeAdapter(ctx, serve.client.session, bridge, locator.hostId)
   await deployment.initialize()
@@ -239,17 +431,140 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
   const initial: NativeInitialAdapter = new NativeInitialAdapter(ctx, serve.client, registry, custody, deployment, binding.sessionId,
     sid => connected.owns(sid), undefined, checkContextPolicy,
     (sessionID, bindingJSON) => connected.sameBindingCooperativelyPaused(sessionID, bindingJSON),
-    (sessionID, bindingJSON) => connected.continuedPacketMatches(sessionID, bindingJSON), undefined,
+    (sessionID, bindingJSON) => connected.continuedPacketMatches(sessionID, bindingJSON),
+    assignment => { const a = assignment as { key: unknown; generation: unknown }
+      return launchAdmission.assignment(a.key, a.generation, new AbortController().signal) },
     // One bounded per-session reconciliation for a follow-up on a still-closed gate: the
     // load-time recovery may have restored against the pre-restart serve record (the chat's
     // re-registration refreshes it only afterwards), so a legitimately-active receiver can
     // sit held until its next prompt re-runs exactly its own restore row.
     async sessionID => { await initial.restore(sessionID) }, true)
+  const initialStart = new NativeInitialStart(registry, initial, custody, deployment, binding.sessionId, binding.projectId,
+    launchAdmission, undefined)
+  const plannerBundle = await registeredPlannerActivityFor(root, binding)
+  const plannerStore = plannerBundle.store, plannerActivity = plannerBundle.activity
+  const plannerProgress = new NativePlannerProgress(plannerActivity, registry, launchAdmission.order)
+  const incidentCustody = new LinuxNativeCustody(path.join(root, "planner-incidents"), forbidden)
+  await incidentCustody.initialize()
+  const incidents = new PlannerIncidents(incidentCustody)
+  const incidentScope = { storeId: binding.storeId, projectId: binding.projectId, controllerId: binding.controllerId,
+    sessionID: binding.sessionId }
+  const cycleBox: {
+    witness: LinuxGitWitness | undefined
+    preparationScope: PreparationScope | undefined
+    projectPreparation: ProjectPreparation | undefined
+    canonicalDispatch: CanonicalDispatchActivation | undefined
+    canonicalCandidate: CanonicalCandidateActivation | undefined
+    automaticReview: NativeAutomaticCandidateReview | undefined
+    nativeProjectId: string | undefined
+    checkState: { profile: ProjectCheckProfile | undefined; digest: string | null }
+    checkLoadError: boolean
+    workerRecoveryState: "unobserved" | "not-selected" | "observed" | "held"
+    workerRecoveryStage: string
+    workerReconstruction: WorkerRecoveryReport | undefined
+    plannerStarted: boolean
+    orderClosed: boolean
+    orderTimer: ReturnType<typeof setInterval> | undefined
+    orderWork: Promise<void> | undefined
+    orderAbort: AbortController
+    orderStatus: string
+    legacyDispatchPresent: boolean
+  } = {
+    witness: undefined, preparationScope: undefined, projectPreparation: undefined,
+    canonicalDispatch: undefined, canonicalCandidate: undefined, automaticReview: undefined,
+    nativeProjectId: undefined, checkState: { profile: undefined, digest: null }, checkLoadError: false,
+    workerRecoveryState: "unobserved", workerRecoveryStage: "unobserved", workerReconstruction: undefined,
+    plannerStarted: false, orderClosed: false, orderTimer: undefined, orderWork: undefined,
+    orderAbort: new AbortController(), orderStatus: "waiting-owner-order", legacyDispatchPresent: false,
+  }
+  let plannerWaitRef: NativePlannerWait | undefined
+  const roles = new NativeRoleContinuation(custody, async sessionID => {
+    if (sessionID === binding.sessionId) {
+      if (plannerWaitRef && !await plannerWaitRef.permitted()) nativeUnavailable()
+      const frame = await plannerProgress.observe(new AbortController().signal)
+      if (!frame) return
+      const pending = await incidents.pending(incidentScope), visible = []
+      for (const incident of pending) {
+        let subject = ""
+        if (incident.subject) {
+          const ref = exactLink(incident.subject); if (!ref || ref.project !== binding.projectId) nativeUnavailable()
+          const signal = new AbortController().signal
+          const channel = await registry.planningKnowledgeContextChannel(sessionID, signal)
+          const response = exactJSON(await channel.send("reads", contextJSON({ formatVersion: 1, projectId: binding.projectId,
+            operation: "read_request", subject: { id: ref.requestId } }), signal), nativeUnavailable)
+          const record = response.data?.record
+          if (response.kind === "read" && record?.payload?.requestDigest === ref.requestDigest &&
+            record?.payload?.packetDigest === ref.packetDigest) subject = incident.subject
+          else if (response.kind !== "error") nativeUnavailable()
+        }
+        visible.push({ ...incident, subject })
+      }
+      return { ...frame, incidents: visible, candidateProgress: cycleBox.canonicalCandidate?.plannerProgress() ?? [] }
+    }
+    if ((await registry.inspect(sessionID))?.scope !== "assignment") return
+    const frame = await registry.workerContext(sessionID)
+    if (frame.nativeReady && !frame.finishedHandoff)
+      await launchAdmission.assignment({ projectId: binding.projectId, id: frame.assignmentId }, BigInt(frame.recordGeneration),
+        new AbortController().signal)
+    return { assignmentId: frame.assignmentId, executionGeneration: frame.executionGeneration, bindingJSON: frame.bindingJSON,
+      nativeReady: frame.nativeReady, finishedHandoff: frame.finishedHandoff, planJSON: frame.planJSON, checkpointJSON: frame.checkpointJSON }
+  }, async (input, signal) => {
+    try {
+      if (input.sessionID === binding.sessionId) {
+        if (plannerWaitRef && !await plannerWaitRef.permitted()) nativeUnavailable()
+        if (!await registry.controllerPlanningAdmission(input.sessionID, signal)) nativeUnavailable()
+      }
+      if (signal.aborted) nativeUnavailable()
+    } catch {
+      // Only the read-only preflight is inside this catch. The native API below is deliberately
+      // outside: transport failure after dispatch must remain UNKNOWN.
+      throw new NativeContinuationNotSent()
+    }
+    // serve.client.session.synthetic has the exact SessionApi signature of ctx.session.synthetic
+    // and returns SessionInboxSynthetic ({id,sessionID,type,payload:{text,metadata}}) which roles
+    // inspects via value?.payload ?? value. Addressed by input.sessionID on our own serve.
+    return serve.client.session.synthetic(input, { signal })
+  }, async (sessionID, ids) => {
+    if (sessionID !== binding.sessionId ||
+      !await registry.controllerPlanningAdmission(sessionID, new AbortController().signal)) nativeUnavailable()
+    await incidents.acknowledge(incidentScope, ids)
+  }, input => observeNativeContinuationAdmission(serve.client.session, input))
+  const plannerWait = new NativePlannerWait(plannerStore, plannerActivity.scope, sourceRoot, async () => {
+    const bound = await registry.inspect(binding.sessionId)
+    if (bound?.scope !== "controller") nativeUnavailable()
+    const actual = await serve.client.session.get({ sessionID: binding.sessionId })
+    return { id: actual.id, directory: actual.location.directory, busy: actual.time.busy, idle: actual.time.idle, outcome: actual.outcome,
+      archived: actual.time.archived !== undefined, reverted: actual.revert !== undefined,
+      binding: contextJSON({ hostId: bound.hostId, epoch: bound.epoch, sessionID: bound.sessionID, controllerId: binding.controllerId }) }
+  }, roles, async () => (await incidents.pending(incidentScope)).length > 0)
+  plannerWaitRef = plannerWait
+
+  type PreparationView = { preparations: NativeWorkerPreparation | undefined; preparationHeldReason: string | undefined }
+  const workersState: {
+    passive: NativePassiveWorkers | undefined
+    preparations: NativeWorkerPreparation | undefined
+    preparationHeldReason: string | undefined
+    inflight: Promise<PreparationView> | undefined
+  } = {
+    passive: undefined, preparations: undefined,
+    preparationHeldReason: "No passive deployment profile is configured; service/native qualification is not inferred",
+    inflight: undefined,
+  }
+
   // The service provisioned the controller's passive deployment at configure time (B1); the
   // satellite reads it from the shared controller bootstrap exactly like the paired runtime.
-  // Absent or unusable deployments keep preparation honestly held, never inferred.
-  let passive: NativePassiveWorkers | undefined, witness: LinuxGitWitness | undefined, preparations: NativeWorkerPreparation | undefined
-  let preparationHeldReason: string | undefined = "No passive deployment profile is configured; service/native qualification is not inferred"
+  // witness and ProjectPreparation depend ONLY on passive-profile, never on agent.list.
+  let passiveWorktreeParent: string | undefined
+  let passiveAgents: Record<"executor-v1" | "reviewer-v1", string> | undefined
+  const requireNativeProjectId = async (): Promise<string> => {
+    const cached = cycleBox.nativeProjectId
+    if (cached !== undefined) return cached
+    const info = await serve.client.session.get({ sessionID: binding.sessionId })
+    if (info.id !== binding.sessionId || info.revert || info.location.directory !== sourceRoot ||
+      typeof info.projectID !== "string" || !info.projectID.length) nativeUnavailable()
+    cycleBox.nativeProjectId = info.projectID
+    return info.projectID
+  }
   const passiveRaw = await deployment.read("passive-profile", "current")
   if (passiveRaw !== undefined) {
     const p = closedObject(parse(passiveRaw), ["formatVersion", "repositoryId", "worktreeParent", "git", "agents"])
@@ -257,42 +572,224 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
     if (!isLosslessNumber(p.formatVersion) || p.formatVersion.value !== "1" || typeof p.repositoryId !== "string" || !uuidPattern.test(p.repositoryId) ||
       typeof p.worktreeParent !== "string" || !path.isAbsolute(p.worktreeParent) || typeof git.path !== "string" || typeof git.sha256 !== "string" ||
       [agents["executor-v1"], agents["reviewer-v1"]].some(s => typeof s !== "string" || !s.length)) nativeUnavailable()
+    const witness = new LinuxGitWitness({ path: git.path, sha256: git.sha256 })
+    await custody.requireOutside(p.worktreeParent)
+    await requests.requireOutside(p.worktreeParent)
+    const preparationScope: PreparationScope = { storeId: binding.storeId, projectId: binding.projectId,
+      controllerId: binding.controllerId, sessionID: binding.sessionId, root: controllerRootDir(root, binding.controllerId),
+      workRoot: sourceRoot, worktreeParent: p.worktreeParent, repositoryId: p.repositoryId }
+    passiveWorktreeParent = p.worktreeParent
+    passiveAgents = agents as Record<"executor-v1" | "reviewer-v1", string>
+    cycleBox.witness = witness
+    cycleBox.preparationScope = preparationScope
+    cycleBox.projectPreparation = new ProjectPreparation(preparationScope, custody, witness, serve.client, plannerActivity)
+    const nativeProjectId = await requireNativeProjectId()
+    // Pure configuration holder (native-passive-worker.ts constructor only freezes config):
+    // transport pos. 6 uses this instance for read-only proof/boundary lanes without an
+    // agent.list block, while preparations/run and resolvePreparationView gate on agent.list.
+    workersState.passive = new NativePassiveWorkers(serve.client, registry, custody, binding.sessionId, { sourceRoot,
+      worktreeParent: p.worktreeParent, nativeProjectId, repositoryId: p.repositoryId,
+      controllerId: binding.controllerId, hostId: locator.hostId, agents: passiveAgents }, witness,
+      async profileRecordJSON => {
+        const profileKeyJSON = contextJSON(parse(profileRecordJSON).key)
+        if (await deployment.read("execution-profile", profileKeyJSON) !== undefined) return
+        await provisionHarnessExecutionDeployment({ root: controllerRootDir(root, binding.controllerId),
+          projectId: binding.projectId, forbiddenAreas: [...forbidden, p.worktreeParent], sessionID: binding.sessionId,
+          workRoot: sourceRoot, profileRecordJSON }, serve.client)
+      }, (selection, signal, assignmentId) => launchAdmission.preparation(selection, signal, assignmentId))
+    workersState.preparationHeldReason = "Worker preparation qualification has not completed yet on this serve"
+  }
+
+  const requirePreparations = (): NativeWorkerPreparation => {
+    const current = workersState.preparations
+    if (current === undefined) nativeUnavailable()
+    return current
+  }
+  // Retryable single-flight builder: success is cached permanently, negative qualification is
+  // never cached (inflight clears in finally) so late agent/profile provisioning is picked up.
+  const buildWorkersStack = async (): Promise<PreparationView> => {
+    const passiveObj = workersState.passive
+    const worktreeParent = passiveWorktreeParent, agents = passiveAgents
+    if (passiveObj === undefined || worktreeParent === undefined || agents === undefined)
+      return { preparations: undefined, preparationHeldReason: "No passive deployment profile is configured; service/native qualification is not inferred" }
     // B0 gap (5): a session created with a non-existent agent is accepted but never executes.
-    // Validate the configured worker agents on this serve before any create; a missing agent
-    // keeps preparation held instead of hanging the receiver.
     const inventory = await serve.client.agent.list({ location: { directory: sourceRoot } })
     const known = new Set((inventory.data ?? []).map(agent => agent?.id))
-    const missing = Object.values(agents as Record<"executor-v1" | "reviewer-v1", string>).filter(agent => !known.has(agent))
-    if (missing.length === 0) {
-      witness = new LinuxGitWitness({ path: git.path, sha256: git.sha256 })
-      await custody.requireOutside(p.worktreeParent)
-      await requests.requireOutside(p.worktreeParent)
-      const info = await serve.client.session.get({ sessionID: binding.sessionId })
-      if (info.id !== binding.sessionId || info.revert || info.location.directory !== sourceRoot) nativeUnavailable()
-      passive = new NativePassiveWorkers(serve.client, registry, custody, binding.sessionId, { sourceRoot,
-        worktreeParent: p.worktreeParent, nativeProjectId: info.projectID, repositoryId: p.repositoryId,
-        controllerId: binding.controllerId, hostId: locator.hostId,
-        agents: agents as Record<"executor-v1" | "reviewer-v1", string> }, witness,
-        async profileRecordJSON => {
-          const profileKeyJSON = contextJSON(parse(profileRecordJSON).key)
-          if (await deployment.read("execution-profile", profileKeyJSON) !== undefined) return
-          await provisionHarnessExecutionDeployment({ root: path.join(root, "controllers", `controller-${binding.controllerId}`),
-            projectId: locator.projectId, forbiddenAreas: [...forbidden, p.worktreeParent], sessionID: binding.sessionId,
-            workRoot: sourceRoot, profileRecordJSON }, serve.client)
-        })
-      preparations = new NativeWorkerPreparation(registry, passive, custody, binding.sessionId,
-        { projectId: locator.projectId, controllerId: binding.controllerId, hostId: locator.hostId, worktreeParent: p.worktreeParent })
-      preparationHeldReason = undefined
-    } else preparationHeldReason = `Configured worker agent(s) do not exist on this serve: ${missing.join(", ")}`
+    const missing = Object.values(agents).filter(agent => !known.has(agent))
+    if (missing.length > 0)
+      return { preparations: undefined, preparationHeldReason: `Configured worker agent(s) do not exist on this serve: ${missing.join(", ")}` }
+    const existing = workersState.preparations
+    const preparations = existing ?? new NativeWorkerPreparation(registry, passiveObj, custody, binding.sessionId,
+      { projectId: binding.projectId, controllerId: binding.controllerId, hostId: locator.hostId, worktreeParent },
+      launchAdmission, undefined)
+    return { preparations, preparationHeldReason: undefined }
   }
-  const initialStart = new NativeInitialStart(registry, initial, custody, deployment, binding.sessionId, locator.projectId)
-  const retention = witness !== undefined ? new NativeResultRetention(sourceRoot, custody, witness, async () => false, async () => false) : undefined
+  const resolvePreparationView = (): Promise<PreparationView> => {
+    if (workersState.preparations !== undefined)
+      return Promise.resolve({ preparations: workersState.preparations, preparationHeldReason: undefined })
+    if (workersState.inflight === undefined) {
+      const flight = (async (): Promise<PreparationView> => {
+        try {
+          const view = await buildWorkersStack()
+          workersState.preparationHeldReason = view.preparationHeldReason
+          if (view.preparations !== undefined) workersState.preparations = view.preparations
+          return view
+        } catch {
+          const preparationHeldReason = "Worker preparation qualification is held on this serve; retry is permitted"
+          workersState.preparationHeldReason = preparationHeldReason
+          return { preparations: undefined, preparationHeldReason }
+        } finally { workersState.inflight = undefined }
+      })()
+      workersState.inflight = flight
+    }
+    return workersState.inflight
+  }
+
+  const requireProjectScope = (): string => {
+    const worktreeParent = passiveWorktreeParent
+    if (worktreeParent === undefined) nativeUnavailable()
+    return worktreeParent
+  }
+  const loadProjectChecks = async (): Promise<void> => {
+    const worktreeParent = requireProjectScope()
+    const explicit = await deployment.read("project-check-profile", "current"), template = await deployment.read("project-check-template", "current")
+    if (explicit !== undefined && template !== undefined) nativeUnavailable()
+    const raw = template ?? explicit, nativeProjectId = await requireNativeProjectId()
+    const selected = template !== undefined ? bindProjectCheckTemplate(template, nativeProjectId) :
+      explicit === undefined ? undefined : decodeProjectCheckProfile(explicit)
+    if (selected && (selected.sourceRoot !== sourceRoot || selected.worktreeParent !== worktreeParent ||
+      selected.nativeProjectId !== nativeProjectId)) nativeUnavailable()
+    cycleBox.checkState.profile = selected
+    cycleBox.checkState.digest = raw === undefined ? null : createHash("sha256").update(raw).digest("hex")
+    cycleBox.checkLoadError = false
+  }
+  // Satellite failure isolation (deliberate difference from governed fail-fast startup):
+  // a project-check policy conflict holds project checks (getProjectChecks/refresh throw),
+  // never the whole worker context and never silently as "no checks configured".
+  if (passiveWorktreeParent !== undefined) {
+    try { await loadProjectChecks() }
+    catch { cycleBox.checkLoadError = true; cycleBox.checkState = { profile: undefined, digest: null } }
+  }
+
+  let candidateReviewRef: NativeCandidateReviewLifecycle | undefined
+  const candidateReview = new NativeCandidateReviewLifecycle(registry, initialStart, custody, binding.sessionId, binding.projectId,
+    async (profile, candidate, selection, signal) => {
+      const view = await resolvePreparationView()
+      if (view.preparations === undefined || candidateReviewRef === undefined) nativeUnavailable()
+      cycleBox.automaticReview ??= new NativeAutomaticCandidateReview(registry, view.preparations, candidateReviewRef, custody,
+        binding.sessionId, binding.projectId)
+      return cycleBox.automaticReview.prepare(profile, candidate, selection, signal)
+    })
+  candidateReviewRef = candidateReview
+
+  const getProjectChecks = (): { profile: ProjectCheckProfile | undefined; digest: string | null } => {
+    // A failed initial policy load is never reported as "no checks configured".
+    if (cycleBox.checkLoadError) nativeUnavailable()
+    return { profile: cycleBox.checkState.profile, digest: cycleBox.checkState.digest }
+  }
+  if (cycleBox.preparationScope !== undefined && cycleBox.witness !== undefined && passiveWorktreeParent !== undefined) {
+    cycleBox.canonicalDispatch = new CanonicalDispatchActivation(custody, binding.projectId, binding.sessionId,
+      async (planId, signal) => {
+        const frame = await registry.dispatchContext(binding.sessionId, planId, signal)
+        if (typeof frame.planJSON !== "string") nativeUnavailable()
+        return { planJSON: frame.planJSON }
+      },
+      planId => new NativeDispatchFrontier(registry, requirePreparations(), initialStart, custody, binding.sessionId, planId,
+        4, 5000, launchAdmission), launchAdmission)
+    const witness = cycleBox.witness
+    cycleBox.canonicalCandidate = new CanonicalCandidateActivation(custody, binding.projectId, binding.sessionId,
+      (reference, signal) => registry.candidateDelivery(binding.sessionId, reference, signal),
+      (reference, signal) => registry.candidateTestPlan(binding.sessionId, reference, signal),
+      profile => {
+        const { profile: selectedChecks, digest: selectedDigest } = getProjectChecks()
+        const projectPolicyCurrent = async () => {
+          const explicit = await deployment.read("project-check-profile", "current"), template = await deployment.read("project-check-template", "current")
+          if (explicit !== undefined && template !== undefined) return false
+          const raw = template ?? explicit
+          return (raw === undefined ? null : createHash("sha256").update(raw).digest("hex")) === selectedDigest
+        }
+        const projectChecks = selectedChecks ? new NativeProjectChecks(serve.client, custody, witness, selectedChecks, async (job, signal) => {
+          if (!await projectPolicyCurrent()) nativeUnavailable()
+          const original = await custody.read("candidate-operation", profile.operationId)
+          if (original === undefined) nativeUnavailable()
+          return registry.candidateTestPermit(binding.sessionId, original, profile.planRefJSON, JSON.stringify(job), signal)
+        }) : undefined
+        return startCandidateDeliveryLoop(sourceRoot, custody, witness, registry, binding.sessionId,
+          { profile, pollMillis: 5000, canonicalReview: (selected, candidate, selection, signal) => candidateReview.advance(selected, candidate, selection, signal),
+            checkAdmission: async (job) => job.command[0] !== "project-check-v1" || Boolean(projectChecks &&
+              await projectPolicyCurrent() && await projectChecks.current(job, profile.head)), execute: async (job, signal) => {
+              if (job.command[0] === "project-check-v1") return projectChecks ? projectChecks.run(job, profile.head, signal) :
+                { outcome: "unavailable", output: "Protected project-check execution profile unavailable" }
+              if (job.command[0] !== "immutable-git-file-sha256-v1" || job.command.length !== 3) return { outcome: "unavailable", output: "Selected executor does not support this planned check" }
+              try { return await witness.checkCandidateFile(sourceRoot, { ...profile.head, ...job.candidate }, job.command[1]!, job.command[2]!, signal) }
+              catch { return { outcome: signal.aborted ? "cancelled" : "unavailable", output: "Immutable candidate/check observation unavailable" } }
+            } })
+      })
+  }
+  const refreshProjectChecks = async (): Promise<void> => { await loadProjectChecks() }
+
+  const retentionWitness = cycleBox.witness
+  const retention = retentionWitness !== undefined
+    ? new NativeResultRetention(sourceRoot, custody, retentionWitness, async () => false, async () => false) : undefined
+
+  let closed = false
+  let transport: Awaited<ReturnType<typeof listenNativeTransport>> | undefined
+  let closePromise: Promise<void> | undefined
+  const closeOrder = async () => {
+    cycleBox.orderClosed = true
+    if (cycleBox.orderTimer !== undefined) { clearInterval(cycleBox.orderTimer); cycleBox.orderTimer = undefined }
+    cycleBox.orderAbort.abort()
+    await cycleBox.orderWork?.catch(() => undefined)
+  }
+  // Memoized, full-order teardown: every group settles via allSettled so one failing close
+  // never strands another listener/timer; first rejection is rethrown on the first call.
+  const closeContext = (): Promise<void> => {
+    if (closePromise !== undefined) return closePromise
+    closePromise = (async () => {
+      closed = true
+      await closeOrder()
+      const loops = await Promise.allSettled([
+        ...(cycleBox.canonicalDispatch !== undefined ? [cycleBox.canonicalDispatch.close()] : []),
+        ...(cycleBox.canonicalCandidate !== undefined ? [cycleBox.canonicalCandidate.close()] : []),
+        plannerWait.close(),
+      ])
+      try { roles.close() } catch { /* closing continuation never blocks adapter teardown */ }
+      const adapters = await Promise.allSettled([
+        ...(transport !== undefined ? [transport.close()] : []),
+        initial.close(),
+        connected.close(true),
+        bridge.close(),
+      ])
+      for (const result of [...loops, ...adapters]) if (result.status === "rejected") throw result.reason
+    })()
+    return closePromise
+  }
   // The dispatch transport this host must answer (the locator's retained origin/proof): the
   // service's reservation/bind/start/result processing calls back into exactly these lanes.
-  // Absent satellite machinery (imports, candidate review, launch orders) stays an honest
-  // per-operation refusal inside the listener.
-  const transport = await listenNativeTransport(locator.transportOrigin, Buffer.from(locator.transportProof, "base64url"),
-    bridge, connected, sources, passive, initial, undefined, retention, undefined, undefined, undefined, undefined, ctx.app.version)
+  // Legacy bootstrap candidate loop and legacy dispatch frontier are never created here.
+  try {
+  transport = await listenNativeTransport(locator.transportOrigin, Buffer.from(locator.transportProof, "base64url"),
+    bridge, connected, sources, workersState.passive, initial, undefined, retention, undefined, undefined, undefined, undefined, ctx.app.version,
+    async (requestJSON, signal) => {
+      const projectPreparation = cycleBox.projectPreparation
+      if (!projectPreparation) nativeUnavailable()
+      const request = closedObject(parse(requestJSON), ["formatVersion", "storeId", "projectId",
+        "controllerId", "hostId", "sessionID", "epoch", "basis", "commandDigest", "taskJSON", "snapshotJSON"])
+      const current = registry.scopeForPrivateProof(binding.sessionId) // no SDK/service reentry
+      if (!current || current.scope !== "controller" || current.hostId !== locator.hostId ||
+        request.formatVersion?.value !== "1" || request.storeId !== binding.storeId || request.projectId !== binding.projectId ||
+        request.controllerId !== binding.controllerId || request.hostId !== locator.hostId || request.sessionID !== binding.sessionId ||
+        request.epoch !== current.epoch || typeof request.snapshotJSON !== "string" || typeof request.taskJSON !== "string" ||
+        !/^[0-9a-f]{64}$/.test(request.commandDigest)) nativeUnavailable()
+      const task = closedObject(parse(request.taskJSON), ["projectId", "taskId", "revision"])
+      const basis = closedObject(request.basis, ["algorithm", "hex"])
+      if (task.projectId !== binding.projectId || !uuidPattern.test(task.taskId) ||
+        !/^(0|[1-9][0-9]{0,18})$/.test(task.revision?.value ?? "") ||
+        BigInt(task.revision.value) > 9223372036854775807n || !["sha1", "sha256"].includes(basis.algorithm) ||
+        !new RegExp(`^[0-9a-f]{${basis.algorithm === "sha1" ? 40 : 64}}$`).test(basis.hex)) nativeUnavailable()
+      const snapshotJSON = await projectPreparation.preparedSourceProof(request.snapshotJSON, signal)
+      return { formatVersion: 1, requestJSON, snapshotJSON }
+    })
   // Failure cleanup (measured on the B3 stand, run 8ecf3196d9c6): a construction that fails
   // AFTER binding this transport listener and registering its hook sets poisons the whole
   // serve incarnation — every retry died on the leaked listener's EADDRINUSE (7 consecutive
@@ -304,7 +801,6 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
   // (measured with the hook-semantics probe on the same CLI), so the location's setup-time
   // delegation hooks keep holding retained receiver prompts bounded in the window between a
   // failed attempt and a successful retry.
-  try {
   // Direct hook registration on the constructing location only (the paired primary's
   // discipline). Every other location routes the same sessions through its own delegation
   // hooks, so exactly one admission path exists per location. Registration must precede the
@@ -353,11 +849,68 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
   const directTargets = new Set<Plugin.Context>()
   type AssignmentFrame = Awaited<ReturnType<NativeCredentialRegistry["assignmentContext"]>>
   const observations = new Map<string, Awaited<ReturnType<NativeContextSources["observeContext"]>> & { frame: AssignmentFrame }>()
-  let closed = false
+  const wakeOrderLoop = (): void => {
+    if (cycleBox.orderClosed || cycleBox.orderWork !== undefined || cycleBox.canonicalDispatch === undefined || cycleBox.legacyDispatchPresent) return
+    const dispatch = cycleBox.canonicalDispatch
+    cycleBox.orderWork = (async () => {
+      try {
+        await resolvePreparationView()
+        requirePreparations()
+        const current = await launchAdmission.order.current()
+        if (cycleBox.orderClosed) return
+        const plan = parse(current.selection.planRefJSON)
+        await dispatch.activate(plan.key.id, cycleBox.orderAbort.signal)
+        cycleBox.orderStatus = "selected-plan-activated"
+      } catch (error) { cycleBox.orderStatus = error instanceof OwnerOrderHold ? error.code : "owner-order-admission-held" }
+    })().finally(() => { cycleBox.orderWork = undefined })
+  }
+  // Started after connectRuntime + retained assignment restore, never awaited before returning
+  // context. Outer catch guarantees cycleReady itself never rejects.
+  const cycleReady: Promise<void> = (async () => {
+    try {
+      try {
+        const selection = await deployment.read("worker-host-selection", "current")
+        // Single-host satellite never constructs a split host or infers "observed" from it.
+        if (selection === undefined) { cycleBox.workerRecoveryState = "not-selected"; cycleBox.workerRecoveryStage = "unobserved" }
+        else { cycleBox.workerRecoveryState = "held"; cycleBox.workerRecoveryStage = "retained-worker-selection" }
+      } catch { cycleBox.workerRecoveryState = "held" }
+      if (!cycleBox.plannerStarted) { plannerWait.start(); cycleBox.plannerStarted = true }
+      await resolvePreparationView().catch(() => undefined)
+      try {
+        const dispatchRaw = await deployment.read("dispatch-profile", "current")
+        // Legacy dispatch-profile and canonical dispatch-activation never compete silently.
+        if (dispatchRaw !== undefined && (await custody.scan("dispatch-activation")).length) nativeUnavailable()
+        cycleBox.legacyDispatchPresent = dispatchRaw !== undefined
+        await cycleBox.canonicalDispatch?.restore()
+      } catch (error) {
+        cycleBox.orderStatus = error instanceof OwnerOrderHold ? error.code : "dispatch-restore-held"
+      }
+      try {
+        await cycleBox.canonicalCandidate?.restore()
+      } catch {
+        await custody.retain("candidate-recovery-hold", binding.sessionId, JSON.stringify({
+          sessionID: binding.sessionId, stage: "retained-candidate-reconciliation", state: "held" }))
+      }
+      if (cycleBox.canonicalDispatch !== undefined && !cycleBox.legacyDispatchPresent) {
+        cycleBox.orderTimer = setInterval(wakeOrderLoop, 5000)
+        cycleBox.orderTimer.unref()
+        wakeOrderLoop()
+      }
+    } catch { /* post-connect cycle holds stay observable on context fields, never reject cycleReady */ }
+  })()
   const context: RegisteredWorkerContext = Object.freeze({
     controllerId: binding.controllerId, storeId: locator.storeId, projectId: locator.projectId, hostId: locator.hostId,
-    sourceRoot, registry, custody, passive, witness, preparations, preparationHeldReason, initialStart, initial, connected,
-    directTargets,
+    sourceRoot, registry, custody, deployment, orderCustody, launchAdmission, order,
+    plannerStore, plannerActivity, incidents, roles, plannerWait, candidateReview,
+    get passive() { return workersState.passive },
+    get witness() { return cycleBox.witness },
+    get preparations() { return workersState.preparations },
+    get preparationHeldReason() { return workersState.preparationHeldReason },
+    get projectPreparation() { return cycleBox.projectPreparation },
+    get preparationScope() { return cycleBox.preparationScope },
+    get canonicalDispatch() { return cycleBox.canonicalDispatch },
+    get canonicalCandidate() { return cycleBox.canonicalCandidate },
+    initialStart, initial, connected, directTargets, cycleReady,
     async observeAssignmentContext(event: SessionContext) {
       if (!initial.managed(event.sessionID) || connected.owns(event.sessionID)) return
       // A failed fresh observation must never leave an older positive source proof current.
@@ -394,14 +947,17 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
           retainedLocatorId: observed.artifact.locatorId, nativeMessages: observed.proof.nativeMessages,
           retainedFragments: [], pending: [] } }
     },
-    async close() {
-      if (closed) return
-      closed = true
-      await transport.close()
-      await initial.close()
-      await connected.close(true)
-      await bridge.close()
-    }
+    async refreshProjectChecks() { await refreshProjectChecks() },
+    getProjectChecks,
+    async resolveNativeProjectId() { return requireNativeProjectId() },
+    async resolvePreparationView() { return resolvePreparationView() },
+    getRecoveryObservation() {
+      return { selectedWorkerObservation: cycleBox.workerRecoveryState, plannerWaitHold: plannerWait.lastFailure ?? null,
+        workerRecoveryStage: cycleBox.workerRecoveryStage, lastWorkerReconstruction: cycleBox.workerReconstruction ?? null }
+    },
+    wakeOrder() { if (cycleBox.orderTimer !== undefined && !cycleBox.orderClosed) wakeOrderLoop() },
+    get orderStatus() { return cycleBox.orderStatus },
+    async close() { await closeContext() },
   })
   // Direct hook registration on the constructing location only (the paired primary's
   // discipline). Every other location routes the same sessions through its own delegation
@@ -412,9 +968,7 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
   directTargets.add(ctx)
   return context
   } catch (error) {
-    await initial.close().catch(() => undefined)
-    await connected.close(true).catch(() => undefined)
-    await transport.close().catch(() => undefined)
+    await closeContext().catch(() => undefined)
     throw error
   }
 }
@@ -473,12 +1027,19 @@ async function ensureSatelliteControllerContext(ctx: Plugin.Context, root: strin
   const last = attempts.get(controllerId) ?? 0
   if (Date.now() - last < 5000) return controllerState().get(controllerId)?.outcome ?? "held"
   attempts.set(controllerId, Date.now())
-  const native = path.join(satelliteWorkerDirectory(root, controllerId), "native")
-  const names = await fs.readdir(native).catch(() => [] as string[])
-  const records = names.filter(name => /^session-[0-9a-f]{64}\.json$/.test(name))
-  if (records.length > 257) nativeUnavailable()
-  for (const name of records) {
-    const raw = await readCustodyRecord(path.join(native, name), 2 * 1024 * 1024)
+  const dirs = [controllerNativeCustodyDir(root, controllerId), path.join(satelliteWorkerDirectory(root, controllerId), "native")]
+  const seen = new Set<string>(), files: string[] = []
+  for (const dir of dirs) {
+    const names = await fs.readdir(dir).catch(() => [] as string[])
+    for (const name of names) {
+      if (!/^session-[0-9a-f]{64}\.json$/.test(name) || seen.has(name)) continue
+      seen.add(name)
+      files.push(path.join(dir, name))
+    }
+  }
+  if (files.length > 257) nativeUnavailable()
+  for (const file of files) {
+    const raw = await readCustodyRecord(file, 2 * 1024 * 1024)
     if (raw === undefined) continue
     const record = parse(raw)
     if (record.scope !== "controller" || typeof record.sessionID !== "string" || !sessionIDPattern.test(record.sessionID)) continue
@@ -512,7 +1073,7 @@ export function recoverRegisteredWorkerContexts(ctx: Plugin.Context, root: strin
   const existing = flights.get(root)
   if (existing !== undefined) return existing
   const flight = (async () => {
-    const controllers = await satelliteControllerDirs(root)
+    const controllers = await controllerCandidates(root)
     for (const controllerId of controllers) {
       if (!uuidPattern.test(controllerId)) continue
       try {
@@ -566,12 +1127,13 @@ export async function satelliteRegisteredAssignment(root: string, sessionID: str
     } catch { template = undefined } // a malformed binding payload keeps the executor cut, never an inferred role
     return { controllerId: entry.context.controllerId, workRoot: record.workRoot, template, context: entry.context }
   }
-  const controllers = await satelliteControllerDirs(root)
+  const controllers = await controllerCandidates(root)
   for (const controllerId of controllers) {
     if (!uuidPattern.test(controllerId)) continue
-    const file = path.join(satelliteWorkerDirectory(root, controllerId), "native",
-      `session-${createHash("sha256").update(sessionID).digest("hex")}.json`)
-    const raw = await readCustodyRecord(file, 2 * 1024 * 1024)
+    const name = `session-${createHash("sha256").update(sessionID).digest("hex")}.json`
+    // Prefer unified <CR>/native; read legacy only as a pre-migration read-only fallback.
+    const raw = await readCustodyRecord(path.join(controllerNativeCustodyDir(root, controllerId), name), 2 * 1024 * 1024) ??
+      await readCustodyRecord(path.join(satelliteWorkerDirectory(root, controllerId), "native", name), 2 * 1024 * 1024)
     if (raw === undefined) continue
     const record = assignmentRecord(raw, sessionID)
     if (record === undefined) continue
@@ -610,9 +1172,11 @@ export function registeredAssignmentPreflight(): (raw: string, fresh: boolean, a
     for (const entry of workerContexts().values()) {
       const record = await entry.context.registry.retainedBinding(actual.sessionID).catch(() => undefined)
       if (record === undefined || record.scope !== "assignment") continue
-      if (!entry.context.passive || !entry.context.witness) nativeUnavailable()
+      await entry.context.resolvePreparationView().catch(() => undefined)
+      const passive = entry.context.passive, witness = entry.context.witness
+      if (!passive || !witness) nativeUnavailable()
       await resultSubmissionPreflight(entry.context.registry, entry.context.custody, entry.context.sourceRoot,
-        () => entry.context.passive, () => entry.context.witness)(raw, fresh, actual)
+        () => passive, () => witness)(raw, fresh, actual)
       return
     }
     nativeUnavailable()
@@ -632,14 +1196,19 @@ export function registeredAssignmentRole(event: { sessionID: string; tools: Reco
 /** Read-only status over retained custody only (D10, the WrithelmStatus.kt discipline): counts
  * and identities, never tokens, proofs, paths or transcripts. Closed shape. */
 export async function registeredStatus(root: string): Promise<Readonly<unknown>> {
-  const controllers = await satelliteControllerDirs(root)
+  const controllers = await controllerCandidates(root)
   const contexts: Array<Readonly<Record<string, unknown>>> = []
   const disk: Array<Readonly<Record<string, unknown>>> = []
   let heldAssignments = 0
   for (const controllerId of controllers) {
     if (!uuidPattern.test(controllerId)) continue
-    const native = path.join(satelliteWorkerDirectory(root, controllerId), "native")
-    const holds = (await fs.readdir(native).catch(() => [] as string[])).filter(name => name.startsWith("worker-recovery-hold-")).length
+    const holdNames = new Set<string>()
+    for (const dir of [controllerNativeCustodyDir(root, controllerId),
+      path.join(satelliteWorkerDirectory(root, controllerId), "native")]) {
+      for (const name of await fs.readdir(dir).catch(() => [] as string[]))
+        if (name.startsWith("worker-recovery-hold-")) holdNames.add(name)
+    }
+    const holds = holdNames.size
     heldAssignments += holds
     const entry = workerContexts().get(controllerId)
     if (entry !== undefined) {

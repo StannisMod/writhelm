@@ -276,6 +276,33 @@ test("closing continuation propagates cancellation through an in-flight native a
   assert.equal(effects,0)
   assert.equal(await f.make().idle(idle),"dispatch-unknown","Cancellation is not a fabricated native non-admission receipt")
 })
+test("onIdle runs continuation then afterIdle for the exact session and holds admission when afterIdle fails",async()=>{
+  const f=fixture(),roles=f.make(),seen:string[]=[]
+  await roles.onIdle(idle,async sid=>{seen.push(sid)})
+  assert.deepEqual(seen,[sessionID]);assert.equal(f.sends(),1);assert.equal(roles.state(sessionID),"continued")
+  f.set({planJSON:contextJSON({payload:{generation:2,steps:[{id:"step-1",state:"pending",blockers:[]}]}})})
+  await roles.onIdle(idle,async sid=>{seen.push(sid);throw Error("after-idle hook failed")})
+  assert.deepEqual(seen,[sessionID,sessionID]);assert.equal(roles.state(sessionID),"admission-held")
+})
+test("close is idempotent and stops further idle or onIdle continuation processing",async()=>{
+  const f=fixture(),roles=f.make()
+  roles.close();roles.close()
+  assert.equal(await roles.idle(idle),undefined)
+  await roles.onIdle(idle)
+  assert.equal(f.sends(),0);assert.equal(roles.state(sessionID),undefined)
+})
+test("register keeps the single idle hook and its dispose closes continuation state and abort",async()=>{
+  const f=fixture(),roles=f.make();let hookName="",callback:((event:unknown)=>Promise<void>)|undefined,disposed=false,after=0
+  const registration=await roles.register({session:{hook:async(name:string,fn:(event:unknown)=>Promise<void>)=>{
+    hookName=name;callback=fn;return {dispose:async()=>{disposed=true}}
+  }}} as never,async sid=>{assert.equal(sid,sessionID);after++})
+  assert.equal(hookName,"experimental.idle");assert.ok(callback)
+  await callback!(idle)
+  assert.equal(f.sends(),1);assert.equal(after,1)
+  await registration.dispose();assert.equal(disposed,true)
+  f.set({planJSON:contextJSON({payload:{generation:3,steps:[{id:"step-1",state:"pending",blockers:[]}]}})})
+  await roles.idle(idle);assert.equal(f.sends(),1)
+})
 
 test("unknown dispatch remains held in real protected custody after reopen and canonical progress",async()=>{
   const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)

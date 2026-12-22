@@ -17,8 +17,10 @@ import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { registerRegisteredSessionsRuntime } from "../src/registered-runtime.js"
 import { registeredSessionBinding, registeredSessionDirectory, type RegisteredSessionBinding } from "../src/registered-sessions.js"
 import { registeredControllerLocator, registeredControllerLocatorFile } from "../src/registered-controllers.js"
-import { recoverRegisteredWorkerContexts, registeredAssignmentPreflight, registeredAssignmentResolver,
+import { controllerNativeCustodyDir, migrateLegacySatelliteCustody, recoverRegisteredWorkerContexts,
+  registeredAssignmentPreflight, registeredAssignmentResolver, registeredPlannerActivityFor,
   registeredStatus, satelliteRegisteredAssignment, waitForSatelliteWorkerContext } from "../src/registered-workers.js"
+import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { boundedWorkChannel, LinuxWorkRequestCustody, type NativeWorkCredentialResolver } from "../src/connected-tools.js"
 
 const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
@@ -70,10 +72,10 @@ const writeLocator = async (fixture: Fixture, override: Record<string, unknown> 
   return { record, file }
 }
 
-/** One retained satellite custody session record, written with the custody writer's file
- * discipline (0o600, nlink 1) so the protected reader accepts it. */
+/** One retained satellite custody session record in unified <CR>/native, written with the
+ * custody writer's file discipline (0o600, nlink 1) so the protected reader accepts it. */
 const retainSession = async (root: string, controllerId: string, record: Record<string, unknown>) => {
-  const native = path.join(root, "satellite-workers", controllerId, "native")
+  const native = controllerNativeCustodyDir(root, controllerId)
   await fs.mkdir(native, { recursive: true, mode: 0o700 })
   const file = path.join(native, `session-${createHash("sha256").update(record.sessionID as string).digest("hex")}.json`)
   await fs.writeFile(file, JSON.stringify(record), { mode: 0o600 })
@@ -335,7 +337,7 @@ test("recovery holds unrecoverable controllers, waits bounded and status counts 
     "a controller with no retained area holds the same way")
   // Status reports the retained controller without constructing it and counts recovery holds
   // from the retained custody layout.
-  const holds = path.join(fixture.root, "satellite-workers", controller, "native")
+  const holds = controllerNativeCustodyDir(fixture.root, controller)
   await fs.writeFile(path.join(holds, "worker-recovery-hold-abc.json"), "{}", { mode: 0o600 })
   const status = await registeredStatus(fixture.root)
   const row = (status as { retainedControllers: Array<Record<string, unknown>> }).retainedControllers.find(r => r.controllerId === controller)
@@ -364,4 +366,156 @@ test("assignment-aware resolver keeps the controller channel first and the prefl
   const resolved = await withBase.resolve({ sessionID: "ses_b2_resolver_2", messageID: "m", id: "c",
     signal: new AbortController().signal } as never)
   assert.equal(resolved, channel, "the base controller channel is returned unchanged")
+})
+
+const legacyCustodyDir = (root: string, controllerId: string) =>
+  // Intentional legacy path: only tests seeding or asserting pre-migration leftovers use it.
+  path.join(root, "satellite-workers", controllerId, "native")
+const sha256Hex = (value: string) => createHash("sha256").update(value).digest("hex")
+
+test("unified <CR>/native path and disk readers prefer it over legacy fallback", async () => {
+  const controller = randomUUID()
+  const fixture = await prepare("b2-native-paths", "http://127.0.0.1:18697", controller)
+  const expectedDir = path.join(fixture.root, "controllers", "controller-" + controller, "native")
+  assert.equal(controllerNativeCustodyDir(fixture.root, controller), expectedDir)
+  const primaryExec = "ses_b2_paths_primary", legacyOnly = "ses_b2_paths_legacy"
+  const written = await retainSession(fixture.root, controller, assignmentRecord(primaryExec, controller, fixture.directory, "executor-v1"))
+  assert.equal(path.dirname(written), expectedDir)
+  // Legacy pre-migration fallback record for a different session (no migration run yet).
+  const legacyDir = legacyCustodyDir(fixture.root, controller)
+  await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 })
+  await fs.writeFile(path.join(legacyDir, `session-${sha256Hex(legacyOnly)}.json`),
+    JSON.stringify(assignmentRecord(legacyOnly, controller, fixture.directory, "reviewer-v1")), { mode: 0o600 })
+  // Conflicting legacy copy of primaryExec names reviewer; <CR>/native executor must win.
+  await fs.writeFile(path.join(legacyDir, `session-${sha256Hex(primaryExec)}.json`),
+    JSON.stringify(assignmentRecord(primaryExec, controller, fixture.directory, "reviewer-v1")), { mode: 0o600 })
+
+  const primary = await satelliteRegisteredAssignment(fixture.root, primaryExec)
+  assert.ok(primary !== undefined && primary.template === "executor-v1" && primary.controllerId === controller && primary.context === undefined)
+  const fallback = await satelliteRegisteredAssignment(fixture.root, legacyOnly)
+  assert.ok(fallback !== undefined && fallback.template === "reviewer-v1" && fallback.controllerId === controller)
+})
+
+test("migrateLegacySatelliteCustody moves valid files with nlink 1, cleans legacy and is idempotent", async () => {
+  const controller = randomUUID()
+  const fixture = await prepare("b2-migrate-valid", "http://127.0.0.1:18697", controller)
+  const legacyDir = legacyCustodyDir(fixture.root, controller), dstDir = controllerNativeCustodyDir(fixture.root, controller)
+  await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 })
+  const sessionKey = "b2-migrate-session", credentialKey = "b2-migrate-credential"
+  const sessionRaw = JSON.stringify({ kind: "native-session-v1", sessionID: fixture.sessionId })
+  const credentialRaw = JSON.stringify({ kind: "credential-v1", id: id(0x40) })
+  for (const [name, raw] of [[`session-${sha256Hex(sessionKey)}.json`, sessionRaw],
+    [`credential-${sha256Hex(credentialKey)}.json`, credentialRaw]] as const) {
+    await fs.writeFile(path.join(legacyDir, name), raw, { mode: 0o600 })
+  }
+
+  await migrateLegacySatelliteCustody(fixture.root, controller, [fixture.directory])
+  for (const [name, raw] of [[`session-${sha256Hex(sessionKey)}.json`, sessionRaw],
+    [`credential-${sha256Hex(credentialKey)}.json`, credentialRaw]] as const) {
+    assert.equal(await fs.readFile(path.join(dstDir, name), "utf8"), raw)
+    const stat = await fs.lstat(path.join(dstDir, name))
+    assert.equal(stat.nlink, 1); assert.equal(stat.mode & 0o077, 0)
+    await assert.rejects(fs.lstat(path.join(legacyDir, name)), { code: "ENOENT" })
+  }
+  await assert.rejects(fs.lstat(legacyDir), { code: "ENOENT" }, "emptied legacy native dir removed")
+
+  const dstCustody = new LinuxNativeCustody(dstDir, [fixture.directory])
+  await dstCustody.initialize()
+  const rows = await dstCustody.scan("session")
+  assert.equal(rows.length, 1); assert.equal(rows[0]!.keyDigest, sha256Hex(sessionKey)); assert.equal(rows[0]!.raw, sessionRaw)
+
+  // Repeat on already-migrated/absent legacy directory is a no-op.
+  await migrateLegacySatelliteCustody(fixture.root, controller, [fixture.directory])
+  assert.equal((await dstCustody.scan("session"))[0]!.raw, sessionRaw)
+})
+
+test("migrateLegacySatelliteCustody is no-clobber: identical dst dedupes, different bytes refuse untouched", async () => {
+  const controller = randomUUID()
+  const fixture = await prepare("b2-migrate-noclobber", "http://127.0.0.1:18697", controller)
+  const legacyDir = legacyCustodyDir(fixture.root, controller), dstDir = controllerNativeCustodyDir(fixture.root, controller)
+  await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 })
+  const dstCustody = new LinuxNativeCustody(dstDir, [fixture.directory])
+  await dstCustody.initialize()
+
+  const sameKey = "same-key", sameRaw = JSON.stringify({ value: "identical" })
+  await dstCustody.retain("session", sameKey, sameRaw)
+  const sameLegacy = path.join(legacyDir, `session-${sha256Hex(sameKey)}.json`)
+  await fs.writeFile(sameLegacy, sameRaw, { mode: 0o600 })
+  await migrateLegacySatelliteCustody(fixture.root, controller, [fixture.directory])
+  await assert.rejects(fs.lstat(sameLegacy), { code: "ENOENT" }, "identical legacy duplicate removed")
+  assert.equal(await dstCustody.read("session", sameKey), sameRaw)
+  assert.equal((await fs.lstat(path.join(dstDir, path.basename(sameLegacy)))).nlink, 1)
+
+  const diffKey = "diff-key", dstRaw = JSON.stringify({ value: "dst-original" }), srcRaw = JSON.stringify({ value: "legacy-other" })
+  await dstCustody.retain("session", diffKey, dstRaw)
+  await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 })
+  const diffLegacy = path.join(legacyDir, `session-${sha256Hex(diffKey)}.json`)
+  await fs.writeFile(diffLegacy, srcRaw, { mode: 0o600 })
+  await assert.rejects(migrateLegacySatelliteCustody(fixture.root, controller, [fixture.directory]))
+  assert.equal(await fs.readFile(diffLegacy, "utf8"), srcRaw, "conflicting legacy file left untouched")
+  assert.equal(await fs.readFile(path.join(dstDir, path.basename(diffLegacy)), "utf8"), dstRaw, "existing dst bytes never overwritten")
+  assert.equal((await fs.lstat(path.join(dstDir, path.basename(diffLegacy)))).nlink, 1)
+})
+
+test("migrateLegacySatelliteCustody skips foreign names, dirs, symlinks and unsafe modes; scan stays clean", async () => {
+  const controller = randomUUID()
+  const fixture = await prepare("b2-migrate-foreign", "http://127.0.0.1:18697", controller)
+  const legacyDir = legacyCustodyDir(fixture.root, controller), dstDir = controllerNativeCustodyDir(fixture.root, controller)
+  await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 })
+
+  const okRaw = JSON.stringify({ sessionID: "ses_b2_migrate_ok", ok: true })
+  const okName = `session-${sha256Hex("mig-ok")}.json`
+  await fs.writeFile(path.join(legacyDir, okName), okRaw, { mode: 0o600 })
+  await fs.mkdir(path.join(legacyDir, ".native-write-lock"), { mode: 0o700 })
+  await fs.writeFile(path.join(legacyDir, "foo.txt"), "not a custody record", { mode: 0o600 })
+  await fs.mkdir(path.join(legacyDir, `bar-${"c".repeat(64)}.json`), { mode: 0o700 })
+  const outsideFile = path.join(fixture.directory, "outside-secret.txt")
+  await fs.writeFile(outsideFile, "outside-secret", { mode: 0o600 })
+  const linkName = `session-${sha256Hex("mig-symlink")}.json`
+  await fs.symlink(outsideFile, path.join(legacyDir, linkName))
+  const unsafeName = `credential-${sha256Hex("mig-unsafe")}.json`
+  const unsafeFile = path.join(legacyDir, unsafeName)
+  await fs.writeFile(unsafeFile, "unsafe-mode", { mode: 0o600 })
+  await fs.chmod(unsafeFile, 0o644)
+
+  await migrateLegacySatelliteCustody(fixture.root, controller, [fixture.directory])
+  assert.deepEqual(await fs.readdir(dstDir), [okName], "only the valid custody file reached <CR>/native")
+  assert.equal(await fs.readFile(outsideFile, "utf8"), "outside-secret", "symlink target never unlinked or altered")
+  assert.equal((await fs.lstat(path.join(legacyDir, linkName))).isSymbolicLink(), true, "legacy symlink left untouched")
+  for (const left of ["foo.txt", ".native-write-lock", `bar-${"c".repeat(64)}.json`, unsafeName])
+    assert.ok(await fs.lstat(path.join(legacyDir, left)), "skipped entry stays in legacy: " + left)
+
+  const dstCustody = new LinuxNativeCustody(dstDir, [fixture.directory])
+  await dstCustody.initialize()
+  const scanned = await dstCustody.scan("session")
+  assert.equal(scanned.length, 1); assert.equal(scanned[0]!.raw, okRaw)
+  assert.deepEqual(await dstCustody.scan("credential"), [])
+
+  // A symlink at the legacy native root itself refuses instead of traversing the link.
+  const linkedController = randomUUID(), linkedLegacy = legacyCustodyDir(fixture.root, linkedController)
+  const realTarget = path.join(fixture.directory, "real-target")
+  await fs.mkdir(realTarget, { mode: 0o700 })
+  await fs.writeFile(path.join(realTarget, okName), okRaw, { mode: 0o600 })
+  await fs.mkdir(path.dirname(linkedLegacy), { recursive: true, mode: 0o700 })
+  await fs.symlink(realTarget, linkedLegacy)
+  await assert.rejects(migrateLegacySatelliteCustody(fixture.root, linkedController, [fixture.directory]))
+  assert.equal(await fs.readFile(path.join(realTarget, okName), "utf8"), okRaw)
+})
+
+test("registeredPlannerActivityFor shares one instance per controller and isolates controllers", async () => {
+  const controller = randomUUID(), otherController = randomUUID()
+  const fixture = await prepare("b2-planner-activity", "http://127.0.0.1:18697", controller)
+  const binding = await bindingOf(fixture)
+  const first = await registeredPlannerActivityFor(fixture.root, binding)
+  const again = await registeredPlannerActivityFor(fixture.root, binding)
+  assert.equal(first.store, again.store, "one plannerStore instance per controllerId")
+  assert.equal(first.activity, again.activity, "one NativePlannerActivity instance per controllerId")
+  assert.equal(first.store.root, path.join(fixture.root, "controllers", "controller-" + controller, "planner-state"))
+  assert.deepEqual({ ...first.activity.scope }, { storeId: binding.storeId, projectId: binding.projectId,
+    controllerId: controller, sessionID: binding.sessionId })
+
+  const otherBinding: RegisteredSessionBinding = { ...binding, controllerId: otherController, sessionId: "ses_b2_other_chat" }
+  const other = await registeredPlannerActivityFor(fixture.root, otherBinding)
+  assert.notEqual(other.activity, first.activity)
+  assert.equal(other.store.root, path.join(fixture.root, "controllers", "controller-" + otherController, "planner-state"))
 })

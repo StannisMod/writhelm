@@ -317,10 +317,16 @@ export class NativeRoleContinuation {
       if(!this.closed)return this.set(sessionID,"admission-held")
     }finally{this.busy.delete(sessionID)}
   }
+  async onIdle(event:{sessionID:string;background:readonly {sessionID:string}[]},afterIdle?:(sessionID:string)=>Promise<void>):Promise<void>{
+    await this.idle(event)
+    try{await afterIdle?.(event.sessionID)}catch{this.set(event.sessionID,"admission-held")}
+  }
+  close():void{
+    this.closed=true;this.abort.abort()
+  }
   async register(ctx:Plugin.Context,afterIdle?:(sessionID:string)=>Promise<void>){
     const hook=await ctx.session.hook("experimental.idle",async event=>{
-      await this.idle(event)
-      try{await afterIdle?.(event.sessionID)}catch{this.set(event.sessionID,"admission-held")}
+      await this.onIdle(event,afterIdle)
     })
     return {dispose:async()=>{this.closed=true;this.abort.abort();await hook.dispose()}}
   }

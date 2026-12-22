@@ -11,3 +11,21 @@ export const ClientAdmission=Rpc.define({id:"writhelm-client-admission",methods:
   // Native 2.2.5 disables JSON-Schema patterns. The handler applies the exact bounded ID regex.
   input,output,
 }},events:{}})
+
+const ownerOrderSessionInput={type:"object",additionalProperties:false,required:["sessionID"],
+  properties:{sessionID:{type:"string",maxLength:160}}} as const
+const ownerOrderSelectInput={type:"object",additionalProperties:false,
+  required:["sessionID","proposalId","proposalDigest","expectedDecision"],properties:{
+    sessionID:{type:"string",maxLength:160},proposalId:{type:"string",maxLength:64},
+    proposalDigest:{type:"string",maxLength:64},expectedDecision:{type:"string",maxLength:64}}} as const
+const ownerOrderSelectOutput={type:"object",additionalProperties:false,required:["ok","code"],
+  properties:{ok:{type:"boolean"},code:{type:"string",maxLength:96}}} as const
+const ownerOrderViewOutput={type:"object",additionalProperties:false,required:["ok","code","pageJSON"],
+  properties:{ok:{type:"boolean"},code:{type:"string",maxLength:96},pageJSON:{type:"string"}}} as const
+/** Native owner-order TUI selection surface. The server derives project/store/controller/token from
+ * the authenticated session binding; exact identifier regexes are enforced by handlers. */
+export const OwnerOrderRpc=Rpc.define({id:"writhelm-owner-order-ui",methods:{
+  view:{input:ownerOrderSessionInput,output:ownerOrderViewOutput},
+  select:{input:ownerOrderSelectInput,output:ownerOrderSelectOutput},
+  wake:{input:ownerOrderSessionInput,output:ownerOrderSelectOutput},
+},events:{}})
