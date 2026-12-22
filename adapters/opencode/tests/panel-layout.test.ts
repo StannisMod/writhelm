@@ -249,7 +249,7 @@ test("invalid preparation is an explicit error, never a read-only approval or ow
   f.dispose()
 })
 
-test("rule explanation stays under its exact anchor, distinct from normative wording",async()=>{
+test("per-item explanation stays in packet data and out of the decision panel (owner 2026-12-21)",async()=>{
   const value=JSON.parse(raw),packet=value.data.request.payload.packet
   packet.consequences=[];packet.alternatives=[]
   packet.presentations=[{language:"ru",sourceLanguage:"en",items:packet.items.map((item:any)=>({
@@ -260,9 +260,11 @@ test("rule explanation stays under its exact anchor, distinct from normative wor
     await drain()
     const point=f.root.querySelector("[data-item-id]")!
     assert.equal(point.querySelector("[data-canonical-text]")!.textContent,"Нормативный текст.")
-    assert.ok(point.querySelector("details")!.textContent!.includes("Содержательная причина"))
-    assert.ok(point.querySelector("details")!.textContent!.includes("не формулировка требования"))
+    assert.equal(point.textContent!.includes("Содержательная причина"),false)
+    assert.equal(f.root.textContent!.includes("Пояснение к пункту"),false)
+    assert.equal(f.root.textContent!.includes("Почему предложено это правило"),false)
     assert.ok(f.root.textContent!.includes("Содержательные альтернативы не заявлены."))
+    assert.ok(f.pre("Complete canonical packet, material and original attribution").textContent!.includes("Содержательная причина"))
   }finally{f.dispose()}
 })
 
@@ -462,14 +464,13 @@ test("binding: reactive session and changed-packet link discard selections rathe
   assert.equal(f.calls.filter(c => c.method === "answer").length, 0)
 })
 
-test("qualification copy: closed F001 is not a current hold; native/platform/operational gates and historical L001 remain explicit", async () => {
+test("decision panel carries no qualification prose (owner 2026-12-21): held gates stay documented, not on the approval surface", async () => {
   const f = mount()
   try {
-    await drain(); const text = f.pre("Limits / known gate").textContent!
-    assert.ok(!text.includes("F-001 integration hold remains"))
-    assert.ok(text.includes("Native host qualification") && text.includes("Windows/macOS") && text.includes("K-RUN") && text.includes("M1"))
-    assert.ok(text.includes("L001 historical startup timeout remains unexplained"))
-    assert.ok(text.includes("not proof of semantic sufficiency, truth or comprehension"))
-    assert.ok(text.includes("cooperative, not physical-human proof"))
+    await drain()
+    assert.ok(![...f.root.querySelectorAll("h3")].some(h => h.textContent === "Limits / known gate"))
+    assert.equal(f.root.textContent!.includes("not proof of semantic sufficiency"), false)
+    assert.equal(f.root.textContent!.includes("cooperative, not physical-human proof"), false)
+    assert.equal(f.root.textContent!.includes("L001 historical startup timeout"), false)
   } finally { f.dispose() }
 })

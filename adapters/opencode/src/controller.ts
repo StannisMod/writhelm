@@ -151,7 +151,9 @@ export class Controller {
         const r = await this.read("read_review_bundle", { id: i.requestId, requestDigest: i.requestDigest, packetDigest: i.packetDigest })
         requireThat(epoch === this.epochs.get(caller.window), "STALE_VIEW")
         const bundle = completeBundle(r.raw, i.requestId, i.requestDigest, i.packetDigest, p.projectId)
-        for (const [key, view] of this.views) if (this.now() - view.born >= 300000) this.views.delete(key)
+        // H1-REVIEW-VIEW-EXPIRY-001 (owner 2026-12-21): no age-based view collection. The cache is
+        // bounded structurally — every open first invalidates this window's views, attach clears all,
+        // and distinct known windows are capped below — so a view outlives any reading time.
         requireThat(this.views.size < 8, "BUSY")
         const handle = randomUUID(); this.views.set(handle, { window: caller.window, session: input.session, id: i.requestId, requestDigest: i.requestDigest, packetDigest: i.packetDigest, raw: r.raw, bundle, born: this.now() })
         return reply("OK", { handle, bundleJSON: r.raw, pending: !!p.pending })
@@ -162,7 +164,9 @@ export class Controller {
         if (name === "answer") {
           const i = input as Input<"answer">; const v = this.views.get(i.handle)
           requireThat(v && v.window === caller.window && sameSession(v.session, i.session), "STALE_VIEW")
-          requireThat(this.now() - v.born < 300000, "EXPIRED_VIEW")
+          // H1-REVIEW-VIEW-EXPIRY-001 (owner 2026-12-21): view age is not staleness. The service
+          // re-validates requestDigest/packetDigest at resolve time; the measured incident was an
+          // owner refused with EXPIRED_VIEW after 8m21s of reading a 40-clause contract.
           requireThat(i.choice==="approve"?v.bundle.actionable===true:feedbackAllowed(v.bundle), "INCOMPLETE")
           requireThat(i.choice === "changes-required" ? i.comments.length > 0 : i.comments.length === 0)
           requireThat(new Set(i.comments.map(x => x.itemId)).size === i.comments.length)

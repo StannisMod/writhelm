@@ -118,6 +118,30 @@ test("answer loss retains exact original bytes; wrong window/session/anchor cann
   assert.equal(recovered.ok, true); assert.equal(sent[0], sent[1]); assert.equal((await f.files.read()).pending, null)
   assert.ok(!JSON.stringify([view, failed, recovered]).includes(f.profile.active.token)); await c.close()
 })
+test("review view has no wall-clock expiry: an approval after long reading time is accepted (H1-REVIEW-VIEW-EXPIRY-001)",async()=>{
+  const f=await files();let clock=0
+  const c=new Controller(host,async(url,init)=>{
+    if(String(url).endsWith("/reads"))return new Response(raw)
+    return response(settled(String(init!.body),f.profile,f.profile.active.credentialId))
+  },()=>clock)
+  await c.attach(f.files)
+  try{
+    const view=await c.dispatch("open",open,caller);assert.equal(view.ok,true)
+    clock=24*3600*1000+1 // a full day of careful reading; the measured stand incident was 8m21s over 40 clauses
+    const answered=await c.dispatch("answer",{session,handle:view.handle,choice:"approve",comments:[]},caller)
+    assert.equal(answered.ok,true)
+    assert.ok(!JSON.stringify([view,answered]).includes(f.profile.active.token))
+  }finally{await c.close()}
+})
+test("view cache bound is the known-window cap, not age: a 9th distinct window is refused BUSY",async()=>{
+  const f=await files()
+  const c=new Controller(host,async(url)=>{ if(String(url).endsWith("/reads"))return new Response(raw); throw Error("no command expected") })
+  await c.attach(f.files)
+  try{
+    for(let w=1;w<=8;w++)assert.equal((await c.dispatch("open",open,{...caller,window:w})).ok,true)
+    assert.equal((await c.dispatch("open",open,{...caller,window:9})).code,"BUSY")
+  }finally{await c.close()}
+})
 test("native rejection requires canonical reason and retains it before uncertain delivery",async()=>{
   const f=await files();let sends=0
   const c=new Controller(host,async(url,init)=>{

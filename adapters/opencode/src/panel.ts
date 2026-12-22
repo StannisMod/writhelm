@@ -186,7 +186,8 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
     const details=document.createElement("details"),summary=document.createElement("summary")
     summary.textContent="Технические подробности и исходные данные";details.append(summary);content.append(details)
     paragraph("Complete canonical packet, material and original attribution", r.bundleJSON,details)
-    paragraph("Limits / known gate", "Source coverage is not proof of semantic sufficiency, truth or comprehension. Native host qualification, Windows/macOS, K-RUN abnormal recovery, resource maxima, release and full M1 remain held. L001 historical startup timeout remains unexplained. Native T1 is cooperative, not physical-human proof.",details)
+    // H1-REVIEW-VIEW-EXPIRY-001 (owner 2026-12-21): qualification prose stays out of the decision
+    // panel; held gates remain documented in the repository, not on the owner's approval surface.
     choices.replaceChildren(); const legend = document.createElement("legend"); legend.textContent = "Твоё решение"; choices.append(legend)
     fit(legend)
     const actions=document.createElement("div"),reason=document.createElement("textarea")
@@ -268,11 +269,9 @@ export function nativePanel(session: () => Session, bridge: IpcClient<typeof Rev
         Object.assign(text.style,{whiteSpace:"pre-wrap",overflowWrap:"anywhere",userSelect:"text",marginBottom:"12px"})
         point.append(text)
       }
-      if(translated?.explanation){
-        const explanation=document.createElement("details"),summary=document.createElement("summary")
-        summary.textContent="Пояснение к пункту · не формулировка требования";explanation.append(summary)
-        paragraph("Почему предложено это правило",translated.explanation,explanation,true);point.append(explanation)
-      }
+      // H1-REVIEW-VIEW-EXPIRY-001 (owner 2026-12-21): per-item explanations stay in the packet data
+      // (internal structures), never rendered in the decision panel — the exact source text above is
+      // the decision surface, and the canonical packet dump keeps the authored explanation bytes.
       if(oldRef&&change?.disposition!=="unchanged"){
         const previous=document.createElement("details"),title=document.createElement("summary")
         title.textContent="Предыдущая формулировка пункта";previous.append(title)
