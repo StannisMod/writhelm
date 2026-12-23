@@ -57,6 +57,10 @@ export class LinuxGitWitness {
   }
   private readonly executable:GitExecutable
   constructor(executable:GitExecutable){this.executable=Object.freeze({...executable})}
+  private gitEnv(dates?:Readonly<{time:string}>){
+    return {PATH:"/usr/bin:/bin",LC_ALL:"C",GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",GIT_TERMINAL_PROMPT:"0",GIT_OPTIONAL_LOCKS:"0",
+      ...(dates?{GIT_AUTHOR_DATE:dates.time,GIT_COMMITTER_DATE:dates.time}:{})}
+  }
   private async run(directory:string,args:readonly string[],signal:AbortSignal,dates?:Readonly<{time:string}>):Promise<Buffer>{
     if(process.platform!=="linux"||!path.isAbsolute(this.executable.path)||!/^[0-9a-f]{64}$/.test(this.executable.sha256))nativeUnavailable()
     // sha256 remains well-formed historical deployment metadata. System Git compatibility is not
@@ -68,6 +72,98 @@ export class LinuxGitWitness {
            ...(dates?{GIT_AUTHOR_DATE:dates.time,GIT_COMMITTER_DATE:dates.time}:{})}},
         (error,stdout)=>error?reject(new Error("qualified Git witness unavailable")):resolve(stdout))
     })
+  }
+  /** Dedicated stdin-closing runner for `hash-object --stdin` only: swallows early-close EPIPE on stdin
+   * (exit status decides via execFile callback) and never touches the shared `run()` path. */
+  private async runStdin(directory:string,args:readonly string[],input:string,signal:AbortSignal,dates?:Readonly<{time:string}>):Promise<Buffer>{
+    if(process.platform!=="linux"||!path.isAbsolute(this.executable.path)||!/^[0-9a-f]{64}$/.test(this.executable.sha256))nativeUnavailable()
+    await observeSystemGit(this.executable.path,signal)
+    return new Promise((resolve,reject)=>{
+      const child=execFile(this.executable.path,["-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-C",directory,...args],
+         {encoding:"buffer",maxBuffer:8*1024*1024,timeout:10000,signal,env:this.gitEnv(dates)},
+        (error,stdout)=>error?reject(new Error("qualified Git witness unavailable")):resolve(stdout))
+      child.stdin?.on("error",()=>{/* child exited and closed stdin; execFile callback reports the outcome */})
+      try{child.stdin?.end(input)}catch{/* EPIPE on already-exited child; execFile callback reports the outcome */}
+    })
+  }
+  /** Non-zero git exit codes are observed as values; spawn/timeout/abort failures still reject
+   * (never interpret a timeout or missing binary as "no repository"). Environment is identical to run(). */
+  private async probeGit(directory:string,args:readonly string[],signal:AbortSignal):Promise<{code:number;stdout:string}>{
+    if(process.platform!=="linux"||!path.isAbsolute(this.executable.path)||!/^[0-9a-f]{64}$/.test(this.executable.sha256))nativeUnavailable()
+    await observeSystemGit(this.executable.path,signal)
+    return new Promise((resolve,reject)=>{
+      execFile(this.executable.path,["-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-C",directory,...args],
+        {encoding:"buffer",maxBuffer:8*1024*1024,timeout:10000,signal,env:this.gitEnv()},
+        (error,stdout)=>{
+          if(!error){resolve({code:0,stdout:stdout.toString("utf8")});return}
+          const code=(error as NodeJS.ErrnoException).code
+          if(typeof code!=="number"||signal.aborted){reject(new Error("qualified Git witness unavailable"));return}
+          resolve({code,stdout:stdout.toString("utf8")})
+        })
+    })
+  }
+  /** Explicit code-task project preparation only (never onboarding/import discovery, which must use
+   * read-only observation): if a brand-new, completely empty source directory has no repository at all,
+   * create branch `main` with one empty root commit (zero files staged) and publish HEAD via CAS.
+   * Existing repositories (including unborn or corrupt `.git` entries), subdirectories of an enclosing
+   * repository, and NON-EMPTY non-Git directories (pre-existing user files, I13 source preservation) are
+   * never initialized, repaired or mutated at all — refusal leaves the filesystem untouched. */
+  async initializeSourceForPreparation(source:string,signal:AbortSignal):Promise<"existing"|"initialized">{
+    if(process.platform!=="linux"||signal.aborted||await fs.realpath(source)!==source)nativeUnavailable()
+    const stat=await fs.lstat(source)
+    if(!stat.isDirectory())nativeUnavailable()
+    const hasLocalGit=await fs.lstat(path.join(source,".git")).then(()=>true,error=>{
+      if((error as NodeJS.ErrnoException).code==="ENOENT")return false
+      throw error
+    })
+    const top=await this.probeGit(source,["rev-parse","--show-toplevel"],signal)
+    if(top.code===0){
+      // A git repository already resolves here: accept only an exact top-level match, never repair it.
+      if(top.stdout.trim()!==source)nativeUnavailable()
+      return "existing"
+    }
+    // rev-parse failed. Any local `.git` (dir or gitfile) means an unborn/corrupt repo — never re-init.
+    if(hasLocalGit)nativeUnavailable()
+    // Non-empty non-Git directories hold WITHOUT creating .git or touching any file (I13 source preservation).
+    const entries=await fs.readdir(source)
+    if(entries.length!==0)
+      throw new Error("PROJECT_INPUT_DIRTY: non-Git source directory is not empty; explicit repository/source initialization required, nothing was created, staged or committed")
+    // Refuse if any ancestor carries a `.git` (inside a parent worktree with broken discovery, or a
+    // parent repository subdirectory) — never create a nested repository implicitly.
+    let ancestor=path.dirname(source)
+    for(;;){
+      const entry=await fs.lstat(path.join(ancestor,".git")).then(()=>true,error=>{
+        if((error as NodeJS.ErrnoException).code==="ENOENT")return false
+        throw error
+      })
+      if(entry)nativeUnavailable()
+      const parent=path.dirname(ancestor)
+      if(parent===ancestor)break
+      ancestor=parent
+    }
+    if(signal.aborted)nativeUnavailable()
+    await this.run(source,["init","--template=","--initial-branch=main"],signal)
+    const tree=(await this.runStdin(source,["hash-object","-t","tree","-w","--stdin"],"",signal)).toString("utf8").trim()
+    if(!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(tree))nativeUnavailable()
+    const time=`${Math.floor(Date.now()/1000)} +0000`
+    if(!/^\d{10} \+0000$/.test(time))nativeUnavailable()
+    const commit=(await this.run(source,["-c","user.name=Writhelm setup","-c","user.email=setup@writhelm.invalid",
+      "commit-tree",tree,"-m","Initialize Writhelm project without staging user files"],signal,{time})).toString("utf8").trim()
+    if(!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(commit))nativeUnavailable()
+    try{
+      await this.run(source,["update-ref","HEAD",commit,"0".repeat(commit.length)],signal)
+    }catch(error){
+      // Another initializer may have won the CAS. Accept only a verified committed HEAD; never retry/clobber.
+      const head=await this.probeGit(source,["rev-parse","--verify","HEAD^{commit}"],signal)
+      if(signal.aborted||head.code!==0)throw error
+      return "existing"
+    }
+    const published=(await this.run(source,["rev-parse","--verify","HEAD^{commit}"],signal)).toString("utf8").trim()
+    if(published!==commit)nativeUnavailable()
+    // Structural non-staging proof: the index still contains zero tracked/staged entries.
+    const staged=(await this.run(source,["ls-files","-z"],signal)).length
+    if(staged!==0)nativeUnavailable()
+    return "initialized"
   }
   /** Low-level candidate object construction only. The caller supplies service-selected, observed
    * inputs and must retain original operation identity before dispatch. No acceptance, checkout,

@@ -155,6 +155,11 @@ export class ProjectPreparation {
     if(work.scope!=="controller"||work.projectID!==this.scope.projectId)nativeUnavailable()
     let old=await this.custody.read("prepared-project",this.key(intent))
     if(old===undefined){
+      // Owner decision 2026-12-23 (explicit `prepare_project`, never onboarding/import open):
+      // a brand-new EMPTY project directory without Git initializes its repository by default here,
+      // with one empty root commit and zero files staged; non-empty non-Git and existing repos are
+      // refused/observed without creating `.git`; `discover` and `observeSource` stay read-only.
+      await this.git.initializeSourceForPreparation(this.scope.workRoot,signal)
       const snapshot=await this.git.observeSource(this.scope.workRoot,this.scope.repositoryId,this.id(intent,"source"),signal)
       const payload=await observePreparationProfile(this.native,this.scope)
       const profileRecord={formatVersion:1,family:"profiles",key:{projectId:this.scope.projectId,profileId:this.id(intent,"profile"),revision:0},payload}

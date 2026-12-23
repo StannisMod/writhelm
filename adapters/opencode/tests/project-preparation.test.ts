@@ -664,3 +664,94 @@ test("cycle preparation tools delegate work, knowledge, input and signal from pe
   assert.deepEqual(f.calls.reviewInputs[0],[reviewInput,f.actual,false])
   assert.deepEqual(f.calls.reviewInputs[1],[{planRefJSON:"{}",assemblyId:"a",checkPlanId:"c"},f.actual,true])
 })
+
+async function nonGitFixture(){
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base,"explicit protected Linux test root required")
+  const root=await fs.mkdtemp(path.join(base,"project-preparation-nogit-")),workRoot=path.join(root,"source"),worktreeParent=path.join(root,"areas")
+  await fs.mkdir(workRoot);await fs.mkdir(worktreeParent)
+  const call=promisify(execFile)
+  const env={PATH:"/usr/bin:/bin",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_NOSYSTEM:"1",LC_ALL:"C"}
+  const git=async(...args:string[])=>(await call("/usr/bin/git",["-c","core.hooksPath=/dev/null","-C",workRoot,...args],{env})).stdout.trim()
+  const executable=await fs.realpath("/usr/bin/git")
+  const witness=new LinuxGitWitness({path:executable,sha256:createHash("sha256").update(await fs.readFile(executable)).digest("hex")})
+  const s:PreparationScope={...scope,projectId:randomUUID(),repositoryId:randomUUID(),root:path.join(root,"private"),workRoot,worktreeParent}
+  const custody=new LinuxNativeCustody(path.join(s.root,"native"),[workRoot,worktreeParent])
+  await custody.initialize()
+  const selectedNative=native()
+  selectedNative.session.get=async()=>({id:s.sessionID,location:{directory:s.workRoot},model:selected})
+  const sentCommands:string[]=[]
+  const work={scope:"controller" as const,projectID:s.projectId,send:async(route:string,raw:string)=>{
+    if(route==="reads")return '{"kind":"read"}'
+    sentCommands.push(raw)
+    return '{"kind":"settled","outcome":{"kind":"success"}}'
+  }}
+  const prep=new ProjectPreparation(s,custody,witness,selectedNative)
+  return {s,custody,witness,git,prep,work,sentCommands,root}
+}
+const existsLstat=async(p:string)=>{try{await fs.lstat(p);return true}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return false;throw error}}
+
+test("prepare_project initializes an absent repository by default with an empty commit and stays idempotent",async()=>{
+  const {s,witness,git,prep,work,sentCommands}=await nonGitFixture(),signal=new AbortController().signal
+  // Pure observation (onboarding/import discovery path) never creates .git and still refuses non-Git.
+  await assert.rejects(()=>witness.observeSource(s.workRoot,s.repositoryId,randomUUID(),signal))
+  assert.equal(await existsLstat(path.join(s.workRoot,".git")),false,"read-only observeSource never initializes Git")
+
+  const result=await prep.prepare("auto-git-empty-project",work,signal)
+  assert.equal(result.kind,"project-prepared")
+  assert.equal(result.launchAuthorized,false)
+  assert.ok(sentCommands.length>=1,"prepare_project continued into canonical profile creation after init")
+  assert.equal(await git("rev-parse","--show-toplevel"),s.workRoot)
+  assert.equal(await git("symbolic-ref","--short","HEAD"),"main")
+  assert.equal(await git("rev-list","--count","HEAD"),"1")
+  assert.equal(await git("ls-tree","--name-only","HEAD"),"","root commit is empty")
+  assert.equal(await git("diff","--cached","--name-only"),"","nothing staged")
+  assert.equal(await git("status","--porcelain"),"","clean porcelain after empty init")
+  assert.equal(await git("log","-1","--format=%s"),"Initialize Writhelm project without staging user files")
+  const head=await git("rev-parse","HEAD")
+
+  // Same-intent retry reuses the retained snapshot and never creates a second commit.
+  const again=await prep.prepare("auto-git-empty-project",work,signal)
+  assert.equal(again.kind,"project-prepared")
+  assert.equal(again.snapshot.commit.hex,head)
+  assert.equal(await git("rev-list","--count","HEAD"),"1","idempotent retry creates no second commit")
+  assert.equal(await witness.initializeSourceForPreparation(s.workRoot,signal),"existing")
+  assert.equal(await git("rev-parse","HEAD"),head)
+})
+
+test("prepare_project auto-init never stages user files and never repairs corrupt .git or nests inside a repo",async()=>{
+  const signal=new AbortController().signal
+  // A. Non-empty non-Git directory (I13 user files present): refuses with ZERO filesystem writes (no .git at all).
+  const a=await nonGitFixture()
+  await fs.mkdir(path.join(a.s.workRoot,"notes"))
+  await fs.writeFile(path.join(a.s.workRoot,"notes","owner.txt"),"precious owner bytes\n")
+  await fs.writeFile(path.join(a.s.workRoot,"unrelated.txt"),"unrelated\n")
+  await assert.rejects(()=>a.prep.prepare("auto-git-with-user-file",a.work,signal),/PROJECT_INPUT_DIRTY/)
+  assert.equal(await existsLstat(path.join(a.s.workRoot,".git")),false,"non-empty non-Git refusal creates NO .git (I13 preserved)")
+  assert.equal(a.sentCommands.length,0,"non-empty non-Git refusal sends zero service commands")
+  assert.equal(await fs.readFile(path.join(a.s.workRoot,"notes","owner.txt"),"utf8"),"precious owner bytes\n")
+  assert.equal(await fs.readFile(path.join(a.s.workRoot,"unrelated.txt"),"utf8"),"unrelated\n")
+  await assert.rejects(()=>a.prep.prepare("auto-git-with-user-file",a.work,signal),/PROJECT_INPUT_DIRTY/)
+  assert.equal(await existsLstat(path.join(a.s.workRoot,".git")),false,"retry also creates no .git")
+
+  // C. Subdirectory of an existing git repository: never create a nested .git.
+  const gitParent=await fixture()
+  const nested=path.join(gitParent.s.workRoot,"nested-project")
+  await fs.mkdir(nested)
+  await assert.rejects(()=>gitParent.witness.initializeSourceForPreparation(nested,signal))
+  assert.equal(await existsLstat(path.join(nested,".git")),false,"no nested .git created inside enclosing repo")
+
+  // B1. Corrupt/unborn .git directory is never re-initialized and never sends service commands.
+  const b=await nonGitFixture()
+  await fs.mkdir(path.join(b.s.workRoot,".git"))
+  await assert.rejects(()=>b.prep.prepare("auto-git-corrupt-dir",b.work,signal))
+  assert.equal(b.sentCommands.length,0,"corrupt .git refuses before any service command")
+  assert.equal(await existsLstat(path.join(b.s.workRoot,".git","HEAD")),false,"git init was not run over existing .git")
+
+  // B2. Corrupt .git gitfile is never re-initialized or overwritten.
+  const c=await nonGitFixture()
+  const gitfile=path.join(c.s.workRoot,".git")
+  await fs.writeFile(gitfile,"gitdir: /nonexistent/path\n")
+  await assert.rejects(()=>c.prep.prepare("auto-git-corrupt-file",c.work,signal))
+  assert.equal(c.sentCommands.length,0)
+  assert.equal(await fs.readFile(gitfile,"utf8"),"gitdir: /nonexistent/path\n","corrupt .git gitfile bytes untouched")
+})
