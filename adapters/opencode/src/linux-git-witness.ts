@@ -4,12 +4,39 @@ import path from "node:path"
 import { createHash } from "node:crypto"
 import { execFile } from "node:child_process"
 import { nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
-import {observeSystemGit} from "./linux-system-git.js"
+import {observeSystemGit,GitCompatibilityError} from "./linux-system-git.js"
 
 export type GitObject = Readonly<{algorithm:"sha1"|"sha256";hex:string}>
 export type GitSnapshot = Readonly<{repositoryId:string;commit:GitObject;tree:GitObject;dirtyContentDigest:null;retainedLocatorId:string}>
 /** sha256 is legacy historical metadata, not an executable compatibility/authorization pin. */
 export type GitExecutable = Readonly<{path:string;sha256:string}>
+/** Resolve the deployment's git executable inside THIS process's mount namespace for satellite
+ * worker contexts. `sha256` stays historical metadata (`LinuxGitWitness` never pins binary digest);
+ * every candidate must pass `observeSystemGit` capability, file-mode and before/after stamp checks.
+ * Returns `pinned` unchanged whenever its path is present and capable (host/governed/non-sandbox
+ * behavior identical). Only when the pinned path is not usable AND this process runs inside a
+ * Flatpak sandbox (`/.flatpak-info` present, where host `/usr/bin` is hidden by the runtime's `/usr`)
+ * is the sandbox runtime's `/app/bin/git` admitted on the same capability qualification. Outside
+ * Flatpak a missing/unqualified pinned binary refuses explicitly — never silent PATH hunting. */
+export async function resolveSatelliteGitExecutable(pinned:GitExecutable,signal:AbortSignal):Promise<GitExecutable>{
+  if(process.platform!=="linux"||!path.isAbsolute(pinned.path)||!/^[0-9a-f]{64}$/.test(pinned.sha256))nativeUnavailable()
+  try{
+    await observeSystemGit(pinned.path,signal)
+    return Object.freeze({path:pinned.path,sha256:pinned.sha256})
+  }catch(error){
+    if(signal.aborted||!(error instanceof GitCompatibilityError))throw error
+  }
+  const flatpakSandbox=await fs.access("/.flatpak-info").then(()=>true,()=>false)
+  if(flatpakSandbox&&pinned.path!=="/app/bin/git"){
+    try{
+      await observeSystemGit("/app/bin/git",signal)
+      return Object.freeze({path:"/app/bin/git",sha256:pinned.sha256})
+    }catch(error){
+      if(signal.aborted)throw error
+    }
+  }
+  throw new GitCompatibilityError("GIT_UNAVAILABLE")
+}
 export type GitDiffObservation = Readonly<{base:GitSnapshot;result:GitSnapshot;sha256:string;byteLength:number;bytes:Buffer}>
 export type CandidateMergeInput = Readonly<{base:GitSnapshot;result:GitSnapshot}>
 

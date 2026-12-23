@@ -12,7 +12,7 @@ import { Service } from "@opencode/client/service"
 import { isLosslessNumber } from "lossless-json"
 import { ConnectedNativeAdapter } from "./connected-native.js"
 import { LinuxWorkRequestCustody, type NativeWorkCredentialResolver, type WorkRequestCustody } from "./connected-tools.js"
-import { LinuxGitWitness } from "./linux-git-witness.js"
+import { LinuxGitWitness, resolveSatelliteGitExecutable } from "./linux-git-witness.js"
 import { createNativeCredentialRegistry } from "./native-host-identity.js"
 import { NativeCredentialRegistry } from "./native-credentials.js"
 import { ProtectedNativeBridge } from "./native-bridge.js"
@@ -572,7 +572,7 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
     if (!isLosslessNumber(p.formatVersion) || p.formatVersion.value !== "1" || typeof p.repositoryId !== "string" || !uuidPattern.test(p.repositoryId) ||
       typeof p.worktreeParent !== "string" || !path.isAbsolute(p.worktreeParent) || typeof git.path !== "string" || typeof git.sha256 !== "string" ||
       [agents["executor-v1"], agents["reviewer-v1"]].some(s => typeof s !== "string" || !s.length)) nativeUnavailable()
-    const witness = new LinuxGitWitness({ path: git.path, sha256: git.sha256 })
+    const witness = new LinuxGitWitness(await resolveSatelliteGitExecutable({ path: git.path, sha256: git.sha256 }, AbortSignal.timeout(15000)))
     await custody.requireOutside(p.worktreeParent)
     await requests.requireOutside(p.worktreeParent)
     const preparationScope: PreparationScope = { storeId: binding.storeId, projectId: binding.projectId,

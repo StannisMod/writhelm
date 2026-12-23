@@ -10,7 +10,8 @@ import {ProjectPreparation,observePreparationProfile,projectTaskSchema,preparati
 import {exactJSON} from "../src/strict-json.js"
 import {prepareProjectChecks} from "../src/project-check-preparation.js"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
-import {LinuxGitWitness} from "../src/linux-git-witness.js"
+import {LinuxGitWitness,resolveSatelliteGitExecutable} from "../src/linux-git-witness.js"
+import {GitCompatibilityError} from "../src/linux-system-git.js"
 import {validateModelContract} from "../src/model-contracts.js"
 import {verificationProfile} from "../src/contract-verification.js"
 import {provisionAutomaticPrimary,provisionProjectPreparationPolicy} from "../src/primary-bootstrap.js"
@@ -754,4 +755,22 @@ test("prepare_project auto-init never stages user files and never repairs corrup
   await assert.rejects(()=>c.prep.prepare("auto-git-corrupt-file",c.work,signal))
   assert.equal(c.sentCommands.length,0)
   assert.equal(await fs.readFile(gitfile,"utf8"),"gitdir: /nonexistent/path\n","corrupt .git gitfile bytes untouched")
+})
+
+test("resolveSatelliteGitExecutable keeps a capable pinned git path and refuses missing pins outside Flatpak",async t=>{
+  if(process.platform!=="linux")return t.skip("Linux git adapter")
+  const signal=AbortSignal.timeout(15000)
+  const gitPath=await fs.realpath("/usr/bin/git"),sha256=createHash("sha256").update(await fs.readFile(gitPath)).digest("hex")
+  const pinned={path:gitPath,sha256}
+  assert.deepEqual(await resolveSatelliteGitExecutable(pinned,signal),pinned,"capable pinned git path is returned unchanged")
+
+  // On a non-Flatpak host a missing pinned path must refuse explicitly with GIT_UNAVAILABLE,
+  // never silently switching to /app/bin/git or scanning PATH.
+  assert.equal(await fs.stat("/.flatpak-info").then(()=>true,()=>false),false,"test host is not a Flatpak sandbox")
+  await assert.rejects(()=>resolveSatelliteGitExecutable({path:"/nonexistent-writhelm-git-"+randomUUID(),sha256},signal),
+    (e:unknown)=>e instanceof GitCompatibilityError&&e.code==="GIT_UNAVAILABLE")
+
+  // Malformed pin metadata refuses closed rather than probing arbitrary executables.
+  await assert.rejects(()=>resolveSatelliteGitExecutable({path:gitPath,sha256:"not-a-sha"},signal))
+  await assert.rejects(()=>resolveSatelliteGitExecutable({path:"relative/git",sha256},signal))
 })
