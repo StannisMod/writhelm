@@ -571,7 +571,15 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
               const v = await loadFreshOrderView(r.b, r.context, signal)
               if ("code" in v) return { ok: false, code: v.code, pageJSON: "" }
               return { ok: true, code: "OK", pageJSON: v.pageJSON }
-            } catch { return { ok: false, code: "UNAVAILABLE", pageJSON: "" } }
+            } catch (error) {
+              try {
+                // Bounded module line:col frames only — never paths, messages or tokens.
+                const frames = String((error as { stack?: unknown })?.stack ?? "").split("\n")
+                  .map(l => l.match(/\/build\/src\/([a-z0-9-]+\.js:\d+:\d+)/)?.[1] ?? "").filter(Boolean).slice(0, 8)
+                if (frames.length) process.stderr.write("Writhelm owner-order view held at: " + frames.join(" ") + "\n")
+              } catch { /* diagnostics never mask a refusal */ }
+              return { ok: false, code: "UNAVAILABLE", pageJSON: "" }
+            }
           },
           select: async (input) => {
             const obj = closedRpcInput(input, "expectedDecision,proposalDigest,proposalId,sessionID")
