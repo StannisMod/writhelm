@@ -16,7 +16,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { registerRegisteredSessionsRuntime } from "../src/registered-runtime.js"
 import { registeredSessionDirectory } from "../src/registered-sessions.js"
-import { registeredPlanningResolver } from "../src/registered-planning.js"
+import { registeredPlanningResolver, registerRegisteredPlanningTools } from "../src/registered-planning.js"
 import { LinuxWorkRequestCustody } from "../src/connected-tools.js"
 import { primaryInstructions, primaryTools } from "../src/native-primary.js"
 import { registerTuiOwnerOrder } from "../src/primary-tui.js"
@@ -707,4 +707,82 @@ test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.con
     if (previousRoot === undefined) delete process.env.WRITHELM_PRIMARY_ROOT
     else process.env.WRITHELM_PRIMARY_ROOT = previousRoot
   }
+})
+
+test("deferred ctx.tool.transform callbacks still yield complete addedTools, 26 tools and primaryInstructions", async () => {
+  const fixture = await prepare("planning-deferred-transform", "http://127.0.0.1:18683")
+  const double = await harness("planning-serve-deferred")
+  double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+  const queued: Array<(editor: unknown) => void> = []
+  let reloadCount = 0
+  const origCtx = double.ctx as unknown as Record<string, unknown>
+  const origTool = origCtx.tool as Record<string, unknown>
+  ;(double.ctx as unknown as { tool: unknown }).tool = {
+    ...origTool,
+    transform: async (callback: (editor: unknown) => void) => {
+      // Real OpenCode 2.4.2 deferred callbacks: transform() returns before editor callback runs.
+      queued.push(callback)
+      return { dispose: async () => { } }
+    },
+    reload: async () => { reloadCount++ },
+  }
+  const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
+  try {
+    assert.ok(reloadCount > 0)
+    assert.equal(double.tools.size, 0, "transform callbacks have not been invoked by host yet")
+    // Instruction completeness must already be decided from exact prebuilt addedTools, not deferred pushes.
+    assert.ok(queued.length >= 3)
+    for (const cb of queued.splice(0)) cb({ add: (tool: { name: string; input: unknown }) => { double.tools.set(tool.name, tool as never) } })
+    assert.equal(double.tools.size, 26, "all 26 tools materialize once deferred callbacks run")
+    const registered = event(fixture.sessionId, [...double.tools.keys(), "read", "glob", "grep", "question", "bash"])
+    for (const hook of double.contextHooks) await hook(registered)
+    assert.equal(registered.system.at(-1)!.text, primaryInstructions + "\nCanonical projectId: " + fixture.projectId,
+      "primaryInstructions delivered with full 26-tool surface despite deferred transform callbacks")
+    for (const name of [...double.tools.keys()]) assert.ok(name in registered.tools, name + " visible to planner")
+  } finally { await runtime.dispose() }
+})
+
+test("registerRegisteredPlanningTools disposes transform handle on reload failure and never reports phantom/empty mismatch", async () => {
+  const fixture = await prepare("planning-reload-failure", "http://127.0.0.1:18684")
+  const tmpRequests = new LinuxWorkRequestCustody(path.join(fixture.root, "test-planning-requests"), [fixture.directory])
+  const refCustody = new LinuxNativeCustody(path.join(fixture.root, "test-planning-refs"), [fixture.directory])
+  const reads = new (await import("../src/model-read.js")).ModelReads(refCustody)
+  await reads.initialize()
+
+  // Case 1: deferred transform + reload failure -> handle disposed and addedTools is honestly [].
+  let disposed = 0, reloadCalls = 0
+  let capturedCallback: ((editor: unknown) => void) | undefined
+  const failingCtx = {
+    tool: {
+      transform: async (cb: (editor: unknown) => void) => { capturedCallback = cb; return { dispose: async () => { disposed++ } } },
+      reload: async () => { reloadCalls++; throw new Error("simulated reload failure") },
+    },
+  } as unknown as Plugin.Context
+  const failed = await registerRegisteredPlanningTools(failingCtx, fixture.root, fixture.directory, tmpRequests, reads, async () => undefined)
+  assert.deepEqual(failed.addedTools, [])
+  assert.equal(disposed, 1, "transform handle disposed when reload fails after transform succeeded")
+  assert.equal(reloadCalls, 2, "reload retried once after disposal")
+  const callsBefore = disposed
+  await failed.dispose()
+  assert.equal(disposed, callsBefore, "returned failed handle dispose is a no-op (already disposed)")
+  assert.ok(capturedCallback, "transform callback was captured")
+
+  // Case 2: happy path with deferred transform -> addedTools already has all 5 names before editor callback runs.
+  const addedByEditor: string[] = []
+  const deferredCtx = {
+    tool: {
+      transform: async () => ({ dispose: async () => { } }),
+      reload: async () => { },
+    },
+  } as unknown as Plugin.Context
+  const okRes = await registerRegisteredPlanningTools(deferredCtx, fixture.root, fixture.directory, tmpRequests, reads, async () => undefined)
+  assert.ok(capturedCallback)
+  assert.equal(okRes.addedTools.length, 5)
+  assert.ok(okRes.addedTools.includes("writhelm_open_approval") && okRes.addedTools.includes("writhelm_schema"))
+  // editor callback adds exactly those names
+  capturedCallback!({ add: (tool: { name: string }) => { addedByEditor.push(tool.name) } })
+  assert.deepEqual([...addedByEditor].sort(), [...okRes.addedTools].sort())
+  assert.equal(addedByEditor.length, 5)
+  assert.ok(okRes.addedTools.every(n => addedByEditor.includes(n)), "addedTools computed synchronously matches what editor receives")
+  await okRes.dispose()
 })

@@ -197,7 +197,6 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
   requests: WorkRequestCustody, reads: ModelReads | undefined,
   plannerActivityFor?: (actual: ToolContext) => Promise<Pick<NativePlannerActivity, "before" | "after"> | undefined>):
   Promise<{ dispose(): Promise<void>; addedTools: readonly string[] }> {
-  const addedTools: string[] = []
   try {
     if (typeof root !== "string" || !path.isAbsolute(root) || reads === undefined) throw new Error("planning lane dependencies unavailable")
     // The schema source is the installation's own selection, never an invented bundle and
@@ -225,8 +224,16 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
     } catch { approvalDelivery = undefined }
     const resolver = registeredPlanningResolver(root, requests)
     const modelKnowledge = new ModelKnowledge(reads)
-    const registration = await ctx.tool.transform(editor => {
-      const add = (tool: Parameters<typeof editor.add>[0]) => { editor.add(tool); addedTools.push(tool.name) }
+    // OpenCode's ctx.tool.transform may defer invoking its editor callback until after this
+    // function returns (measured on satellite OpenCode 2.4.2: tools became live in event.tools
+    // while addedTools stayed [] and instructionSurfaceComplete wrongly withheld instructions).
+    // Build descriptors and names synchronously BEFORE transform so addedTools is exact under
+    // both synchronous and deferred transform execution, then hand the prebuilt list to the editor.
+    type ToolEditor = Parameters<Parameters<typeof ctx.tool.transform>[0]>[0]
+    type ToolDef = Parameters<ToolEditor["add"]>[0]
+    const buildDescriptors = (): ToolDef[] => {
+      const list: ToolDef[] = []
+      const add = (tool: ToolDef) => { list.push(tool) }
       add({ name: "writhelm_knowledge_read",
         description: "Typed current-authorized knowledge read with FLAT parameters: operation plus its named parameters (cursor, pageSize, pendingOnly, documentId, revisionId, clauseId, id, exact digests), or an exact wr1_ reference. Never nest or JSON-encode parameters; the adapter composes the exact subject and injects project/version. Readable output by default; no manual hashes or latest fallback. Operation help uses writhelm_schema(name='knowledge-read1').",
         input: typedKnowledgeReadInput,
@@ -292,9 +299,24 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
             throw new Error("Writhelm schema help held: this chat is not the registered planning controller for this project. No help was returned.")
           return { content: modelContractHelp(schemas, input) }
         }, options: { codemode: false } })
-    })
-    await ctx.tool.reload()
-    return { async dispose() { await registration.dispose() }, addedTools }
+      return list
+    }
+    const descriptors = buildDescriptors()
+    const addedTools = descriptors.map(tool => tool.name)
+    let registration: Awaited<ReturnType<typeof ctx.tool.transform>> | undefined
+    try {
+      registration = await ctx.tool.transform(editor => {
+        for (const tool of descriptors) editor.add(tool)
+      })
+      await ctx.tool.reload()
+    } catch (error) {
+      if (registration) {
+        try { await registration.dispose() } catch { /* best-effort disposal before honest empty report */ }
+        try { await ctx.tool.reload() } catch { /* best-effort registry restore after disposal */ }
+      }
+      throw error
+    }
+    return { async dispose() { if (registration) await registration.dispose() }, addedTools }
   } catch {
     process.stderr.write("Writhelm registered-session planning tools unavailable on this serve\n")
     return { async dispose() { /* nothing was registered */ }, addedTools: [] }
