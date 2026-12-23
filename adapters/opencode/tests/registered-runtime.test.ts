@@ -15,7 +15,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { Effect } from "effect"
 import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
-import { registerRegisteredSessionsRuntime, registerSatelliteRegisteredRuntime } from "../src/registered-runtime.js"
+import { registerRegisteredSessionsRuntime, registerSatelliteRegisteredRuntime, inlineModelInputSchema } from "../src/registered-runtime.js"
 import { registeredSessionBinding, registeredSessionDirectory, type RegisteredSessionBinding } from "../src/registered-sessions.js"
 import { primaryInstructions, primaryTools } from "../src/native-primary.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
@@ -962,4 +962,73 @@ test("OwnerOrderRpc and experimental.idle isolate two planner chats of one proje
     assert.equal(fakeA.counters.rolesClose, 0)
     assert.equal(fakeB.counters.rolesClose, 0)
   } finally { server.close() }
+})
+
+test("inlineModelInputSchema expands local acyclic $ref DAGs losslessly and refuses cycles/non-local refs", async () => {
+  const { Ajv } = await import("ajv")
+  const ajv = new Ajv({ strict: false })
+  const source = {
+    type: "object", additionalProperties: false, required: ["items", "$defs"],
+    properties: {
+      items: { type: "array", items: { $ref: "#/$defs/entry" } },
+      "$defs": { type: "string", minLength: 1 },
+      refNamedProp: { $ref: "#/$defs/entry" },
+      nested: { $ref: "#/$defs/uuid" },
+    },
+    $defs: {
+      uuid: { type: "string", pattern: "^[0-9a-f-]{36}$" },
+      entry: {
+        type: "object", additionalProperties: false, required: ["id", "kind"],
+        properties: {
+          id: { $ref: "#/$defs/uuid" },
+          kind: { oneOf: [{ const: "a" }, { const: "b" }] },
+          extra: { anyOf: [{ type: "null" }, { type: "string" }] },
+        },
+      },
+    },
+  }
+  // Property names are data: literal "$defs"/"$ref" keys inside `properties` are preserved, and JSON
+  // pointer escapes (~1 for '/', ~0 for '~') resolve from the original root document.
+  const propNames = {
+    type: "object",
+    properties: {
+      "$defs": { type: "string", minLength: 1 },
+      "$ref": { $ref: "#/$defs/str" },
+      slash: { $ref: "#/$defs/a~1b" },
+    },
+    $defs: { str: { type: "string", minLength: 2 }, "a/b": { type: "integer" } },
+  }
+  const beforeProps = JSON.stringify(propNames)
+  const inlProps = inlineModelInputSchema(propNames) as Record<string, any>
+  assert.equal(JSON.stringify(propNames), beforeProps, "input schema is never mutated")
+  assert.deepEqual(inlProps.properties.$defs, { type: "string", minLength: 1 })
+  assert.deepEqual(inlProps.properties.$ref, { type: "string", minLength: 2 })
+  assert.deepEqual(inlProps.properties.slash, { type: "integer" })
+  assert.equal(inlProps.$defs, undefined, "root $defs container removed")
+  // $ref with sibling keywords uses allOf composition and validates equivalently under draft2020
+  const siblingSrc = { $defs: { s: { type: "string", minLength: 2 } }, type: "object", properties: { a: { $ref: "#/$defs/s", maxLength: 4 } } }
+  const siblingOut = inlineModelInputSchema(siblingSrc) as Record<string, any>
+  assert.deepEqual(siblingOut.properties.a, { allOf: [{ type: "string", minLength: 2 }], maxLength: 4 })
+
+  // Full Ajv behavioral equivalence over edge values on the DAG schema (without $ref siblings)
+  const ajvOrig = ajv.compile(source)
+  const ajvInl = ajv.compile(inlineModelInputSchema(source))
+  const corpus: unknown[] = [
+    { items: [], $defs: "x", nested: "ab" },
+    { items: [{ id: "01234567-89ab-cdef-0123-456789abcdef", kind: "a" }], $defs: "x" },
+    { items: [{ id: "bad", kind: "a" }], $defs: "x" },
+    { items: [{ id: "01234567-89ab-cdef-0123-456789abcdef", kind: "c" }], $defs: "x" },
+    { items: [{ id: "01234567-89ab-cdef-0123-456789abcdef", kind: "b", extra: null }], $defs: "x" },
+    { items: [{ id: "01234567-89ab-cdef-0123-456789abcdef", kind: "b", extra: 7 }], $defs: "x" },
+    { items: [], $defs: "" },
+    { items: [], $defs: "x", extraUnknown: true },
+    null, "not-an-object", [],
+  ]
+  for (const value of corpus) assert.equal(ajvInl(value), ajvOrig(value), "equivalent validation for " + JSON.stringify(value))
+
+  assert.throws(() => inlineModelInputSchema({ $ref: "#/$defs/a", $defs: { a: { $ref: "#/$defs/b" }, b: { $ref: "#/$defs/a" } } }), /\$ref cycle/)
+  assert.throws(() => inlineModelInputSchema({ $ref: "#/$defs/a", $defs: { a: { $ref: "#/$defs/a" } } }), /\$ref cycle/)
+  assert.throws(() => inlineModelInputSchema({ $ref: "https://example.com/s.json" }), /local JSON pointer/)
+  assert.throws(() => inlineModelInputSchema({ $ref: "#/$defs/missing" }), /cannot be resolved/)
+  for (const bad of [null, undefined, [], "string", 42]) assert.throws(() => inlineModelInputSchema(bad), /must be an object/)
 })

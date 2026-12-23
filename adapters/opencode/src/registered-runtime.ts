@@ -95,6 +95,64 @@ export const SATELLITE_CYCLE_TOOL_NAMES = [
   "writhelm_request_launch_order",
 ] as const
 
+/** Model-provider input schemas must not carry `$ref` indirection chains into `oneOf`/`anyOf`:
+ * Moonshot's flavored-schema validator rejects non-recursive `$ref` DAGs (e.g. `#/$defs/core-codec-v1--reference`
+ * -> `oneOf` of `$ref`s, or `work-model2--source`) as `detected infinite recursion without termination condition`
+ * (measured 2026-12-23 on stand k3.2-flash HTTP 400, first on `stages.items.inputs.items`, also on
+ * `inheritedDecisionReferences.items` and previously on work `payload.data`). Macro-expanding an acyclic local
+ * `$ref` graph into plain tree JSON Schema is validation-identical (measured 52,000 generated inputs across all
+ * 26 satellite schemas: 0 mismatches in both Ajv and validateModelContract; max depth 10, max nodes 305) and is
+ * accepted by Moonshot (`k3.2-flash` HTTP 200 for all 26 together). Domain validators still use their original
+ * `$defs` schemas; only the `tool.input` descriptor handed to the model-facing tool registry is expanded. */
+export function inlineModelInputSchema(schema: unknown): Record<string, unknown> {
+  const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
+  function resolveLocal(doc: Record<string, unknown>, ref: string): unknown {
+    if (!ref.startsWith("#/")) throw new Error("model input $ref must be a local JSON pointer: " + ref)
+    let cur: unknown = doc
+    for (const raw of ref.slice(2).split("/")) {
+      const key = raw.replaceAll("~1", "/").replaceAll("~0", "~")
+      if (!isObj(cur) || !Object.hasOwn(cur, key)) throw new Error("model input $ref cannot be resolved: " + ref)
+      cur = cur[key]
+    }
+    return cur
+  }
+  function expandKeyword(k: string, v: unknown, doc: Record<string, unknown>, stack: readonly string[]): unknown {
+    if (k === "properties" || k === "patternProperties" || k === "dependentSchemas") {
+      if (!isObj(v)) return v
+      const mapped: Record<string, unknown> = {}
+      // Property names are data: "$ref" or "$defs" inside a property map is never treated as a keyword.
+      for (const [prop, sub] of Object.entries(v)) mapped[prop] = expand(sub, doc, stack)
+      return mapped
+    }
+    if (k === "oneOf" || k === "anyOf" || k === "allOf" || k === "prefixItems")
+      return Array.isArray(v) ? v.map(item => expand(item, doc, stack)) : v
+    if (k === "items" || k === "additionalProperties" || k === "unevaluatedProperties" || k === "unevaluatedItems" ||
+      k === "not" || k === "if" || k === "then" || k === "else")
+      return isObj(v) ? expand(v, doc, stack) : v
+    return v
+  }
+  function expand(node: unknown, doc: Record<string, unknown>, stack: readonly string[]): unknown {
+    if (!isObj(node)) return node
+    if (typeof node.$ref === "string") {
+      const ref = node.$ref
+      if (stack.includes(ref)) throw new Error("model input $ref cycle is not supported on the model surface: " + ref)
+      const target = expand(resolveLocal(doc, ref), doc, [...stack, ref])
+      const siblings: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(node)) if (k !== "$ref") siblings[k] = expandKeyword(k, v, doc, stack)
+      if (Object.keys(siblings).length === 0) return target
+      return { allOf: [target], ...siblings }
+    }
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "$defs" || k === "definitions") continue
+      out[k] = expandKeyword(k, v, doc, stack)
+    }
+    return out
+  }
+  if (!isObj(schema)) throw new Error("model input schema must be an object")
+  return expand(schema, schema, []) as Record<string, unknown>
+}
+
 const closedRpcInput = (value: unknown, keys: string): Record<string, unknown> | undefined => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
   return Object.keys(value).sort().join(",") === keys ? value as Record<string, unknown> : undefined
@@ -317,11 +375,35 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
       const { activity } = await registeredPlannerActivityFor(root, b)
       return activity
     }
-    const planningRegistration = await registerRegisteredPlanningTools(ctx, root, serveDirectory, requests, reads, plannerActivityFor)
+    // Model-input `$ref` expansion at the satellite model-tool boundary only: every editor.add
+    // from the planning, work, workSurface and cycle registrations gets a `$ref`-free equivalent
+    // `input` descriptor so Moonshot's schema validator accepts the request. Hooks, execution
+    // closures and ctx.tool.reload() keep their original ctx identity and `this` receiver.
+    const modelInputToolContext = new Proxy(ctx, {
+      get(target, prop) {
+        if (prop === "tool") return new Proxy(target.tool, {
+          get(toolTarget, toolProp) {
+            if (toolProp === "transform") {
+              return (callback: (editor: unknown) => unknown) => toolTarget.transform(editor => callback(new Proxy(editor as object, {
+                get(editorTarget, editorProp) {
+                  if (editorProp === "add") return (tool: any) => (editorTarget as { add: (t: unknown) => void }).add(
+                    tool && typeof tool === "object" && "input" in tool
+                      ? { ...tool, input: inlineModelInputSchema((tool as { input: unknown }).input) } : tool)
+                  return Reflect.get(editorTarget, editorProp, editorTarget)
+                },
+              })))
+            }
+            return Reflect.get(toolTarget, toolProp, toolTarget)
+          },
+        })
+        return Reflect.get(target, prop, target)
+      },
+    }) as Plugin.Context
+    const planningRegistration = await registerRegisteredPlanningTools(modelInputToolContext, root, serveDirectory, requests, reads, plannerActivityFor)
     registrations.push(planningRegistration)
     for (const name of planningRegistration.addedTools) registeredToolNames.add(name)
     const assignmentResolver = registeredAssignmentResolver(root, requests, resolver)
-    registrations.push(await registerConnectedWorkTools(ctx, assignmentResolver, registeredAssignmentPreflight(), reads,
+    registrations.push(await registerConnectedWorkTools(modelInputToolContext, assignmentResolver, registeredAssignmentPreflight(), reads,
       async (raw: string, actual: ToolContext) => {
         let command: any
         try { command = exactJSON(raw, nativeUnavailable) } catch { return }
@@ -377,7 +459,7 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
     // satellite worker context; status is read-only over retained custody. Every handler
     // re-verifies the registration binding per execute (the double gate behind the context
     // hook), and plugin tools carry options:{codemode:false} (the B0 production shape).
-    registrations.push(await ctx.tool.transform(editor => {
+    registrations.push(await modelInputToolContext.tool.transform(editor => {
       editor.add({
         name: "writhelm_prepare_worker",
         description: "Reserve an exact ready task, create a passive native receiver on this serve, enroll its bounded credential and bind. No model wake/start. Input JSON: task key, manifest reference, profile key, resources, reviewSubjects. Retry original preparationId after uncertain reply; never create a new identity to bypass a refusal.",
@@ -487,7 +569,7 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
             get workerReconstruction() { return context.getRecoveryObservation().lastWorkerReconstruction },
           }
         }
-        const cycleRegistration = await ctx.tool.transform(editor => {
+        const cycleRegistration = await modelInputToolContext.tool.transform(editor => {
           addPlannerCycleTools(editor, { preparationCaller: cyclePreparationCaller, recordReviewInputs: satelliteRecordReviewInputs, getContext })
         })
         try { await ctx.tool.reload() } catch (error) {

@@ -217,6 +217,25 @@ test("the planning lane registers on a trusted bootstrap; unregistered and diver
     assert.deepEqual([...double.tools.keys()].sort(),
       [...new Set([...primaryTools].filter(n => n.startsWith("writhelm_")).concat("writhelm_status"))].sort(),
       "the 26 tools are exactly the 25 primaryTools writhelm_* tools plus satellite writhelm_status")
+    // Model-facing input schemas are $ref/$defs-free (Moonshot flavored-schema validator rejects
+    // non-recursive $ref chains into oneOf as "infinite recursion"), while staying closed objects.
+    const assertRefFree = (node: unknown): void => {
+      if (Array.isArray(node)) { for (const item of node) assertRefFree(item); return }
+      if (!node || typeof node !== "object") return
+      for (const [k, v] of Object.entries(node)) {
+        assert.ok(k !== "$ref" && k !== "$defs" && k !== "definitions", "unexpected schema ref keyword " + k)
+        assertRefFree(v)
+      }
+    }
+    for (const [name, tool] of double.tools) assertRefFree(tool.input)
+    const stagedInput = double.tools.get("writhelm_prepare_staged_task")!.input as Record<string, any>
+    assert.equal(stagedInput.type, "object")
+    assert.equal(stagedInput.additionalProperties, false)
+    assert.equal(stagedInput.properties.stages.items.properties.inputs.items.oneOf.length, 3,
+      "stages.inputs.items inlines work-model2--source oneOf branches without $ref")
+    const prepareInput = double.tools.get("writhelm_prepare_project")!.input as Record<string, any>
+    assert.deepEqual(prepareInput.required, ["intentId"])
+    assert.equal(prepareInput.properties.intentId.type, "string")
     // Unregistered chats keep ordinary tools only; all 26 planner tools are cut.
     const unknown = event("ses_ordinary_planning", all26)
     for (const hook of double.contextHooks) await hook(unknown)
