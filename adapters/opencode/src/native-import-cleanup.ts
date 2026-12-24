@@ -14,8 +14,40 @@ export type PreparedImportCleanup=Readonly<{request:Uint8Array;fence:Uint8Array}
 /** Must resolve an authenticated, consented, reconciled, prepared canonical plan
  * under CURRENT import authority. Never implement this using model-supplied edits. */
 export type ImportCleanupAdmission=(intentId:string)=>Promise<PreparedImportCleanup>
+/** Digest-keyed trusted installation records (H1-CONTROLLER-STARTUP-REPLAY-001): the service
+ * publishes one bootstrap record per packaged helper digest, so a rebuilt package — even with
+ * byte-identical helper code but a fresh linker build-id — never conflicts with retained history.
+ * Every candidate record in the family is validated locally: closed shape, canonical absolute
+ * helper path, and a helper binary that still verifies (regular non-symlink file, single link,
+ * bounded size, exact digest). The most recently provisioned valid record is selected; a record
+ * whose helper no longer verifies is skipped, never repaired; absence of any valid record keeps
+ * the original absence semantics. */
+async function readCleanupBootstrap(bootstrap:LinuxNativeCustody):Promise<string|undefined> {
+  const valid:Array<Readonly<{mtimeMs:number;keyDigest:string;raw:string}>>=[]
+  for(const record of await bootstrap.scan("import-cleanup-bootstrap")) {
+    try {
+      const decoded=exactJSON(record.raw,nativeUnavailable)
+      if(decoded.custodyRoot===undefined)closedObject(decoded,["formatVersion","profile","helper","helperDigest","recoveryRoot"])
+      else closedObject(decoded,["formatVersion","profile","helper","helperDigest","recoveryRoot","custodyRoot"])
+      const p=decoded
+      if(!isLosslessNumber(p.formatVersion)||p.formatVersion.value!=="1"||p.profile!=="linux-cooperative-v1"||
+        typeof p.helper!=="string"||typeof p.helperDigest!=="string"||typeof p.recoveryRoot!=="string"||
+        (p.custodyRoot!==undefined&&typeof p.custodyRoot!=="string"))continue
+      if(!/^[0-9a-f]{64}$/.test(p.helperDigest))continue
+      if(!path.isAbsolute(p.helper)||path.resolve(p.helper)!==p.helper)continue
+      const stat=await fs.lstat(p.helper)
+      if(!stat.isFile()||stat.isSymbolicLink()||stat.mode&0o6022||stat.nlink!==1||stat.size>4*1024*1024)continue
+      if(await fs.realpath(p.helper)!==p.helper)continue
+      if(hash(await fs.readFile(p.helper))!==p.helperDigest)continue
+      valid.push({mtimeMs:record.mtimeMs,keyDigest:record.keyDigest,raw:record.raw})
+    } catch { continue }
+  }
+  if(valid.length===0)return undefined
+  valid.sort((a,b)=>b.mtimeMs-a.mtimeMs||(a.keyDigest<b.keyDigest?-1:a.keyDigest>b.keyDigest?1:0))
+  return valid[0]!.raw
+}
 export async function loadImportCustody(bootstrap:LinuxNativeCustody,fallback:LinuxNativeCustody,source:string){
-  const raw=await bootstrap.read("import-cleanup-bootstrap","current")
+  const raw=await readCleanupBootstrap(bootstrap)
   if(raw===undefined)return fallback
   const p=exactJSON(raw,nativeUnavailable)
   if(p.custodyRoot===undefined)return fallback
@@ -28,7 +60,7 @@ export async function loadImportCustody(bootstrap:LinuxNativeCustody,fallback:Li
  * discover a binary on PATH or adopt a model-supplied source/recovery directory. */
 export async function loadNativeImportCleanup(bootstrap:LinuxNativeCustody,custody:LinuxNativeCustody,
   enrolledSourceRoot:string,admit:ImportCleanupAdmission,git?:NativeImportGit):Promise<NativeImportCleanup|undefined> {
-  const raw=await bootstrap.read("import-cleanup-bootstrap","current")
+  const raw=await readCleanupBootstrap(bootstrap)
   if(raw===undefined)return undefined
   const decoded=exactJSON(raw,nativeUnavailable)
   const p=closedObject(decoded,["formatVersion","profile","helper","helperDigest","recoveryRoot",

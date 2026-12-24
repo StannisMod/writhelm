@@ -78,6 +78,13 @@ internal class PackagedImportCleanup(private val installation:Path) {
             JObject(legacy.entries+("custodyRoot" to str(originals.toString())))
         })
         val bootstrap=controllerRoot.resolve("bootstrap")
-        return publish(bootstrap,"import-cleanup-bootstrap-${Digest.of("current".toByteArray()).hex}.json",profile,false)
+        // Digest-keyed record name (H1-CONTROLLER-STARTUP-REPLAY-001): the packaged helper is
+        // content-addressed, but its digest is NOT stable across rebuilds of identical code (the
+        // linker writes a fresh ELF build-id), so a fixed "current"-keyed record turned every
+        // repackage into an explicit-migration conflict. Keying the bootstrap record by the same
+        // helper digest keeps each package's provision its own immutable record — old records
+        // stay history, readers select the newest valid one — while a differing record under the
+        // SAME digest still refuses (real drift, never silent overwrite).
+        return publish(bootstrap,"import-cleanup-bootstrap-${digest.hex}.json",profile,false)
     }
 }

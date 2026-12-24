@@ -15,7 +15,7 @@ function fixture(){
       if(old!==undefined&&old!==v)throw Error("collision")
       values.set(key,v);return old===undefined
     },scan:async(n:string)=>[...values].filter(([k])=>k.startsWith(n+"/"))
-      .map(([k,raw])=>({keyDigest:k.slice(n.length+1),raw}))}
+      .map(([k,raw])=>({keyDigest:k.slice(n.length+1),raw,mtimeMs:0}))}
 }
 test("incidents are exact-chat deduplicated records recoverable after reopening",async()=>{
   const files=fixture(),queue=new PlannerIncidents(files)

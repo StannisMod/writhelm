@@ -141,9 +141,17 @@ class PlannerRegistrationConfigureTest {
             val retained=listOf(stack.privateRoot.resolve("controllers"),root.resolve("worktrees"),
                 stack.privateRoot.resolve("import-resources"),stack.privateRoot.resolve("enrollment/approval-clients"),
                 stack.privateRoot.resolve("registered-serves")).map(::listing)
+            // Digest-keyed cleanup bootstrap (H1-CONTROLLER-STARTUP-REPLAY-001): exactly one
+            // record, named by the packaged helper digest that the installation retains.
+            val helperDigest=Files.list(root.resolve("installation/import-cleanup")).use {stream ->stream.map {it.fileName.toString()}
+                .filter {it.matches(Regex("import-cleanup-[0-9a-f]{64}"))}.toList().single().removePrefix("import-cleanup-")}
+            val cleanupRecords=Files.list(controllerRoot.resolve("bootstrap")).use {stream ->stream.map {it.fileName.toString()}
+                .filter {it.matches(Regex("import-cleanup-bootstrap-[0-9a-f]{64}\\.json"))}.toList()}
+            assertEquals(listOf("import-cleanup-bootstrap-$helperDigest.json"),cleanupRecords,
+                "The cleanup bootstrap record must be keyed by the packaged helper digest")
             val keyFiles=listOf(dispatch,
                 controllerRoot.resolve("bootstrap/passive-profile-${Digest.of("current".toByteArray()).hex}.json"),
-                controllerRoot.resolve("bootstrap/import-cleanup-bootstrap-${Digest.of("current".toByteArray()).hex}.json"))
+                controllerRoot.resolve("bootstrap/import-cleanup-bootstrap-$helperDigest.json"))
             val times=keyFiles.map {Files.getLastModifiedTime(it)}
             // Idempotent re-registration: same reply, re-triggered activation, byte-identical
             // dispatch, no new retained areas, no rewritten custody file.

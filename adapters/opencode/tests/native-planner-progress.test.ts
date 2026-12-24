@@ -27,7 +27,7 @@ function storage(){
     },replace:async(kind:string,k:string,expected:string,raw:string)=>{
       assert.equal(hash(values.get(key(kind,k))!),expected);values.set(key(kind,k),raw);return true
     },scan:async(kind:string)=>[...values].filter(([k])=>k.startsWith(kind+"\n")).map(([k,raw])=>({
-      keyDigest:hash(k.slice(kind.length+1)),raw}))}
+      keyDigest:hash(k.slice(kind.length+1)),raw,mtimeMs:0}))}
 }
 const command=(operation="create_task_revision",requestKey=id(10),payload:any={key:task,data:{state:"draft",objective:"not copied"}})=>
   contextJSON({formatVersion:3,projectId:scope.projectId,requestKey,operation,payload})

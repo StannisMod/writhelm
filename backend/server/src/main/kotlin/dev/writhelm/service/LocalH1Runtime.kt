@@ -340,7 +340,8 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
             return module
         }
         fun start(profile:LinuxAutomaticClientProfile,stage:(String)->Unit={},
-                  children:OwnedServiceChildren=OwnedServiceChildren()):LinuxAutomaticTestClient {
+                  children:OwnedServiceChildren=OwnedServiceChildren(),
+                  events:((kind:String,detail:String)->Unit)?=null):LinuxAutomaticTestClient {
             stage("profile-validation")
             validateProfile(profile)
             val custody=LinuxConnectedCustody(profile.root)
@@ -457,8 +458,12 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                 // mechanism the runtime configuration uses); admission-born activations stay
                 // byte-identical and retain nothing extra.
                 val plannerServeReader=TestClientPlannerServeReader()
+                // One canonical activation closure (B1/B2 + H1-CONTROLLER-STARTUP-REPLAY-001):
+                // the registration endpoint's configure callback and the startup replay below
+                // run exactly the same retained-controller activation.
+                val activation=registeredControllerActivation(manager,privateRoot,instance.storeId,serviceOrigin)
                 val plannerRegistration=PlannerRegistrationEndpoint(broker,privateRoot.resolve("registered-serves"),proof,plannerServeReader::observe,
-                    registeredControllerActivation(manager,privateRoot,instance.storeId,serviceOrigin))
+                    activation)
                 val endpoint=try{TestClientEnrollmentEndpoint(broker,proof,manager::configure){
                     val access=instance.app.inspectAccess(instance.ownerToken)
                     require(access.storeId==instance.storeId && access.projectId==instance.anchorProjectId &&
@@ -471,6 +476,13 @@ internal class LinuxAutomaticTestClient private constructor(private val profile:
                 closeRuntime={endpoint.close();plannerRegistration.close();plannerServeReader.close();manager.close();server.stop(0,5000);runBlocking{http.mcp.close()}}
                 stage("application-http-start")
                 server.start(wait=false)
+                // Startup replay (H1-CONTROLLER-STARTUP-REPLAY-001): a restart must not leave the
+                // native router empty for controllers that were already activated — their
+                // retained enrollment bindings and dispatches are re-run through the same
+                // activation registration uses, after the HTTP server is up so the service is
+                // never withheld for a replay, and per-controller holds are traced, never fatal.
+                stage("controller-replay")
+                replayRetainedControllers(broker,privateRoot,activation) {kind,detail ->events?.invoke(kind,detail)}
                 if(profile.controlPlaneOnly){
                     // Control-plane-only installation (H1-PLANNER-REGISTRATION-001 A5, owner design
                     // decision 7): the service is a pure control plane. No paired native serve is

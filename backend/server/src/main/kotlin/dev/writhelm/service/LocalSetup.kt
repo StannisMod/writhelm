@@ -350,6 +350,61 @@ internal class LinuxTestClientEnrollment(private val app:H1Application,private v
         }
         RegisteredProject(canonical,retained)
     }
+    /** Startup-replay source (H1-CONTROLLER-STARTUP-REPLAY-001): retained controller bindings
+     * reconstructed read-only from the enrollment custody this broker itself wrote. No serve
+     * observation, no new custody, no token rotation: replay re-runs the same activation the
+     * original enrollment triggered, from retained records only. The work root comes from the
+     * retained session record (the canonical project directory the broker bound at enrollment).
+     * Anything drifted — an unreadable record, an unknown kind, a controller without its session
+     * record — is reported as a hold string for the caller to trace, never silently dropped and
+     * never repaired here. */
+    internal class RetainedControllerBindings internal constructor(internal val bindings:List<Controller>,
+        internal val holds:List<String>)
+    internal fun retainedControllers():RetainedControllerBindings=locked {
+        val sessions=HashMap<String,Path>()
+        val controllers=ArrayList<Triple<Map<String,JsonValue>,String,Path>>() // fields, file name, file
+        val holds=ArrayList<String>()
+        val files=Files.newDirectoryStream(root).use {stream ->stream.filter {file ->
+            val name=file.fileName.toString();name.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.command"))}
+            .sortedBy {it.fileName.toString()}.toList()}
+        require(files.size<=4096) {"Retained enrollment custody is unbounded"}
+        for(file in files) {
+            fun hold(reason:String) {holds.add("file=${file.fileName} reason=$reason")}
+            try {
+                require(Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(file) && Files.size(file)<=16384 &&
+                    Files.getAttribute(file,"unix:uid",LinkOption.NOFOLLOW_LINKS)==Files.getAttribute(root,"unix:uid") &&
+                    (Files.getAttribute(file,"unix:mode",LinkOption.NOFOLLOW_LINKS) as Int) and 0x3f==0 &&
+                    (Files.getAttribute(file,"unix:nlink",LinkOption.NOFOLLOW_LINKS) as Number).toInt()==1) {"record is not protected custody"}
+                val decoded=StrictJson.decode(Files.readAllBytes(file),JsonLimits(bytes=16384)) as? JObject ?: error("record is not an object")
+                when(decoded.entries["kind"]?.string()) {
+                    "session" -> {
+                        val f=decoded.fields("formatVersion","kind","sessionId","projectId","directory")
+                        require(f.keys==decoded.entries.keys && f.getValue("formatVersion").long()==1L && f.getValue("kind").string()=="session" &&
+                            f.getValue("sessionId").string().matches(Regex("ses_[A-Za-z0-9_-]{1,240}"))) {"session record shape"}
+                        val directory=Path.of(f.getValue("directory").string())
+                        require(directory.isAbsolute) {"session directory"}
+                        sessions[f.getValue("sessionId").string()]=directory
+                    }
+                    "controller" -> {
+                        val f=decoded.fields("formatVersion","kind","projectId","sessionId","controllerId","principalId","credentialId","token","verifier")
+                        require(f.keys==decoded.entries.keys && f.getValue("formatVersion").long()==1L && f.getValue("kind").string()=="controller") {"controller record shape"}
+                        controllers.add(Triple(f,file.fileName.toString(),file))
+                    }
+                    "project" -> {} // the work root is read from the session record, not the project record
+                    null -> hold("kind missing")
+                    else -> hold("kind unknown")
+                }
+            } catch(_:Exception) {hold("record unreadable")}
+        }
+        val bindings=controllers.mapNotNull {(f,name,file) ->
+            val sessionId=f.getValue("sessionId").string()
+            val workRoot=sessions[sessionId]
+            if(workRoot==null) {holds.add("file=$name reason=no-retained-session-record");null}
+            else Controller(workRoot,uuid(f.getValue("projectId")),uuid(f.getValue("controllerId")),
+                uuid(f.getValue("principalId")),uuid(f.getValue("credentialId")),f.getValue("token").string(),sessionId)
+        }
+        RetainedControllerBindings(bindings,holds)
+    }
     private fun controller(project:Project,nativeSessionId:String):Controller=locked {
         app.requireUnassignedEnrollmentSession(anchorOwnerToken,anchorProject,nativeSessionId)
         val id=UUID.nameUUIDFromBytes(("writhelm.test-client.controller.v1\u0000$storeId\u0000${project.projectId}\u0000$nativeSessionId").toByteArray(Charsets.UTF_8))

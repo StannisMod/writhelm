@@ -102,15 +102,17 @@ export class LinuxNativeCustody {
     } finally { await handle.close() }
   }
   /** Bounded protected startup inventory, not a model artifact/path lookup. Unknown crash leftovers
-   * refuse; a missing cache must not make previously managed native sessions unmanaged. */
-  async scan(kind: string): Promise<readonly Readonly<{ keyDigest: string; raw: string }>[]> {
+   * refuse; a missing cache must not make previously managed native sessions unmanaged. The
+   * mtimeMs field is the retained publication time of each record — the only ordering signal a
+   * newest-valid selection over digest-keyed record history may use. */
+  async scan(kind: string): Promise<readonly Readonly<{ keyDigest: string; raw: string; mtimeMs: number }>[]> {
     return this.serialize(()=>this.scanInventory(kind))
   }
-  private async scanInventory(kind:string):Promise<readonly Readonly<{keyDigest:string;raw:string}>[]> {
+  private async scanInventory(kind:string):Promise<readonly Readonly<{keyDigest:string;raw:string;mtimeMs:number}>[]> {
     if (!this.initialized || !/^[a-z][a-z-]{0,31}$/.test(kind)) unavailable()
     await this.verify()
     const pattern = new RegExp(`^${kind}-([0-9a-f]{64})\\.json$`)
-    const found: Array<Readonly<{ keyDigest: string; raw: string }>> = []
+    const found: Array<Readonly<{ keyDigest: string; raw: string; mtimeMs: number }>> = []
     let count = 0, bytes = 0
     for await (const entry of await fs.opendir(this.root)) {
       if (!/^[a-z][a-z-]{0,31}-[0-9a-f]{64}\.json$/.test(entry.name) || ++count > this.capacity) unavailable()
@@ -121,7 +123,7 @@ export class LinuxNativeCustody {
       const match = pattern.exec(entry.name)
       if (match) {
         const raw = await this.readName(entry.name); if (raw === undefined) unavailable()
-        found.push(Object.freeze({ keyDigest: match[1]!, raw }))
+        found.push(Object.freeze({ keyDigest: match[1]!, raw, mtimeMs: stat.mtimeMs }))
       }
     }
     await this.verify()

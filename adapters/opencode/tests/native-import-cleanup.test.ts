@@ -10,6 +10,7 @@ import {promisify} from "node:util"
 import {createServer} from "node:net"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {loadNativeImportCleanup,type PreparedImportCleanup} from "../src/native-import-cleanup.js"
+import type {NativeImportGit} from "../src/native-import-git.js"
 import {listenNativeTransport} from "../src/native-transport.js"
 
 const exec=promisify(execFile)
@@ -97,6 +98,53 @@ test("private control executes canonical prepared mixed cleanup and retains immu
     const retained=await t.call({operation:"import-cleanup-proof",intentId:f.intentId})
     assert.equal((await retained.json() as any).result,receipt)
   }finally{await t.listener.close()}
+})
+test("cleanup bootstrap records are digest-keyed; the newest valid record is selected",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT
+  assert.ok(base,"explicit protected Linux test root required")
+  const root=await fs.mkdtemp(path.join(base,"cleanup-bootstrap-"))
+  const source=path.join(root,"source"),originals=path.join(root,"originals"),recovery=path.join(root,"recovery")
+  await fs.mkdir(source,{mode:0o700});await fs.mkdir(recovery,{mode:0o700})
+  const custody=new LinuxNativeCustody(originals,[source]);await custody.initialize()
+  const bootstrap=new LinuxNativeCustody(path.join(root,"bootstrap"),[source]);await bootstrap.initialize()
+  const admit=async()=>{throw Error("admission must not run at load time")}
+  const captured:Array<{helper:string;helperDigest:string}>=[]
+  const git={configureProcessHelper:(p:{helper:string;helperDigest:string})=>{captured.push(p)}} as unknown as NativeImportGit
+  assert.equal(await loadNativeImportCleanup(bootstrap,custody,source,admit,git),undefined,
+    "No retained record keeps the original absence semantics")
+  // Two helper binaries built from the same source: identical code, different digests — the
+  // measured rebuild condition (the linker writes a fresh ELF build-id).
+  const canonical=fileURLToPath(new URL("../../../../backend/server/native/import-cleanup/linux/main.c",import.meta.url))
+  const code=await fs.readFile(canonical,"utf8")
+  const helpers:Array<{helper:string;digest:string}>=[]
+  for(const name of ["helper-old","helper-new"]) {
+    const cfile=path.join(root,name+".c"),helper=path.join(root,name)
+    await fs.writeFile(cfile,code)
+    await exec("/usr/bin/cc",["-std=c11","-O2","-Wall","-Wextra","-Werror","-o",helper,cfile])
+    await fs.chmod(helper,0o700)
+    helpers.push({helper,digest:hash(await fs.readFile(helper))})
+  }
+  assert.notEqual(helpers[0]!.digest,helpers[1]!.digest)
+  const record=(h:{helper:string;digest:string})=>JSON.stringify({formatVersion:1,profile:"linux-cooperative-v1",
+    helper:h.helper,helperDigest:h.digest,recoveryRoot:recovery})
+  const retained=async(key:string,raw:string,age:number)=>{
+    await bootstrap.retain("import-cleanup-bootstrap",key,raw)
+    const file=path.join(bootstrap.root,`import-cleanup-bootstrap-${hash(Buffer.from(key,"utf8"))}.json`)
+    const at=new Date(Date.now()-age);await fs.utimes(file,at,at)
+  }
+  // The legacy fixed-key record (older package) is selected while it is the only valid one.
+  await retained("current",record(helpers[0]!),2000)
+  assert.ok(await loadNativeImportCleanup(bootstrap,custody,source,admit,git))
+  assert.equal(captured[captured.length-1]!.helper,helpers[0]!.helper)
+  // A digest-keyed record from the rebuilt package wins as the newest valid record.
+  await retained(helpers[1]!.digest,record(helpers[1]!),1000)
+  assert.ok(await loadNativeImportCleanup(bootstrap,custody,source,admit,git))
+  assert.equal(captured[captured.length-1]!.helper,helpers[1]!.helper)
+  // A newer record whose helper no longer verifies is skipped, never repaired or selected.
+  await retained("f".repeat(64),JSON.stringify({formatVersion:1,profile:"linux-cooperative-v1",
+    helper:helpers[1]!.helper,helperDigest:"0".repeat(64),recoveryRoot:recovery}),0)
+  assert.ok(await loadNativeImportCleanup(bootstrap,custody,source,admit,git))
+  assert.equal(captured[captured.length-1]!.helper,helpers[1]!.helper,"The newest VALID record is selected")
 })
 test("crash after capture requires explicit recovery and restores from retained intent across restart",async()=>{
   const f=await fixture(true),t=await transport(f.cleanup)

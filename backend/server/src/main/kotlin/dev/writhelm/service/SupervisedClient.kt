@@ -101,7 +101,8 @@ internal object LinuxSupervisedClient {
             {stage->
                 check(listening.await(5,TimeUnit.SECONDS)){"Management listener did not start"}
                 stage("application-contracts")
-                LinuxAutomaticTestClient.start(profile.copy(schemas=PackagedClientContracts.load()),stage,children)
+                LinuxAutomaticTestClient.start(profile.copy(schemas=PackagedClientContracts.load()),stage,children,
+                    events={kind,detail ->trace.info(kind,detail)})
             },
             {previous->
                 check(listening.await(5,TimeUnit.SECONDS)){"Management listener did not start"}
