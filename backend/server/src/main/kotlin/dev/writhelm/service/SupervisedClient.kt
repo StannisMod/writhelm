@@ -5,7 +5,6 @@ import dev.writhelm.core.codec.*
 import dev.writhelm.core.app.LinuxConnectedCustody
 import java.nio.channels.FileChannel
 import java.nio.file.*
-import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -13,15 +12,7 @@ import java.util.concurrent.TimeUnit
 
 /** Linux resource/control adapter. The application may fail; its management server must not. */
 internal object LinuxSupervisedClient {
-    private fun atomicStatus(file:Path,value:ByteArray){
-        val incoming=file.resolveSibling(".${file.fileName}.${UUID.randomUUID()}.incoming")
-        FileChannel.open(incoming,setOf(StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE),
-            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))).use { channel->
-            val bytes=java.nio.ByteBuffer.wrap(value);while(bytes.hasRemaining())channel.write(bytes);channel.force(true)
-        }
-        Files.move(incoming,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
-        FileChannel.open(file.parent,StandardOpenOption.READ).use {it.force(true)}
-    }
+    private fun atomicStatus(file:Path,value:ByteArray)=atomicReplace(file,value)
     private fun environment(root:Path)=mapOf("HOME" to root.resolve("home").toString(),"PATH" to "/usr/bin:/bin","LANG" to "C.UTF-8",
         "XDG_CONFIG_HOME" to root.resolve("config").toString(),"XDG_DATA_HOME" to root.resolve("data").toString(),
         "XDG_STATE_HOME" to root.resolve("state").toString(),"XDG_CACHE_HOME" to root.resolve("cache").toString(),
@@ -131,6 +122,11 @@ internal object LinuxSupervisedClient {
                     FileChannel.open(directory,StandardOpenOption.READ).use {it.force(true)}
                 }
             },restoredFailure=recoverStartup)
+        // H1-SERVICE-OBSERVABILITY-001: observability-only heartbeat. A beat is never a safety or
+        // authority proof and never triggers recovery; a broken sink must not kill the management
+        // lifetime, and the «dead after 3 missed beats» rule belongs to observers, not the service.
+        val heartbeat=ServiceHeartbeat(directory,generation,supervisor::status){code->trace.defect("heartbeat",code)}
+        heartbeat.start()
         fun retire(){
             check(supervisor.status().phase==SupervisorPhase.CLOSED)
             check(LinuxAutomaticClientService.metadata(owner).contentEquals(bytes))
@@ -168,6 +164,10 @@ internal object LinuxSupervisedClient {
                 if(e.requestURI.toString()=="/control/stop")stopped.countDown()
             }catch(_:Exception){e.sendResponseHeaders(503,-1);trace.defect("control","CONTROL_REFUSED")}
         }}
+        // Standing operator surface (H1-SERVICE-OBSERVABILITY-001): secret-free shell at /panel,
+        // authenticated data endpoints beside /control. Bounded, fail-closed, never a recovery path.
+        ServicePanelSurface.attach(server,profile,directory,generation,
+            "http://127.0.0.1:${server.address.port}",capability,supervisor::status,trace)
         val hook=Thread({
             try{
                 trace.info("stop","shutdown hook beginning")
@@ -183,6 +183,7 @@ internal object LinuxSupervisedClient {
         server.start()
         listening.countDown() // Management is live before any application/native effect.
         stopped.await()
+        heartbeat.close()
         supervisor.close()
         Runtime.getRuntime().removeShutdownHook(hook)
         server.stop(1);executor.shutdown()
