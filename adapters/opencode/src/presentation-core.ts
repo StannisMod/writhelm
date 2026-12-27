@@ -5,14 +5,15 @@ import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { Schema } from "effect"
 import type { Caller, Ipc, IpcImpl, IpcSpec } from "@opencode/plugin/gui"
-import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, PlannerServiceIpc, PlannerServiceStatusInput, PlannerServiceActionInput, Inputs, reply, Fault, requireThat, BridgeEnvelope, BridgeMethods, RegistrationState, type Session, type Reply, type Input, type RegistrationStateValue } from "./contracts.js"
+import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, OwnerOrderOpenShown, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, PlannerServiceIpc, PlannerServiceStatusInput, PlannerServiceActionInput, Inputs, reply, Fault, requireThat, BridgeEnvelope, BridgeMethods, RegistrationState, type Session, type Reply, type Input, type RegistrationStateValue } from "./contracts.js"
+import { OrderOpenDelivery } from "./order-open-delivery.js"
 import { Controller } from "./controller.js"
 import { openProtected } from "./protected.js"
 import { prepareSetup, PublicSetupRunner, type JavaRuntime } from "./helper.js"
 import { AutomaticApprovalClients } from "./automatic-approval.js"
 import { ApprovalDelivery } from "./approval-delivery.js"
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
-import { NativeOwnerOrder } from "./native-owner-order.js"
+import { NativeOwnerOrder, OwnerOrderHold } from "./native-owner-order.js"
 import { exactJSON } from "./strict-json.js"
 import { contextJSON } from "./native-context-codec.js"
 import { ReviewDraftStore } from "./review-drafts.js"
@@ -81,6 +82,12 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
     const custody=new LinuxNativeCustody(path.join(automaticRoot,"approval-delivery"),await projects(s))
     await custody.initialize()
     return new ApprovalDelivery(custody)
+  }
+  const orderOpen=async(s:Session)=>{
+    requireThat(automaticRoot,"UNCONFIGURED")
+    const custody=new LinuxNativeCustody(path.join(automaticRoot,"order-open-delivery"),await projects(s))
+    await custody.initialize()
+    return new OrderOpenDelivery(custody)
   }
   /** H1-PLANNER-RESOLUTION-CONTINUATION-001 (owner-approved design v1): automatic planner wake
    * after a confirmed owner decision settle or a retained planner incident. Lives in the shared
@@ -687,18 +694,36 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
       const ref=exactJSON(task.taskJSON,()=>{throw new Fault("INTEGRITY")})
       const result=await client.controller.dispatch("workOpen",{session,family:"task-revisions",
         keyJSON:contextJSON(ref.key),digest:ref.digest,generation:""},caller)
-      requireThat(result.ok&&result.bundleJSON,"STALE_VIEW")
+      if(!result.ok){
+        // Controller BUSY or transient read unavailability is an availability hold, never proof
+        // that the owner-facing proposal changed. Only other refusal codes imply stale references.
+        if(result.code==="BUSY"||result.code==="UNAVAILABLE")throw new Fault("UNAVAILABLE")
+        throw new Fault("STALE_VIEW")
+      }
+      requireThat(!!result.bundleJSON,"STALE_VIEW")
       records.push(result.bundleJSON)
     }
     return {order,pending,records}
   }
+  const orderViewTails=new Map<string,Promise<unknown>>()
   provideBridge(OwnerOrderPresentation,{
     view:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(OwnerOrderInputs.view)(i)
       await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
       if(!await automatic.ifEnrolled(i.session,c.window))return reply("OK",{pageJSON:""})
-      const view=await orderView(i.session,c)
-      return reply("OK",{pageJSON:view.pending?contextJSON({...view.pending,records:view.records}):""})
+      // Both gui.ts auto-open and the panel timer poll owner-order.view. Serialize per session so
+      // overlapping poll bursts do not collide at the service's single-flight read lanes. Each queued
+      // turn runs orderView afresh (its own verify, fresh custody and task reads); nothing is shared.
+      const key=i.session.key
+      const prev=orderViewTails.get(key)??Promise.resolve()
+      const run=prev.catch(()=>{}).then(async()=>{
+        const view=await orderView(i.session,c)
+        return view.pending?contextJSON({...view.pending,records:view.records}):""
+      })
+      const tail=run.then(()=>{},()=>{})
+      orderViewTails.set(key,tail)
+      try{return reply("OK",{pageJSON:await run})}
+      finally{if(orderViewTails.get(key)===tail)orderViewTails.delete(key)}
     }),
     select:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(OwnerOrderInputs.select)(i)
@@ -707,7 +732,27 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
       const view=await orderView(i.session,c),pending=view.pending
       requireThat(pending&&pending.selection.proposalId===i.proposalId&&pending.proposalDigest===i.proposalDigest&&
         (pending.expectedDecision??"")===i.expectedDecision,"STALE_VIEW")
-      await view.order.select(i.proposalId,i.proposalDigest,i.expectedDecision||null)
+      try{
+        await view.order.select(i.proposalId,i.proposalDigest,i.expectedDecision||null)
+      }catch(e){
+        if(e instanceof OwnerOrderHold&&(e.code==="OWNER_ORDER_PROPOSAL_CHANGED"||e.code==="OWNER_ORDER_SELECTION_STALE"))
+          throw new Fault("STALE_VIEW")
+        throw e
+      }
+      return reply()
+    }),
+    requested:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(OwnerOrderInputs.view)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      if(!await automatic.ifEnrolled(i.session,c.window))return reply("OK",{pageJSON:""})
+      const pending=await (await orderOpen(i.session)).pending(i.session.id)
+      return reply("OK",{pageJSON:pending?contextJSON(pending):""})
+    }),
+    shown:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(OwnerOrderOpenShown)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      requireThat(await automatic.ifEnrolled(i.session,c.window),"FORBIDDEN")
+      await (await orderOpen(i.session)).acknowledge(i.session.id,i.token)
       return reply()
     }),
   })
@@ -770,7 +815,7 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
     status: (i, c) => dispatch("status",i,c),
     connect: (i, c) => safe(async () => {
       Schema.decodeUnknownSync(Inputs.connect)(i); await verify(i.session, c.window);requireThat(!automatic,"FORBIDDEN")
-      const picked = await filePicker.openFile(c.window, { title: "Select protected Writhelm profile.json (never paste a key)", filters: [{ name: "Protected profile", extensions: ["json"] }] })
+      const picked = await filePicker.openFile(c.window, { title: "Выберите защищённый файл профиля Writhelm (profile.json)", filters: [{ name: "Профиль Writhelm", extensions: ["json"] }] })
       if (picked.canceled) return reply("UNCONFIGURED")
       requireThat(path.basename(picked.filePaths[0]) === "profile.json", "PROTECTION_FAILED")
       const root = path.dirname(picked.filePaths[0]); await controller.attach(await openProtected(root, await projects(i.session)))
@@ -778,9 +823,9 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
     }),
     setup: (i, c) => safe(async () => {
       Schema.decodeUnknownSync(Inputs.setup)(i); await verify(i.session, c.window);requireThat(!automatic,"FORBIDDEN")
-      const clientDir = await filePicker.openDirectory(c.window, "Parent for NEW protected client directory outside projects")
+      const clientDir = await filePicker.openDirectory(c.window, "Папка для нового каталога подключения Writhelm (вне папок проектов)")
       if (clientDir.canceled) return reply("UNCONFIGURED")
-      const storeDir = await filePicker.openDirectory(c.window, "Parent for NEW private Writhelm store (never an existing store)")
+      const storeDir = await filePicker.openDirectory(c.window, "Папка для нового хранилища Writhelm (не существующее хранилище)")
       if (storeDir.canceled) return reply("UNCONFIGURED")
       const root = path.join(clientDir.filePaths[0], "writhelm-client-" + randomUUID())
       const store = path.join(storeDir.filePaths[0], "writhelm-store-" + randomUUID())

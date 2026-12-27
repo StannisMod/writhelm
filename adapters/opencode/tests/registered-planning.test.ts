@@ -23,6 +23,9 @@ import { registerTuiOwnerOrder } from "../src/primary-tui.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { ReviewDisplayCustody } from "../src/review-display-custody.js"
 import { ApprovalDelivery } from "../src/approval-delivery.js"
+import { NativeOwnerOrder } from "../src/native-owner-order.js"
+import { OrderOpenDelivery, openOrderPanelByTarget } from "../src/order-open-delivery.js"
+import { contextJSON } from "../src/native-context-codec.js"
 
 const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
 
@@ -426,6 +429,75 @@ test("open_approval resolves an existing request and records the panel the inter
   } finally { server.close() }
 })
 
+test("open_approval opens this chat's launch-order panel by proposalId without duplicates and reports exact selection state", async () => {
+  const orderProposalId = id(81), planId = id(82), taskId = id(83)
+  const { server, origin } = await startService(call => {
+    const body = JSON.parse(call.raw)
+    if (body.operation === "read_request") return { status: 200, body: readReply("read_request", { record: null }) }
+    return { status: 400, body: errorReply("DOMAIN_REJECTED") }
+  })
+  try {
+    const fixture = await prepare("planning-order-open", origin)
+    const double = await harness("planning-serve-order-open")
+    double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+    const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root)
+    const orderCustody = new LinuxNativeCustody(path.join(fixture.root, "owner-orders"), [fixture.directory])
+    await orderCustody.initialize()
+    const order = new NativeOwnerOrder(orderCustody, {
+      storeId: fixture.storeId, projectId: fixture.projectId, controllerId: fixture.controllerId, sessionID: fixture.sessionId,
+    })
+    const planRefJSON = contextJSON({ family: "dispatch-plans", key: { projectId: fixture.projectId, id: planId }, digest: "a".repeat(64) })
+    const taskRef = contextJSON({ family: "task-revisions", key: { projectId: fixture.projectId, taskId, revision: { value: "0" } }, digest: "b".repeat(64) })
+    const proposal = await order.propose({ proposalId: orderProposalId, planRefJSON, tasks: [{ taskJSON: taskRef, after: [] }] })
+    const openDelivery = new OrderOpenDelivery(new LinuxNativeCustody(path.join(fixture.root, "order-open-delivery"), [fixture.directory]))
+    try {
+      const tool = double.tools.get("writhelm_open_approval")!
+      // Not selected yet: opens existing order panel, reports pending choice.
+      const r1 = await tool.execute({ requestId: orderProposalId }, actual(fixture.sessionId))
+      assert.match(String(r1.content), /Native launch-order panel: requested/)
+      assert.match(String(r1.content), /No owner choice is recorded/)
+      const p1 = await openDelivery.pending(fixture.sessionId)
+      assert.ok(p1 && p1.proposalId === orderProposalId)
+      await openDelivery.acknowledge(fixture.sessionId, p1!.token)
+
+      // Owner already chose: open_approval reopens panel and explicitly says ALREADY selected.
+      await order.select(orderProposalId, proposal.proposalDigest, null)
+      const decisionBefore = (await order.current()).decisionDigest
+      const r2 = await tool.execute({ requestId: orderProposalId }, actual(fixture.sessionId))
+      assert.match(String(r2.content), /Native launch-order panel: order-already-selected/)
+      assert.match(String(r2.content), /ALREADY selected/)
+      assert.match(String(r2.content), /Do NOT ask the owner to choose again/)
+      assert.equal((await order.current()).decisionDigest, decisionBefore, "opening order panel never mutates owner selection")
+
+      // Literal 'launch-order' also opens the current order of this chat.
+      const r3 = await tool.execute({ requestId: "launch-order" }, actual(fixture.sessionId))
+      assert.match(String(r3.content), /order-already-selected/)
+      assert.ok((await openDelivery.pending(fixture.sessionId))?.proposalId === orderProposalId)
+
+      // Live per-turn context hook tells the model launch-order choice is already satisfied.
+      const allTools = [...double.tools.keys()]
+      const ev = event(fixture.sessionId, allTools) as { system: Array<{ text: string }> }
+      for (const hook of double.contextHooks) await hook(ev)
+      assert.ok(ev.system.some(item => item.text.includes("OWNER_ORDER_ALREADY_SELECTED") &&
+        item.text.includes(orderProposalId) && item.text.includes("ALREADY SATISFIED") &&
+        item.text.includes("Do NOT ask the owner to choose again")), "context hook supplies live OWNER_ORDER_ALREADY_SELECTED fact")
+
+      // Another chat cannot open this chat's order proposal by its ID: scope keys differ.
+      const foreignOpen = await openOrderPanelByTarget(orderCustody, openDelivery, {
+        storeId: fixture.storeId, projectId: fixture.projectId, controllerId: fixture.controllerId, sessionID: "ses_other_chat_scope",
+      }, orderProposalId)
+      assert.equal(foreignOpen, undefined)
+      assert.equal(await openDelivery.pending("ses_other_chat_scope"), undefined)
+
+      // Unknown UUID (neither approval request nor order proposal) gets an honest identifier-mismatch error, not 'runtime unavailable'.
+      await assert.rejects(tool.execute({ requestId: randomUUID() }, actual(fixture.sessionId)),
+        (error: unknown) => error instanceof Error &&
+          /identifier mismatch, NOT a native runtime outage/.test(error.message) &&
+          !/native runtime unavailable or forbidden/.test(error.message))
+    } finally { await runtime.dispose() }
+  } finally { server.close() }
+})
+
 test("planning tools refuse without a binding and never leak credential material", async () => {
   const { server, origin, seen } = await startService(() => ({ status: 200, body: errorReply("UNAVAILABLE") }))
   try {
@@ -698,7 +770,16 @@ test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.con
       assert.equal(dialogCalls.length, dialogsBefore)
       assert.equal(rpcCalls.filter(r => r.method === "select").length, 1)
       assert.ok(toasts.some(t => t.message === "Нет ожидающего выбора порядка запуска для этого чата."))
-      assert.ok(toasts.some(t => t.message === "Панель недоступна: STALE_VIEW"))
+      assert.ok(toasts.some(t => t.message === "Предложение порядка изменилось. Откройте панель ещё раз, чтобы увидеть актуальный порядок."))
+      assert.ok(!toasts.some(t => t.message.includes("STALE_VIEW") || t.message.includes("proposalId") || t.message.includes(proposalId)),
+        "TUI toasts never expose machine codes or proposal UUIDs")
+      for (const call of dialogCalls) for (const option of call.options) {
+        assert.ok(!option.description?.includes(proposalId), "dialog option descriptions never expose proposalId")
+        assert.ok(!option.title.includes(proposalId) && !option.title.includes(taskId) && !option.description?.includes(taskId),
+          "dialog option text never exposes task/proposal UUIDs")
+      }
+      for (const call of confirmCalls)
+        assert.ok(!call.message.includes(proposalId), "confirm message never exposes proposalId")
     } finally { await close() }
     assert.equal(slotDisposed, 1)
     await close()

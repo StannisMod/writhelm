@@ -6,7 +6,7 @@ import path from "node:path"
 import {randomUUID,createHash} from "node:crypto"
 import {execFile} from "node:child_process"
 import {promisify} from "node:util"
-import {ProjectPreparation,observePreparationProfile,projectTaskSchema,preparationIdentity,requireInheritedDecision,type PreparationScope} from "../src/project-preparation.js"
+import {ProjectPreparation,ProjectPreparationHold,observePreparationProfile,projectTaskSchema,preparationIdentity,requireInheritedDecision,type PreparationScope} from "../src/project-preparation.js"
 import {exactJSON} from "../src/strict-json.js"
 import {prepareProjectChecks} from "../src/project-check-preparation.js"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
@@ -27,7 +27,8 @@ import type {CanonicalDispatchActivation} from "../src/native-plan-activation.js
 import type {NativeLaunchAdmission} from "../src/native-launch-admission.js"
 import type {NativeRoleContinuation} from "../src/native-role-continuation.js"
 import type {NativeCandidateReviewLifecycle} from "../src/native-candidate-review.js"
-import {OwnerOrderHold} from "../src/native-owner-order.js"
+import {OwnerOrderHold,NativeOwnerOrder} from "../src/native-owner-order.js"
+import {OrderOpenDelivery} from "../src/order-open-delivery.js"
 import type {NativeCredentialRegistry} from "../src/native-credentials.js"
 import type {ProjectCheckProfile} from "../src/native-project-checks.js"
 
@@ -262,6 +263,54 @@ test("check recipes select fixed commands without requiring tests or replacing i
   await assert.rejects(()=>prepareProjectChecks(s,deployment,custody,"argv",["node-test; rm" as any],"synthetic-native"),/RECIPE_UNSUPPORTED/)
   assert.equal((await fs.readdir(s.workRoot)).includes("tests"),false)
 })
+test("project-check profile re-binds nativeProjectId via CAS after authorization without changing policy",async()=>{
+  const {s,custody}=await fixture()
+  const deployment=new LinuxNativeCustody(path.join(s.root,"bootstrap"),[s.workRoot,s.worktreeParent])
+  const first=await prepareProjectChecks(s,deployment,custody,"checks-a",["node-test"],"native-old")
+  const firstRaw=(await deployment.read("project-check-profile","current"))!
+  assert.equal(JSON.parse(firstRaw).nativeProjectId,"native-old")
+
+  const second=await prepareProjectChecks(s,deployment,custody,"checks-b",["node-test"],"native-new")
+  assert.deepEqual(second.checks,first.checks)
+  assert.equal(second.executed,false);assert.equal(second.launchAuthorized,false)
+  const secondRaw=(await deployment.read("project-check-profile","current"))!
+  assert.equal(JSON.parse(secondRaw).nativeProjectId,"native-new")
+  assert.equal(JSON.parse(secondRaw).sourceRoot,s.workRoot)
+  assert.equal(second.profileDigest,createHash("sha256").update(secondRaw).digest("hex"))
+
+  // Original intent replay rebinds to the current native project too and is idempotent once bound.
+  const replay=await prepareProjectChecks(s,deployment,custody,"checks-a",["node-test"],"native-new")
+  assert.deepEqual(replay,second)
+  assert.equal(await deployment.read("project-check-profile","current"),secondRaw)
+
+  // Denied authorization leaves the protected deployment record untouched.
+  await assert.rejects(()=>prepareProjectChecks(s,deployment,custody,"checks-c",["node-test"],"native-third",
+    {authorize:async()=>{throw new ProjectPreparationHold("PROJECT_PREPARATION_FORBIDDEN")}}),/FORBIDDEN/)
+  assert.equal(await deployment.read("project-check-profile","current"),secondRaw)
+})
+test("project-check nativeProjectId rebind still holds on any policy difference or template profile",async()=>{
+  const {s,custody}=await fixture()
+  const deployment=new LinuxNativeCustody(path.join(s.root,"bootstrap"),[s.workRoot,s.worktreeParent])
+  await prepareProjectChecks(s,deployment,custody,"checks-a",["node-test"],"native-old")
+  const baseline=(await deployment.read("project-check-profile","current"))!
+
+  // Different recipe set under a new or original intent is a policy conflict, never a rebind.
+  await assert.rejects(()=>prepareProjectChecks(s,deployment,custody,"checks-b",["python-unittest"],"native-new"),/POLICY_CONFLICT/)
+  await assert.rejects(()=>prepareProjectChecks(s,deployment,custody,"checks-a",["python-unittest"],"native-new"),/POLICY_CONFLICT/)
+  assert.equal(await deployment.read("project-check-profile","current"),baseline)
+
+  // A different protected policy (e.g. changed argv under the same check id) is never overwritten.
+  const altered=JSON.parse(baseline);altered.checks[0].args=["--test","other"]
+  const alteredRaw=contextJSON(altered)
+  await deployment.replace("project-check-profile","current",createHash("sha256").update(baseline).digest("hex"),alteredRaw)
+  await assert.rejects(()=>prepareProjectChecks(s,deployment,custody,"checks-c",["node-test"],"native-new"),/POLICY_CONFLICT/)
+  assert.equal(await deployment.read("project-check-profile","current"),alteredRaw)
+
+  // An installed project-check-template forbids nativeProjectId rebind of the explicit profile.
+  await deployment.retain("project-check-template","current","{}")
+  await assert.rejects(()=>prepareProjectChecks(s,deployment,custody,"checks-c",["node-test"],"native-new"),/POLICY_CONFLICT/)
+  assert.equal(await deployment.read("project-check-profile","current"),alteredRaw)
+})
 test("packaged non-Node host resolves a compatible Node from the explicit Linux PATH",async()=>{
   const {s,custody}=await fixture()
   const deployment=new LinuxNativeCustody(path.join(s.root,"bootstrap"),[s.workRoot,s.worktreeParent])
@@ -280,6 +329,108 @@ test("packaged non-Node host resolves a compatible Node from the explicit Linux 
     else process.env.PATH=oldPath
   }
 })
+test("task validation hold never poisons intentId in custody; same-intent corrected retry publishes cleanly and later edits give TASK_PREPARATION_CONFLICT",async()=>{
+  const {s,witness}=await fixture(),signal=new AbortController().signal
+  const custody=new LinuxNativeCustody(path.join(s.root,"native-unit-t4"),[s.workRoot,s.worktreeParent])
+  await custody.initialize()
+  const nativeLocal:any={session:{get:async()=>({id:s.sessionID,location:{directory:s.workRoot}})}}
+  const prep=new ProjectPreparation(s,custody,witness,nativeLocal)
+  const keyOf=(intent:string)=>contextJSON([s.storeId,s.projectId,s.controllerId,s.sessionID,intent])
+
+  const snapshot=await witness.observeSource(s.workRoot,s.repositoryId,randomUUID(),signal)
+  await witness.retainSource(s.workRoot,snapshot,signal)
+  await custody.retain("prepared-project",keyOf("project-v1"),contextJSON({
+    formatVersion:1,intentId:"project-v1",snapshot,
+    profileRecord:{formatVersion:1,family:"profiles",key:{projectId:s.projectId,profileId:randomUUID(),revision:0},payload:{}},
+  }))
+
+  const requestId=randomUUID()
+  const clauseRef=(clauseId:string)=>({kind:"clause",
+    revision:{document:{projectId:s.projectId,documentId:randomUUID()},revisionId:randomUUID()},
+    revisionDigest:"a".repeat(64),clauseId,contentDigest:"b".repeat(64)})
+  const refs=["A","B","C"].map(clauseRef)
+  const selector=(clauseId:string)=>({approvalRequestId:requestId,clauseId})
+  const plannedCase=(id:string)=>({id,scenario:"Contract scenario "+id,expected:"Contract expected "+id,
+    testId:"test:"+id,method:"automated",boundary:"native",stage:"acceptance",laterStageReason:null})
+
+  const commands:string[]=[]
+  const channelFor=(readsHandler:(operation:string,subject:any)=>any):BoundWorkChannel=>({
+    scope:"controller",projectID:s.projectId,
+    send:async(route:string,raw:string)=>{
+      const msg=JSON.parse(raw)
+      if(route==="commands"){
+        commands.push(msg.operation)
+        return JSON.stringify({kind:"settled",outcome:{kind:"success"}})
+      }
+      return JSON.stringify(readsHandler(msg.operation,msg.subject))
+    },
+  } as any)
+  const knowledge=channelFor((operation,subject)=>{
+    if(operation==="read_resolution")return {kind:"read",data:{record:{family:"resolutions",key:subject.id,
+      payload:{answer:{kind:"approve"},approved:refs}}}}
+    if(operation==="read_request")return {kind:"read",data:{record:{family:"requests",key:subject.id,
+      payload:{projectId:s.projectId,packet:{items:refs.map(target=>({target})),contexts:[],dependencies:[]}}}}}
+    if(operation==="read_manifest")return {kind:"read",data:{record:{family:"manifests",key:subject.id}}}
+    throw new Error("unexpected knowledge read "+operation)
+  })
+  const work=channelFor((operation)=>{
+    if(operation==="list_work_records")return {kind:"read",data:{items:[],nextCursor:null}}
+    throw new Error("unexpected work read "+operation)
+  })
+
+  const baseTerms={intentId:"evreg-t4-umbrella-v1",projectIntentId:"project-v1",taskId:null,revision:"0",
+    title:"Integration umbrella task",approvalRequestIds:[requestId],objective:"Integrate all approved parts",
+    scope:{read:"Approved inputs",write:"Own worktree",decision:"Integration details",exclusions:["Other tasks"]},
+    constraints:["Keep tests green"],verificationProfile:"contract-coverage-v1",
+    reviewScope:"Whole integration and adequacy of tests",acceptanceRationale:"Exact evidence required",
+    escalation:["Hold on conflict"],expectedOutput:"Integrated candidate and test evidence",
+    dependencies:[],assessmentRationale:"All three contract clauses assessed"}
+
+  // 1) Defective coverage (clause C omitted, like the stand's first t4 attempt): fails validation
+  // with CLAUSE_DISPOSITION_REQUIRED and must not write task-preparation into custody or dispatch commands.
+  const defective={...baseTerms,
+    criteria:[{id:"c1",statement:"Cover A and B",clauses:[selector("A"),selector("B")],cases:[plannedCase("case-ab")]}],
+    contextualClauses:[]}
+  await assert.rejects(()=>prep.task(defective,work,knowledge,signal),/CLAUSE_DISPOSITION_REQUIRED/)
+  assert.equal(await custody.read("task-preparation",keyOf(baseTerms.intentId)),undefined,"validation hold left no task-preparation in custody")
+  assert.equal(commands.length,0,"validation hold dispatched zero canonical commands")
+
+  // 2) Same intentId with corrected coverage (A+B in criteria, C justified contextual) succeeds.
+  const fixed={...baseTerms,
+    criteria:[{id:"c1",statement:"Cover A and B",clauses:[selector("A"),selector("B")],cases:[plannedCase("case-ab")]}],
+    contextualClauses:[{clause:selector("C"),reason:"Context-only clause for this integration slice"}]}
+  const preparedTask=await prep.task(fixed,work,knowledge,signal)
+  assert.equal(preparedTask.kind,"task-prepared")
+  assert.equal(preparedTask.launchAuthorized,false)
+  assert.ok(commands.includes("create_task_revision"),"canonical task revision created on corrected same-intent retry")
+  assert.ok(commands.includes("set_task_head"),"task head published on corrected same-intent retry")
+
+  // Identical retry remains idempotent and resumeTask recovers the retained original.
+  const commandCount=commands.length
+  const replay=await prep.task(fixed,work,knowledge,signal)
+  assert.deepEqual(replay.task,preparedTask.task,"identical retry keeps exact task identity")
+  // Same JSON values with permuted object key order (LLMs reorder keys on retry) must also replay identically.
+  const reorderedInput=JSON.parse(JSON.stringify(fixed,(_k,v)=>v&&typeof v==="object"&&!Array.isArray(v)
+    ?Object.fromEntries(Object.entries(v).reverse()):v))
+  const replayReordered=await prep.task(reorderedInput,work,knowledge,signal)
+  assert.deepEqual(replayReordered.task,preparedTask.task,"reordered JSON keys under same intentId replay identically")
+  const resumed=await prep.resumeTask(baseTerms.intentId,work,knowledge,signal)
+  assert.deepEqual(resumed.task,preparedTask.task,"resumeTask recovers retained original")
+
+  // 3) Different body under the already-retained intentId is a clear TASK_PREPARATION_CONFLICT,
+  // never opaque "protected native runtime unavailable" and never mutates custody or commands.
+  const beforeEditCommands=commands.length
+  await assert.rejects(()=>prep.task({...fixed,objective:"Changed authored meaning under same intent"},work,knowledge,signal),(e:any)=>{
+    assert.ok(e instanceof ProjectPreparationHold,"got ProjectPreparationHold, not opaque Error")
+    assert.equal(e.code,"TASK_PREPARATION_CONFLICT")
+    assert.ok(!e.message.includes("protected native runtime unavailable"),"message never blames native runtime availability")
+    assert.ok(e.message.includes("new intentId"),"guidance explains valid recovery choices")
+    return true
+  })
+  assert.equal(commands.length,beforeEditCommands,"conflicting edit dispatched no commands")
+  assert.ok(commandCount>=1)
+})
+
 test("foreign/assignment channels cannot prepare canonical settings",async()=>{
   const {s,custody,witness}=await fixture(),prep=new ProjectPreparation(s,custody,witness,native())
   const channel:any={scope:"assignment",projectID:s.projectId,send:async()=>{throw Error("must not dispatch")}}
@@ -519,6 +670,93 @@ test("cycle recovery_status reads live workerRecovery fields from getContext",as
   assert.equal(body.workerRecoveryStage,"worker-profile-identity")
   assert.deepEqual(body.lastWorkerReconstruction,{stage:"reconnect",held:true})
   assert.equal(body.continuation.sessionID,f.bindingSessionID)
+})
+
+test("cycle request_launch_order openOnly reopens existing order without new proposal and recovery_status exposes launchOrder and dispatchFrontiers",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"cycle-order-open-")),work=path.join(area,"work")
+  await fs.mkdir(work,{mode:0o700})
+  const orderCustody=new LinuxNativeCustody(path.join(area,"owner-orders"),[work])
+  const openCustody=new LinuxNativeCustody(path.join(area,"order-open-delivery"),[work])
+  await orderCustody.initialize();await openCustody.initialize()
+  const scope={storeId:randomUUID(),projectId:randomUUID(),controllerId:randomUUID(),sessionID:"ses_cycle_binding_controller"}
+  const order=new NativeOwnerOrder(orderCustody,scope)
+  const planId=randomUUID(),taskId=randomUUID(),proposalId=randomUUID()
+  const planRefJSON=contextJSON({family:"dispatch-plans",key:{projectId:scope.projectId,id:planId},digest:"a".repeat(64)})
+  const taskRef=contextJSON({family:"task-revisions",key:{projectId:scope.projectId,taskId,revision:{value:"0"}},digest:"b".repeat(64)})
+  const proposal=await order.propose({proposalId,planRefJSON,tasks:[{taskJSON:taskRef,after:[]}]})
+
+  const f=cycleFixture()
+  f.c.launchAdmission={order} as unknown as NativeLaunchAdmission
+  f.c.orderCustody=orderCustody;f.c.orderOpenCustody=openCustody;f.c.orderScope=scope
+  f.c.orderStatus="selected-plan-activated"
+
+  // No owner selection yet: openOnly opens the existing proposal and reports selected=false, never proposes.
+  const r1=JSON.parse((await f.call("writhelm_request_launch_order",{openOnly:true},f.actual)).content.split("\n")[0]!)
+  assert.equal(r1.openRequested,true)
+  assert.equal(r1.proposalId,proposalId)
+  assert.equal(r1.orderSelected,false)
+  assert.equal(f.calls.propose.length,0,"openOnly never calls launchAdmission.propose")
+  const openDelivery=new OrderOpenDelivery(openCustody)
+  const p1=await openDelivery.pending(scope.sessionID)
+  assert.ok(p1,"unacknowledged open intent is visible to GUI")
+  assert.equal(p1!.proposalId,proposalId)
+  await openDelivery.acknowledge(scope.sessionID,p1!.token)
+  // Fixed per-session pointer inventory: both pointer files now exist and further request+ack cycles never add files.
+  const countBefore=(await fs.readdir(openCustody.root)).filter(n=>n.endsWith(".json")).length
+  assert.equal(countBefore,2)
+  await f.call("writhelm_request_launch_order",{openOnly:true},f.actual)
+  const pAgain=await openDelivery.pending(scope.sessionID)
+  assert.ok(pAgain&&pAgain.token.length>0)
+  assert.notEqual(pAgain!.token,p1!.token,"each explicit open request mints a fresh token")
+  await openDelivery.acknowledge(scope.sessionID,pAgain!.token)
+  assert.equal(await openDelivery.pending(scope.sessionID),undefined,"acknowledged token never reopens")
+  await openDelivery.acknowledge(scope.sessionID,pAgain!.token)
+  assert.equal(await openDelivery.pending(scope.sessionID),undefined,"repeated ack is idempotent")
+  assert.equal((await fs.readdir(openCustody.root)).filter(n=>n.endsWith(".json")).length,countBefore,"pointer-only records keep file count constant")
+
+  // Cross-chat isolation: another chat's sessionID cannot read or open this chat's pending intent.
+  assert.equal(await openDelivery.pending("ses_other_chat_order"),undefined)
+  await openDelivery.request("ses_other_chat_order",proposalId,proposal.proposalDigest)
+  assert.equal(await openDelivery.pending("ses_other_chat_order").then(v=>v!.proposalId),proposalId)
+  assert.equal(await openDelivery.pending(scope.sessionID),undefined,"other chat's intent does not touch this chat's pointer")
+
+  // Owner selects: openOnly now reports orderSelected=true with explicit do-not-ask instruction.
+  await order.select(proposalId,proposal.proposalDigest,null)
+  const r2Text=(await f.call("writhelm_request_launch_order",{openOnly:true},f.actual)).content
+  const r2=JSON.parse(r2Text.split("\n")[0]!)
+  assert.equal(r2.orderSelected,true)
+  assert.match(r2Text,/ALREADY selected/)
+  assert.equal(f.calls.propose.length,0)
+
+  // recovery_status surfaces live launchOrder summary and active frontier failures (redacting wh1 secrets).
+  const frontier={get lastFailure(){return new Error("NATIVE_EXECUTION_BASE_URL_REFUSED token wh1.secret.value") as Error}}
+  f.c.canonicalDispatch={active:new Map([[planId,frontier]])} as unknown as CanonicalDispatchActivation
+  const status=JSON.parse((await f.call("writhelm_recovery_status",{},f.actual)).content)
+  assert.equal(status.launchOrder.selected,true)
+  assert.equal(status.launchOrder.proposalId,proposalId)
+  assert.equal(status.orderStatus,"selected-plan-activated")
+  assert.match(status.launchOrderMessage,/ALREADY selected/)
+  assert.equal(status.activeFrontierCount,1)
+  assert.equal(status.dispatchFrontiers.length,1)
+  assert.equal(status.dispatchFrontiers[0].planId,planId)
+  assert.ok(!status.dispatchFrontiers[0].message.includes("wh1.secret"),"wh1 secret never leaks into dispatchFrontiers")
+  assert.match(status.dispatchFrontiers[0].message,/NATIVE_EXECUTION_BASE_URL_REFUSED/)
+  assert.match(status.dispatchFrontiers[0].message,/\[redacted\]/)
+
+  // Nonexistent proposal chat: openOnly answers explicitly without throwing or proposing.
+  const g=cycleFixture()
+  const gScope={storeId:randomUUID(),projectId:randomUUID(),controllerId:randomUUID(),sessionID:g.bindingSessionID}
+  g.c.launchAdmission={order:new NativeOwnerOrder(orderCustody,gScope)} as unknown as NativeLaunchAdmission
+  g.c.orderCustody=orderCustody;g.c.orderOpenCustody=openCustody;g.c.orderScope=gScope
+  const empty=JSON.parse((await g.call("writhelm_request_launch_order",{openOnly:true},g.actual)).content)
+  assert.equal(empty.openRequested,false)
+  assert.equal(empty.reason,"NO_LAUNCH_ORDER_PROPOSAL")
+
+  // Invalid inputs still refuse before propose.
+  await assert.rejects(()=>f.call("writhelm_request_launch_order",{openOnly:"yes"},f.actual))
+  await assert.rejects(()=>f.call("writhelm_request_launch_order",{planId:"bad",edges:[]},f.actual))
+  assert.equal(f.calls.propose.length,0)
 })
 
 test("cycle prepare_dispatch refreshes allowed checks without duplicates and computes verificationConfigured",async()=>{
@@ -773,4 +1011,37 @@ test("resolveSatelliteGitExecutable keeps a capable pinned git path and refuses 
   // Malformed pin metadata refuses closed rather than probing arbitrary executables.
   await assert.rejects(()=>resolveSatelliteGitExecutable({path:gitPath,sha256:"not-a-sha"},signal))
   await assert.rejects(()=>resolveSatelliteGitExecutable({path:"relative/git",sha256},signal))
+})
+
+test("recovery_status note and primaryInstructions reflect G1 baseURL policy (no https-or-loopback-only rule) and keep wh1 redaction",async()=>{
+  const {primaryInstructions}=await import("../src/native-primary.js")
+  assert.ok(!/https or loopback http|must be https or loopback|loopback http only/.test(primaryInstructions))
+  assert.ok(primaryInstructions.includes("baseURL policy"))
+
+  const f=cycleFixture(),planId=randomUUID()
+  f.c.launchAdmission={order:undefined} as unknown as NativeLaunchAdmission
+
+  const genericFailure=new Error("native runtime unavailable or forbidden")
+  f.c.canonicalDispatch={active:new Map([[planId,{lastFailure:genericFailure}]])} as unknown as CanonicalDispatchActivation
+  const genericStatus=JSON.parse((await f.call("writhelm_recovery_status",{},f.actual)).content)
+  assert.equal(genericStatus.dispatchFrontiers.length,1)
+  assert.ok(genericStatus.dispatchFrontiers[0].note,"generic nativeUnavailable includes explanatory note")
+  assert.ok(!/https or loopback http|loopback http only|must be https/.test(genericStatus.dispatchFrontiers[0].note),genericStatus.dispatchFrontiers[0].note)
+  assert.match(genericStatus.dispatchFrontiers[0].note,/http: or https:/)
+  assert.ok(!JSON.stringify(genericStatus).includes("https or loopback http"))
+
+  const specific=new Error("NATIVE_EXECUTION_BASE_URL_REFUSED: execution model baseURL must not contain a query string. No execution profile provisioned.")
+  ;(specific as any).code="NATIVE_EXECUTION_BASE_URL_REFUSED"
+  f.c.canonicalDispatch={active:new Map([[planId,{lastFailure:specific}]])} as unknown as CanonicalDispatchActivation
+  const specificStatus=JSON.parse((await f.call("writhelm_recovery_status",{},f.actual)).content)
+  assert.equal(specificStatus.dispatchFrontiers[0].code,"NATIVE_EXECUTION_BASE_URL_REFUSED")
+  assert.match(specificStatus.dispatchFrontiers[0].message,/query string/)
+  assert.equal(specificStatus.dispatchFrontiers[0].note,undefined,"specific coded refusal is not mislabelled generic nativeUnavailable")
+
+  const tokenLeaky=new Error("NATIVE_EXECUTION_BASE_URL_REFUSED: refused query token wh1.supersecrettoken12345 in endpoint")
+  ;(tokenLeaky as any).code="NATIVE_EXECUTION_BASE_URL_REFUSED"
+  f.c.canonicalDispatch={active:new Map([[planId,{lastFailure:tokenLeaky}]])} as unknown as CanonicalDispatchActivation
+  const leakyStatusRaw=(await f.call("writhelm_recovery_status",{},f.actual)).content
+  assert.ok(!leakyStatusRaw.includes("wh1."),"wh1 token never leaks into recovery_status output")
+  assert.ok(JSON.parse(leakyStatusRaw).dispatchFrontiers[0].message.includes("[redacted]"))
 })

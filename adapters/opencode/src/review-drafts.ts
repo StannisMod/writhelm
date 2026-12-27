@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto"
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
-import { Fault, requireThat } from "./contracts.js"
+import { Fault, MAX_REVIEW_COMMENTS, requireThat } from "./contracts.js"
 import type { LinuxNativeCustody } from "./native-runtime-custody.js"
 
 export type DraftScope=Readonly<{storeId:string;projectId:string;controllerId:string;sessionID:string;
@@ -10,7 +10,7 @@ export type DraftScope=Readonly<{storeId:string;projectId:string;controllerId:st
 export type DraftContent={comments:readonly {readonly itemId:string;readonly text:string}[];reason:string}
 const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
 export function validateDraft(value:DraftContent,items:ReadonlySet<string>){
-  requireThat(Array.isArray(value.comments)&&value.comments.length<=16&&
+  requireThat(Array.isArray(value.comments)&&value.comments.length<=MAX_REVIEW_COMMENTS&&
     new Set(value.comments.map(c=>c.itemId)).size===value.comments.length)
   for(const c of value.comments)requireThat(Object.keys(c).sort().join(",")==="itemId,text"&&items.has(c.itemId)&&
     typeof c.text==="string"&&c.text.isWellFormed()&&Buffer.byteLength(c.text)<=4096)

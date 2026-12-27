@@ -18,7 +18,7 @@ import type {IncidentStage} from "./planner-incidents.js"
 import {ImportPresentation} from "./contracts.js"
 import {PlannerServiceIpc} from "./contracts.js"
 import {importPanel} from "./import-panel.js"
-import {servicePanel} from "./service-panel.js"
+import {servicePanel, connectionSettingsPanel} from "./service-panel.js"
 
 /** E-g-3 (owner directive 2026-12-17, the toast-storm postmortem): one toast per error class
  * per process for the automatic surfaces. The storm measured on a booting serve came from
@@ -97,22 +97,9 @@ export default Plugin.define({ main, stores:{
     if(held)throw Error("incident delivery held")
   }
   // Notification failure must not change the original IPC result, especially a settled answer.
-  const observed=<T extends object>(bridge:T,mounted:NonNullable<ReturnType<typeof ctx.sessions.current>>,stage:IncidentStage):T=>
-    new Proxy(bridge,{get(target,key){
-      const method=Reflect.get(target,key)
-      if(typeof method!=="function")return method
-      const notify=(code="UNAVAILABLE")=>void report(mounted,stage,code).catch(()=>{
-        /* E-g-3: a held incident stays in the session outbox and retries on the next poll; a
-         * background delivery hold is never a toast. */
-      })
-      return async(...args:unknown[])=>{
-        try{
-          const result=await method.apply(target,args)
-          if(result?.ok===false)notify(result.code)
-          return result
-        }catch(error){notify();throw error}
-      }
-    }})
+  // Read-only panel polls intentionally do NOT report incidents into the model inbox: a transient
+  // STALE_VIEW/UNAVAILABLE read is a local UI state, never a model turn. Planner delivery incidents
+  // below come only from approval delivery polls and explicit review fault callbacks.
   createEffect(()=>{
     const current=ctx.sessions.current();if(!current)return
     let closed=false,busy=false,opened=false
@@ -136,16 +123,30 @@ export default Plugin.define({ main, stores:{
   })
   createEffect(()=>{
     const current=ctx.sessions.current();if(!current)return
-    let closed=false,busy=false,last=""
+    let closed=false,busy=false,last="",lastOpenToken=""
     const poll=async()=>{
       if(closed||busy||bridgeThrottled()||ctx.sessions.current()?.key!==current.key)return
       busy=true
       try{
         const session:Session={key:current.key,id:current.id,server:current.server.id,directory:current.directory,
           projectRoot:current.project?.worktree??current.directory}
-        const result=await observed(writhelmMain(OwnerOrderPresentation),current,"owner-order").view({session})
+        const result=await writhelmMain(OwnerOrderPresentation).view({session})
         bridgeRecovered()
-        if(closed||ctx.sessions.current()?.key!==current.key||!result.ok||!result.pageJSON)return
+        if(closed||ctx.sessions.current()?.key!==current.key)return
+        // Explicit open requests for this chat's existing launch-order panel (planner tool call on
+        // the owner's request), polled on the same effect without a second background timer. Shown
+        // tokens are acknowledged so a manual close by the owner is never overridden by polls.
+        try{
+          const openRes=await writhelmMain(OwnerOrderPresentation).requested({session})
+          if(!closed&&ctx.sessions.current()?.key===current.key&&openRes.ok&&openRes.pageJSON){
+            const openView=JSON.parse(openRes.pageJSON)
+            if(typeof openView?.token==="string"&&openView.token){
+              if(openView.token!==lastOpenToken){lastOpenToken=openView.token;ctx.layout.open(`${ctx.id}:owner-order`,current)}
+              await writhelmMain(OwnerOrderPresentation).shown({session,token:openView.token})
+            }
+          }
+        }catch{/* local open-intent delivery hiccup: next poll retries, never an incident or toast */}
+        if(!result.ok||!result.pageJSON)return
         const view=JSON.parse(result.pageJSON)
         if(!view.selected&&view.proposalDigest!==last){last=view.proposalDigest;ctx.layout.open(`${ctx.id}:owner-order`,current)}
       }catch{bridgeFailed()/* E-g-3: missing authority/host delivery stays a hold on the status surfaces, never a toast */}
@@ -213,7 +214,7 @@ export default Plugin.define({ main, stores:{
     async(session,ref)=>{
       ctx.stores?.reviewLink(props.session).set({reference:approvalReference(ref)})
        const result=await writhelmMain(ApprovalPresentation).shown({session,requestId:ref.requestId,requestDigest:ref.requestDigest,packetDigest:ref.packetDigest,language:ctx.locale?.locale()||"ru"});if(!result.ok)throw Error("approval rendering acknowledgement held")
-      },observed(writhelmMain(ReviewDrafts),props.session,"review-operation"),()=>ctx.locale?.locale()||"ru",async(session,ref,message)=>{
+      },writhelmMain(ReviewDrafts),()=>ctx.locale?.locale()||"ru",async(session,ref,message)=>{
       const mounted=props.session
       if(mounted.key!==session.key||mounted.id!==session.id)return
       ctx.layout.close(`${ctx.id}:review`,mounted)
@@ -231,7 +232,12 @@ export default Plugin.define({ main, stores:{
   ctx.add(Panel,{id:"owner-order",region:"side",wide:true,
     list:input=>input.open.includes("owner-order")?[{id:"owner-order",title:"Порядок запуска Writhelm",closable:"compact",fallback:true}]:[],
     render:props=>ownerOrderPanel(()=>({key:props.session.key,id:props.session.id,server:props.session.server.id,
-      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),observed(writhelmMain(OwnerOrderPresentation),props.session,"owner-order"))})
+      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),writhelmMain(OwnerOrderPresentation),async(bound)=>{
+      const mounted=props.session
+      if(mounted.key!==bound.key||mounted.id!==bound.id)return
+      ctx.layout.close(`${ctx.id}:owner-order`,mounted)
+      toast({title:"Порядок запуска выбран",description:"Выбор сохранён. Планировщик продолжит работу.",variant:"success"})
+    })})
   const importTab:PanelTab={id:"import",title:"Импорт знаний · Writhelm",closable:"compact",fallback:true}
   ctx.add(Panel,{id:"import",region:"side",wide:true,
     list:input=>input.open.includes("import")?[importTab]:[],
@@ -252,25 +258,35 @@ export default Plugin.define({ main, stores:{
   ctx.add(Command,()=>({id:"planner-service",title:"Writhelm · Сервис",enabled:!!ctx.sessions.current(),
     run:()=>{const session=ctx.sessions.current();if(session)ctx.layout.open(`${ctx.id}:planner-service`,session)}}))
   const workTab: PanelTab = { id:"work",title:"Writhelm governed work",closable:"compact",fallback:true }
+  // Raw canonical work records are an operator diagnostic view, kept out of the owner's command palette.
   ctx.add(Panel,{ id:"work",region:"side",wide:true,list:input=>input.open.includes("work")?[workTab]:[],render:props=>workPanel(():Session=>({
     key:props.session.key,id:props.session.id,server:props.session.server.id,directory:props.session.directory,
-    projectRoot:props.session.project?.worktree??props.session.directory }),observed(writhelmMain(Review),props.session,"review-operation")) })
-  ctx.add(Command,()=>({ id:"work",title:"Writhelm tasks and governed workflow",enabled:!!ctx.sessions.current(),
+    projectRoot:props.session.project?.worktree??props.session.directory }),writhelmMain(Review)) })
+  ctx.add(Command,()=>({ id:"work",title:"Writhelm tasks and governed workflow",hidden:true as const,enabled:!!ctx.sessions.current(),
     run:()=>{const s=ctx.sessions.current();if(s)ctx.layout.open(`${ctx.id}:work`,s)} }))
+  // Manual profile/key/store tooling lives outside contract approval and outside the palette.
+  ctx.add(Panel,{id:"connection-tools",region:"side",wide:true,
+    list:input=>input.open.includes("connection-tools")?[{id:"connection-tools",title:"Writhelm · Подключение и хранилище",closable:"compact" as const,fallback:true as const}]:[],
+    render:props=>connectionSettingsPanel(()=>({key:props.session.key,id:props.session.id,server:props.session.server.id,
+      directory:props.session.directory,projectRoot:props.session.project?.worktree??props.session.directory}),writhelmMain(Review),toast)})
+  ctx.add(Command,()=>({id:"connection-tools",title:"Writhelm · Подключение и хранилище (оператор)",hidden:true as const,
+    slash:{name:"writhelm_connection_tools"},enabled:!!ctx.sessions.current(),
+    run:()=>{const s=ctx.sessions.current();if(s)ctx.layout.open(`${ctx.id}:connection-tools`,s)}}))
   // Human planner registration on the user's own serve (H1-PLANNER-REGISTRATION-001): the slash
   // command and the new-chat offer name only the current chat's session id and directory. The
   // main boundary fills this app's own serve credentials itself and the service re-reads that
   // serve before any binding is written, so no window input can name a URL, a credential or
   // another serve's session. One invocation is one registration intent; a failure never leaves
   // partial state to retry silently.
+  const folderOf=(dir:string)=>dir.split(/[\\/]/).filter(Boolean).pop()||"проект"
   const plannerRegistrationError=(error:unknown,session:{id:string;directory:string})=>{
     const detail=String((error as {message?:unknown})?.message??"")
     // E-g-7 (owner directive 2026-12-17): a registration failure is never a dead end — the
     // toast carries the explicit retry, and re-running the idempotent registration is safe.
     toast({variant:"error",title:"Регистрация не выполнена",
       description:detail.includes("no-sidecar-serve-credentials")?
-        "Учётные данные собственного serve приложения недоступны; регистрация невозможна.":
-        "Регистрация не выполнена ("+(detail.split(":")[0]||"UNAVAILABLE")+").",
+        "Учётные данные сервиса приложения недоступны; повторная регистрация сейчас невозможна.":
+        "Регистрация не выполнена. Нажмите «Повторить» — повторная попытка безопасна.",
       actions:[{label:"Повторить",run:()=>{void registerPlanner(session)}}]})
   }
   let plannerRegisterPending=false
@@ -286,7 +302,7 @@ export default Plugin.define({ main, stores:{
       const view=JSON.parse(result.pageJSON)
       if(view?.kind!=="planner-registered"||typeof view.projectId!=="string"){plannerRegistrationError(Error("UNAVAILABLE"),session);return}
       toast({variant:"success",title:"Сессия зарегистрирована как планировщик Writhelm",
-        description:"Проект "+view.projectId.slice(0,8)+". Дальнейшая работа — в чате."})
+        description:"Проект «"+folderOf(session.directory)+"» зарегистрирован. Дальнейшая работа — в чате."})
     }catch(error){bridgeFailed();plannerRegistrationError(error,session)}finally{plannerRegisterPending=false}
   }
   ctx.add(Command,()=>{const session=ctx.sessions.current()
@@ -342,7 +358,7 @@ export default Plugin.define({ main, stores:{
       const created=await ctx.servers.get("sidecar")?.client.session.get({sessionID:current.id})
       if(!ctx.sessions.list().some(s=>s.key===current.key))return
       if(typeof created?.time.created!=="number"||created.time.created<registrationBaseline)return
-      const folder=directory.split("/").filter(Boolean).pop()??directory
+      const folder=directory.split(/[\\/]/).filter(Boolean).pop()??directory
       // Rule B's project gate: the main boundary resolves the canonical project this chat
       // lives in. An unavailable answer never offers — the command remains the honest
       // path — and a failure never leaves partial state to retry silently.
@@ -470,7 +486,7 @@ export default Plugin.define({ main, stores:{
   ctx.add(LinkHandler, { priority: 50, match: link => ownsReviewReference(link.href), exists: link => !!exactLink(link.href) && !!link.session && link.session.key === ctx.sessions.current()?.key, open: link => {
     const target = exactLink(link.href), session = link.session
     if (!target || !session || session.key !== ctx.sessions.current()?.key) {
-      toast({ variant: "error", title: "Invalid or stale Writhelm request reference", description: "No request was opened. Use an exact reference in its originating session." })
+      toast({ variant: "error", title: "Ссылка на запрос недействительна или устарела", description: "Запрос не открыт. Перейдите по ссылке из того чата, где он был прислан." })
       return
     }
     const previous=links()[session.key]

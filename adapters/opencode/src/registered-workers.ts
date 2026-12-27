@@ -2,7 +2,7 @@
 import * as fs from "node:fs/promises"
 import { constants } from "node:fs"
 import path from "node:path"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { setTimeout as wait } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
@@ -18,7 +18,7 @@ import { NativeCredentialRegistry } from "./native-credentials.js"
 import { ProtectedNativeBridge } from "./native-bridge.js"
 import { NativeContextPolicy, reviewerToolAllowed } from "./native-context-policy.js"
 import { NativeContextSources, NativeContextProvenanceHold } from "./native-context-source.js"
-import { NativeInitialAdapter } from "./native-initial.js"
+import { NativeInitialAdapter, decodeNativeExecutionDeployment } from "./native-initial.js"
 import { NativeInitialStart } from "./native-initial-start.js"
 import { NativePassiveWorkers } from "./native-passive-worker.js"
 import { NativeResultRetention } from "./native-result-retention.js"
@@ -40,6 +40,8 @@ import { NativeCandidateReviewLifecycle } from "./native-candidate-review.js"
 import { NativeAutomaticCandidateReview } from "./native-automatic-review.js"
 import { NativeProjectChecks, bindProjectCheckTemplate, decodeProjectCheckProfile, type ProjectCheckProfile } from "./native-project-checks.js"
 import { ProjectPreparation, type PreparationScope } from "./project-preparation.js"
+import { prepareProjectChecks } from "./project-check-preparation.js"
+import type { CandidateDeliveryProfile } from "./native-result-retention.js"
 import type { WorkerRecoveryReport } from "./native-worker-coordinator.js"
 import { exactLink } from "./link.js"
 import { listenNativeTransport } from "./native-transport.js"
@@ -178,6 +180,202 @@ const listingCacheKey = Symbol.for("dev.writhelm.registered-worker-listing-v1")
 const workerContexts = () => processMap<ContextEntry>(workerContextsKey)
 const workerPending = () => processMap<Promise<ContextEntry>>(workerPendingKey)
 const recoveryFlights = () => processMap<Promise<void>>(recoveryFlightsKey)
+
+// --- Hot-swap module delegate box (H1-WORKER-LAUNCH-ENV-001 AC6) ---
+// RegisteredWorkerContext, workersState.passive, canonicalDispatch (and its active frontiers/timers)
+// are process-global singletons per controller that survive plugin hot-swap in globalThis. Domain-logic
+// calls made through their long-lived closures route through ONE immutable delegate object stored on
+// globalThis. A new plugin module generation swaps `box.current` by reference and installs (once per
+// context) thin call-time indirection seams on the already-existing instances. It never deletes
+// workerContexts entries, never creates contexts/frontiers/timers/subscriptions, never touches custody
+// or session permissions, and performs no I/O during delegate refresh.
+
+export interface RegisteredWorkerDelegates {
+  readonly generation: string
+  provisionHarnessExecutionDeployment: typeof provisionHarnessExecutionDeployment
+  decodeNativeExecutionDeployment: typeof decodeNativeExecutionDeployment
+  createProjectChecks: (...args: ConstructorParameters<typeof NativeProjectChecks>) => NativeProjectChecks
+  prepareProjectChecks: typeof prepareProjectChecks
+  createInitialStart: (...args: ConstructorParameters<typeof NativeInitialStart>) => NativeInitialStart
+  startCandidateDeliveryLoop: typeof startCandidateDeliveryLoop
+}
+
+type RegisteredDelegateBox = { current: RegisteredWorkerDelegates; moduleGeneration: symbol }
+const registeredDelegateBoxKey = Symbol.for("dev.writhelm.registered-worker-delegate-box-v1")
+const moduleGenerationToken = Symbol("writhelm.registered-workers.module-generation")
+const registeredContextDelegateStatesKey = Symbol.for("dev.writhelm.registered-worker-context-delegate-states-v1")
+
+const localRegisteredWorkerDelegates = (): RegisteredWorkerDelegates => Object.freeze({
+  generation: randomUUID(),
+  provisionHarnessExecutionDeployment,
+  decodeNativeExecutionDeployment,
+  createProjectChecks: (...args: ConstructorParameters<typeof NativeProjectChecks>) => new NativeProjectChecks(...args),
+  prepareProjectChecks,
+  createInitialStart: (...args: ConstructorParameters<typeof NativeInitialStart>) => new NativeInitialStart(...args),
+  startCandidateDeliveryLoop,
+})
+
+function registeredDelegateBox(): RegisteredDelegateBox {
+  const global = globalThis as unknown as Record<symbol, RegisteredDelegateBox | undefined>
+  if (global[registeredDelegateBoxKey] === undefined) {
+    Object.defineProperty(globalThis, registeredDelegateBoxKey, {
+      value: { current: localRegisteredWorkerDelegates(), moduleGeneration: moduleGenerationToken },
+    })
+  }
+  return global[registeredDelegateBoxKey]!
+}
+
+export function currentRegisteredWorkerDelegates(): RegisteredWorkerDelegates {
+  return registeredDelegateBox().current
+}
+
+type CandidateDeliveryDelegateDeps = Readonly<{
+  client: OpenCodeClient
+  custody: LinuxNativeCustody
+  deployment: LinuxNativeCustody
+  witness: LinuxGitWitness
+  registry: NativeCredentialRegistry
+  candidateReview: NativeCandidateReviewLifecycle
+  controllerSessionID: string
+  sourceRoot: string
+  getProjectChecks: () => { profile: ProjectCheckProfile | undefined; digest: string | null }
+}>
+
+type ContextDelegateState = {
+  context: RegisteredWorkerContext
+  root: string
+  controllerSessionID: string
+  native: OpenCodeClient | undefined
+  forbiddenAreas: string[]
+  candidateDeps: CandidateDeliveryDelegateDeps | undefined
+  seamsBound: boolean
+}
+
+const contextDelegateStates = () => processMap<ContextDelegateState>(registeredContextDelegateStatesKey)
+
+function candidateDeliveryViaDelegates(deps: CandidateDeliveryDelegateDeps, profile: CandidateDeliveryProfile) {
+  const { profile: selectedChecks, digest: selectedDigest } = deps.getProjectChecks()
+  const projectPolicyCurrent = async () => {
+    const explicit = await deps.deployment.read("project-check-profile", "current"), template = await deps.deployment.read("project-check-template", "current")
+    if (explicit !== undefined && template !== undefined) return false
+    const raw = template ?? explicit
+    return (raw === undefined ? null : createHash("sha256").update(raw).digest("hex")) === selectedDigest
+  }
+  const delegates = currentRegisteredWorkerDelegates()
+  const projectChecks = selectedChecks ? delegates.createProjectChecks(deps.client, deps.custody, deps.witness, selectedChecks, async (job, signal) => {
+    if (!await projectPolicyCurrent()) nativeUnavailable()
+    const original = await deps.custody.read("candidate-operation", profile.operationId)
+    if (original === undefined) nativeUnavailable()
+    return deps.registry.candidateTestPermit(deps.controllerSessionID, original, profile.planRefJSON, JSON.stringify(job), signal)
+  }) : undefined
+  return delegates.startCandidateDeliveryLoop(deps.sourceRoot, deps.custody, deps.witness, deps.registry, deps.controllerSessionID,
+    { profile, pollMillis: 5000, canonicalReview: (selected, candidate, selection, signal) => deps.candidateReview.advance(selected, candidate, selection, signal),
+      checkAdmission: async (job) => job.command[0] !== "project-check-v1" || Boolean(projectChecks &&
+        await projectPolicyCurrent() && await projectChecks.current(job, profile.head)),
+      execute: async (job, signal) => {
+        if (job.command[0] === "project-check-v1") return projectChecks ? projectChecks.run(job, profile.head, signal) :
+          { outcome: "unavailable", output: "Protected project-check execution profile unavailable" }
+        if (job.command[0] !== "immutable-git-file-sha256-v1" || job.command.length !== 3) return { outcome: "unavailable", output: "Selected executor does not support this planned check" }
+        try { return await deps.witness.checkCandidateFile(deps.sourceRoot, { ...profile.head, ...job.candidate }, job.command[1]!, job.command[2]!, signal) }
+        catch { return { outcome: signal.aborted ? "cancelled" : "unavailable", output: "Immutable candidate/check observation unavailable" } }
+      } })
+}
+
+function contextDelegateStateFor(context: RegisteredWorkerContext, binding?: RegisteredSessionBinding,
+  known?: { root?: string; controllerSessionID?: string; native?: OpenCodeClient; forbiddenAreas?: readonly string[] }): ContextDelegateState {
+  const states = contextDelegateStates()
+  const existing = states.get(context.controllerId)
+  if (existing !== undefined) return existing
+  const passive = context.passive as unknown as { controllerSessionID?: string; native?: OpenCodeClient; config?: { worktreeParent?: string } } | undefined
+  const deploymentForbidden = (context.deployment as unknown as { forbiddenAreas?: readonly string[] }).forbiddenAreas
+  const forbiddenAreas = [...(known?.forbiddenAreas ?? (Array.isArray(deploymentForbidden) ? deploymentForbidden : [context.sourceRoot]))]
+  const worktreeParent = context.preparationScope?.worktreeParent ?? passive?.config?.worktreeParent
+  if (worktreeParent !== undefined && !forbiddenAreas.includes(worktreeParent)) forbiddenAreas.push(worktreeParent)
+  const native = known?.native ?? passive?.native
+  const root = known?.root ?? path.dirname(context.deployment.root)
+  const controllerSessionID = known?.controllerSessionID ?? binding?.sessionId ?? passive?.controllerSessionID ?? ""
+  const candidateDeps: CandidateDeliveryDelegateDeps | undefined = native !== undefined && context.witness !== undefined &&
+    context.preparationScope !== undefined && controllerSessionID.length > 0 ? {
+      client: native, custody: context.custody, deployment: context.deployment, witness: context.witness,
+      registry: context.registry, candidateReview: context.candidateReview, controllerSessionID,
+      sourceRoot: context.sourceRoot, getProjectChecks: () => context.getProjectChecks(),
+    } : undefined
+  const state: ContextDelegateState = {
+    context, root, controllerSessionID, native, forbiddenAreas, candidateDeps,
+    seamsBound: false,
+  }
+  states.set(context.controllerId, state)
+  return state
+}
+
+/** Pure synchronous installation of dynamic-dispatch seams on an existing context's instances.
+ * Dynamic properties (`provisionExecution`, `deploymentModel`, `create`) are plain own/prototype
+ * properties in every published generation; rebinding them reaches already-running frontiers that
+ * hold the old NativeWorkerPreparation/NativeInitialStart/CanonicalCandidateActivation closures. */
+function bindContextDelegateSeams(state: ContextDelegateState): void {
+  if (state.seamsBound) return
+  const context = state.context
+  const passive = context.passive as unknown as { provisionExecution?: (profileRecordJSON: string) => Promise<unknown> } | undefined
+  if (passive !== undefined && state.native !== undefined && state.controllerSessionID.length > 0) {
+    passive.provisionExecution = async (profileRecordJSON: string) => {
+      await currentRegisteredWorkerDelegates().provisionHarnessExecutionDeployment({
+        root: state.root, projectId: context.projectId, forbiddenAreas: [...state.forbiddenAreas],
+        sessionID: state.controllerSessionID, workRoot: context.sourceRoot, profileRecordJSON,
+      }, state.native!)
+    }
+  }
+  const initial = context.initial as unknown as { deploymentModel?: (profileJSON: string, deploymentJSON: string) => unknown }
+  if (typeof initial.deploymentModel === "function") {
+    initial.deploymentModel = (profileJSON, deploymentJSON) =>
+      currentRegisteredWorkerDelegates().decodeNativeExecutionDeployment(profileJSON, deploymentJSON)
+  }
+  if (context.canonicalCandidate !== undefined && state.candidateDeps !== undefined) {
+    const deps = state.candidateDeps
+    ;(context.canonicalCandidate as unknown as { create?: (profile: CandidateDeliveryProfile) => unknown }).create =
+      (profile) => candidateDeliveryViaDelegates(deps, profile)
+  }
+  state.seamsBound = true
+}
+
+function registerContextDelegateState(context: RegisteredWorkerContext, binding?: RegisteredSessionBinding,
+  known?: { root?: string; controllerSessionID?: string; native?: OpenCodeClient; forbiddenAreas?: readonly string[] }): ContextDelegateState {
+  const state = contextDelegateStateFor(context, binding, known)
+  bindContextDelegateSeams(state)
+  return state
+}
+
+/** Explicitly publish/refresh the process-wide current delegate object and bind all already-cached
+ * controller contexts (including contexts created by an older module generation). Synchronous,
+ * in-memory only: zero custody retain/replace, zero permission calls, zero timers/frontiers. */
+export function refreshRegisteredWorkerDelegates(overrides?: Partial<RegisteredWorkerDelegates>): RegisteredWorkerDelegates {
+  const next = overrides === undefined ? localRegisteredWorkerDelegates() :
+    Object.freeze({ ...localRegisteredWorkerDelegates(), ...overrides })
+  const box = registeredDelegateBox()
+  box.current = next
+  box.moduleGeneration = moduleGenerationToken
+  for (const entry of workerContexts().values()) {
+    try { registerContextDelegateState(entry.context, entry.binding) } catch { /* one malformed context never blocks others */ }
+  }
+  for (const state of contextDelegateStates().values()) {
+    try { bindContextDelegateSeams(state) } catch { /* best-effort seam installation, call-time box still current */ }
+  }
+  return next
+}
+
+/** Idempotent guard used on hot paths (getContext / ensureRegisteredWorkerContext): refreshes the box
+ * only when THIS module generation is not the generation currently published in the box (e.g. after
+ * hot-swap to this module), or when a pre-existing context has not yet had its seams bound. */
+export function ensureRegisteredWorkerDelegatesCurrent(): void {
+  const box = registeredDelegateBox()
+  if (box.moduleGeneration !== moduleGenerationToken) {
+    refreshRegisteredWorkerDelegates()
+    return
+  }
+  for (const entry of workerContexts().values()) {
+    const state = contextDelegateStates().get(entry.context.controllerId)
+    if (state === undefined || !state.seamsBound) registerContextDelegateState(entry.context, entry.binding)
+  }
+}
 
 /** Retained satellite controller directories, listed with a short cache: assignment admission
  * runs on ordinary session events too, so the common case (no worker machinery) costs one
@@ -439,8 +637,26 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
     // re-registration refreshes it only afterwards), so a legitimately-active receiver can
     // sit held until its next prompt re-runs exactly its own restore row.
     async sessionID => { await initial.restore(sessionID) }, true)
-  const initialStart = new NativeInitialStart(registry, initial, custody, deployment, binding.sessionId, binding.projectId,
-    launchAdmission, undefined)
+  // Stateless NativeInitialStart instances are issued per current delegate generation and cached by
+  // delegate identity; existing frontiers hold this stable proxy and always enter the current one.
+  const initialStartsByDelegate = new WeakMap<RegisteredWorkerDelegates, NativeInitialStart>()
+  const freshInitialStart = (): NativeInitialStart => {
+    const delegates = currentRegisteredWorkerDelegates()
+    let start = initialStartsByDelegate.get(delegates)
+    if (start === undefined) {
+      start = delegates.createInitialStart(registry, initial, custody, deployment, binding.sessionId, binding.projectId,
+        launchAdmission, undefined)
+      initialStartsByDelegate.set(delegates, start)
+    }
+    return start
+  }
+  const initialStart = {
+    run: (selectionJSON: string, actual: Parameters<NativeInitialStart["run"]>[1], startId?: string) =>
+      freshInitialStart().run(selectionJSON, actual, startId),
+    runController: (selectionJSON: string, startId: string, signal: AbortSignal) =>
+      freshInitialStart().runController(selectionJSON, startId, signal),
+    restoreController: (startId: string, signal: AbortSignal) => freshInitialStart().restoreController(startId, signal),
+  } as unknown as NativeInitialStart
   const plannerBundle = await registeredPlannerActivityFor(root, binding)
   const plannerStore = plannerBundle.store, plannerActivity = plannerBundle.activity
   const plannerProgress = new NativePlannerProgress(plannerActivity, registry, launchAdmission.order)
@@ -591,9 +807,7 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
       worktreeParent: p.worktreeParent, nativeProjectId, repositoryId: p.repositoryId,
       controllerId: binding.controllerId, hostId: locator.hostId, agents: passiveAgents }, witness,
       async profileRecordJSON => {
-        const profileKeyJSON = contextJSON(parse(profileRecordJSON).key)
-        if (await deployment.read("execution-profile", profileKeyJSON) !== undefined) return
-        await provisionHarnessExecutionDeployment({ root: controllerRootDir(root, binding.controllerId),
+        await currentRegisteredWorkerDelegates().provisionHarnessExecutionDeployment({ root: controllerRootDir(root, binding.controllerId),
           projectId: binding.projectId, forbiddenAreas: [...forbidden, p.worktreeParent], sessionID: binding.sessionId,
           workRoot: sourceRoot, profileRecordJSON }, serve.client)
       }, (selection, signal, assignmentId) => launchAdmission.preparation(selection, signal, assignmentId))
@@ -700,31 +914,8 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
     cycleBox.canonicalCandidate = new CanonicalCandidateActivation(custody, binding.projectId, binding.sessionId,
       (reference, signal) => registry.candidateDelivery(binding.sessionId, reference, signal),
       (reference, signal) => registry.candidateTestPlan(binding.sessionId, reference, signal),
-      profile => {
-        const { profile: selectedChecks, digest: selectedDigest } = getProjectChecks()
-        const projectPolicyCurrent = async () => {
-          const explicit = await deployment.read("project-check-profile", "current"), template = await deployment.read("project-check-template", "current")
-          if (explicit !== undefined && template !== undefined) return false
-          const raw = template ?? explicit
-          return (raw === undefined ? null : createHash("sha256").update(raw).digest("hex")) === selectedDigest
-        }
-        const projectChecks = selectedChecks ? new NativeProjectChecks(serve.client, custody, witness, selectedChecks, async (job, signal) => {
-          if (!await projectPolicyCurrent()) nativeUnavailable()
-          const original = await custody.read("candidate-operation", profile.operationId)
-          if (original === undefined) nativeUnavailable()
-          return registry.candidateTestPermit(binding.sessionId, original, profile.planRefJSON, JSON.stringify(job), signal)
-        }) : undefined
-        return startCandidateDeliveryLoop(sourceRoot, custody, witness, registry, binding.sessionId,
-          { profile, pollMillis: 5000, canonicalReview: (selected, candidate, selection, signal) => candidateReview.advance(selected, candidate, selection, signal),
-            checkAdmission: async (job) => job.command[0] !== "project-check-v1" || Boolean(projectChecks &&
-              await projectPolicyCurrent() && await projectChecks.current(job, profile.head)), execute: async (job, signal) => {
-              if (job.command[0] === "project-check-v1") return projectChecks ? projectChecks.run(job, profile.head, signal) :
-                { outcome: "unavailable", output: "Protected project-check execution profile unavailable" }
-              if (job.command[0] !== "immutable-git-file-sha256-v1" || job.command.length !== 3) return { outcome: "unavailable", output: "Selected executor does not support this planned check" }
-              try { return await witness.checkCandidateFile(sourceRoot, { ...profile.head, ...job.candidate }, job.command[1]!, job.command[2]!, signal) }
-              catch { return { outcome: signal.aborted ? "cancelled" : "unavailable", output: "Immutable candidate/check observation unavailable" } }
-            } })
-      })
+      profile => candidateDeliveryViaDelegates({ client: serve.client, custody, deployment, witness, registry,
+        candidateReview, controllerSessionID: binding.sessionId, sourceRoot, getProjectChecks }, profile))
   }
   const refreshProjectChecks = async (): Promise<void> => { await loadProjectChecks() }
 
@@ -910,7 +1101,8 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
     get preparationScope() { return cycleBox.preparationScope },
     get canonicalDispatch() { return cycleBox.canonicalDispatch },
     get canonicalCandidate() { return cycleBox.canonicalCandidate },
-    initialStart, initial, connected, directTargets, cycleReady,
+    get initialStart() { return freshInitialStart() },
+    initial, connected, directTargets, cycleReady,
     async observeAssignmentContext(event: SessionContext) {
       if (!initial.managed(event.sessionID) || connected.owns(event.sessionID)) return
       // A failed fresh observation must never leave an older positive source proof current.
@@ -965,6 +1157,8 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
   // Direct hook registration happened before the service connect above; this mark only tells
   // the constructing location's delegation hooks that its own direct set already covers these
   // sessions (exactly one admission path per location).
+  registerContextDelegateState(context, binding, { root: controllerRootDir(root, binding.controllerId),
+    controllerSessionID: binding.sessionId, native: serve.client, forbiddenAreas: [...forbidden] })
   directTargets.add(ctx)
   return context
   } catch (error) {
@@ -978,12 +1172,14 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
 export async function ensureRegisteredWorkerContext(ctx: Plugin.Context, root: string,
   binding: RegisteredSessionBinding): Promise<RegisteredWorkerContext> {
   if (process.platform !== "linux" || !["2.2.5", "2.4.2"].includes(ctx.app.version) || !path.isAbsolute(root)) nativeUnavailable()
+  ensureRegisteredWorkerDelegatesCurrent()
   const contexts = workerContexts()
   const existing = contexts.get(binding.controllerId)
   if (existing) {
     const held = existing.binding
     if (held.sessionId !== binding.sessionId || held.agentCredentialId !== binding.agentCredentialId || held.origin !== binding.origin ||
       held.storeId !== binding.storeId || held.projectId !== binding.projectId || held.directory !== binding.directory) nativeUnavailable()
+    registerContextDelegateState(existing.context, existing.binding)
     return existing.context
   }
   // The locator refusal precedes any serve discovery: a controller the service has not
@@ -1007,6 +1203,7 @@ export async function ensureRegisteredWorkerContext(ctx: Plugin.Context, root: s
   }
   const entry = await flight
   if (entry.binding.sessionId !== binding.sessionId) nativeUnavailable()
+  registerContextDelegateState(entry.context, entry.binding)
   return entry.context
 }
 
@@ -1022,6 +1219,7 @@ type ControllerVerdict = Readonly<{ outcome: "constructed" | "absent" | "held"; 
 const controllerState = () => processMap<ControllerVerdict>(controllerStateKey)
 
 async function ensureSatelliteControllerContext(ctx: Plugin.Context, root: string, controllerId: string): Promise<"constructed" | "absent" | "held"> {
+  ensureRegisteredWorkerDelegatesCurrent()
   if (workerContexts().has(controllerId)) return "constructed"
   const attempts = controllerAttempts()
   const last = attempts.get(controllerId) ?? 0

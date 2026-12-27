@@ -19,7 +19,7 @@ const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
 type Native=Pick<OpenCodeClient,"session"|"model"|"config">
 export type PreparationScope=Readonly<{storeId:string;projectId:string;controllerId:string;sessionID:string;root:string;workRoot:string;worktreeParent:string;repositoryId:string}>
 export class ProjectPreparationHold extends Error {
-  constructor(readonly code:string){super(`Project preparation held: ${code}. Preserve the original intentId; no launch authorized.`)}
+  constructor(readonly code:string,guidance?:string){super(guidance??`Project preparation held: ${code}. Preserve the original intentId; no launch authorized.`)}
 }
 /** Imported authority is not an owner request/resolution. Never synthesize either to use it. */
 export function requireInheritedDecision(read:any,reference:any){
@@ -175,14 +175,24 @@ export class ProjectPreparation {
     const read=parse(await work.send("reads",contextJSON({formatVersion:2,projectId:this.scope.projectId,operation:"read_profiles",
       subject:{key:record.key,digest:profileReference.digest}}),signal))
     if(read.kind!=="read")throw new ProjectPreparationHold("PROFILE_READ_UNAVAILABLE")
-    let deployment:{kind:string;code?:string}={kind:"held",code:"NATIVE_CONFIGURATION_UNAVAILABLE"}
+    let deployment:{kind:string;code?:string;reasonCode?:string;reason?:string}={kind:"held",code:"NATIVE_CONFIGURATION_UNAVAILABLE"}
     try{
       await provisionHarnessExecutionDeployment({...this.scope,forbiddenAreas:[this.scope.workRoot,this.scope.worktreeParent],
         profileRecordJSON:contextJSON(record)},this.native)
       deployment={kind:"prepared"}
     }catch(error){
-      deployment={kind:"held",code:error instanceof Error&&error.message.includes("foreground compaction")
-        ?"NATIVE_COMPACTION_POLICY_REQUIRED":"NATIVE_EXECUTION_SETTINGS_UNAVAILABLE"}
+      // Keep the established compatibility code for existing consumers, and attach a bounded,
+      // secret-redacted specific reason so an endpoint/profile hold is never masked as generic settings unavailability.
+      const compaction=error instanceof Error&&error.message.includes("foreground compaction")
+      const rawMessage=error instanceof Error?error.message:""
+      const cleaned=rawMessage.replace(/wh1\.\S*/gi,"[redacted]").replace(/wh1\./gi,"[redacted]")
+        .replace(/[\u0000-\u001f\u007f]+/g," ").replace(/\s+/g," ").trim()
+      const reason=(cleaned||"Execution settings are unavailable").slice(0,512)
+      const propertyCode=(error as {code?:unknown}|null)?.code
+      const explicitCode=typeof propertyCode==="string"&&/^[A-Z][A-Z0-9_]{1,63}$/.test(propertyCode)?propertyCode:
+        /^([A-Z][A-Z0-9_]{2,63})(?::|\s|$)/.exec(rawMessage)?.[1]
+      deployment={kind:"held",code:compaction?"NATIVE_COMPACTION_POLICY_REQUIRED":"NATIVE_EXECUTION_SETTINGS_UNAVAILABLE",
+        ...(explicitCode?{reasonCode:explicitCode}:{}),reason}
       // Passive planning remains available; current start admission independently holds.
     }
     return {formatVersion:1,kind:"project-prepared",projectIntentId:intent,snapshot:prepared.snapshot,profile:record.key,
@@ -230,12 +240,19 @@ export class ProjectPreparation {
       ...(Object.hasOwn(input,"inheritedDecisionReferences")?["inheritedDecisionReferences"]:[]),
       ...(Object.hasOwn(input,"stages")?["stages"]:[])])
     if(work.scope!=="controller"||knowledge.scope!=="controller"||work.projectID!==this.scope.projectId||knowledge.projectID!==this.scope.projectId)nativeUnavailable()
+    // Canonical key order for the in-memory object too: custody stores contextJSON (sorted keys),
+    // while materializeVerification embeds JSON.stringify(cases/contextualClauses) into command bytes.
+    // Without this, identical inputs differing only in JSON key order (or resumeTask's re-parse)
+    // produce different command bytes under the same requestKey and fail custody retain.
+    input=parse(contextJSON(input))
     const intent=input.intentId
+    const inputRaw=contextJSON(input)
+    if(retained!==undefined&&retained!==inputRaw)
+      throw new ProjectPreparationHold("TASK_PREPARATION_CONFLICT",
+        "Project preparation held: TASK_PREPARATION_CONFLICT. This intentId is already retained with different task content. Retry with identical content to recover the retained original, or use a new intentId for an unpublished correction (or pass its taskId with a successor revision for an already published task). No launch authorized.")
     const key={projectId:this.scope.projectId,taskId:input.taskId??this.id(intent,"task"),revision:BigInt(input.revision)}
     if(!uuidPattern.test(key.taskId)||key.revision<0n||key.revision>9223372036854775807n)nativeUnavailable()
     await this.custody.initialize()
-    // Changing authored terms on retry is never an implicit new revision.
-    await this.custody.retain("task-preparation",this.key(intent),contextJSON(input))
     const prepared=await this.load(input.projectIntentId)
     await this.git.qualifySource(this.scope.workRoot,prepared.snapshot,signal)
     const selection=await this.approved(knowledge,input.approvalRequestIds,signal)
@@ -250,6 +267,11 @@ export class ProjectPreparation {
     // Validate the full criterion/disposition plan before any canonical task-side effect.
     const materialized=legacy?undefined:materializeVerification(input,selection.packets,sources,
       purpose=>this.id(intent,purpose),code=>{throw new ProjectPreparationHold(code)})
+    // Retain authored terms only after validation passes and before the first canonical task command.
+    // A validation hold (e.g. CLAUSE_DISPOSITION_REQUIRED) must never poison intentId in custody, so
+    // the model can correct the mapping under the same intentId without conflicting retained bytes.
+    // Changing authored terms on an already retained original remains TASK_PREPARATION_CONFLICT above.
+    await this.custody.retain("task-preparation",this.key(intent),inputRaw)
     const assessmentId=this.id(intent,"assessment"),manifestId=this.id(intent,"knowledge-manifest")
     await this.command(knowledge,intent,"assess",1,"record_assessment",{assessmentId,references:approved,rationale:input.assessmentRationale,links:[],blocked:[]},signal)
     await this.command(knowledge,intent,"pin-knowledge",1,"pin_consumer",{manifestId,consumerId:key.taskId,

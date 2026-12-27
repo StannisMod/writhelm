@@ -8,7 +8,8 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { createNativeCredentialRegistry } from "./native-host-identity.js"
 import { LinuxWorkRequestCustody, registerConnectedWorkTools, type BoundWorkChannel } from "./connected-tools.js"
 import { ModelReads } from "./model-read.js"
-import { NativeOwnerOrder, OwnerOrderHold } from "./native-owner-order.js"
+import { NativeOwnerOrder, OwnerOrderHold, type OwnerOrderScope } from "./native-owner-order.js"
+import { OrderOpenDelivery, openOrderPanelByTarget, readLaunchOrderSummary } from "./order-open-delivery.js"
 import { NativeLaunchAdmission } from "./native-launch-admission.js"
 import { NativeRoleContinuation,observeNativeContinuationAdmission,NativeContinuationNotSent } from "./native-role-continuation.js"
 import {PlannerIncidents} from "./planner-incidents.js"
@@ -24,7 +25,8 @@ import { NativePassiveWorkers } from "./native-passive-worker.js"
 import { NativeWorkerPreparation, NativeDispatchFrontier,type NativeWorkerPreparer } from "./native-worker-preparation.js"
 import {selectNativeWorkerPreparation} from "./native-worker-selection.js"
 import {createSplitWorkerPreparationHost,type WorkerRecoveryReport} from "./native-worker-coordinator.js"
-import { LinuxGitWitness } from "./linux-git-witness.js"
+import { LinuxGitWitness, resolveSatelliteGitExecutable } from "./linux-git-witness.js"
+import { decodeNativeExecutionDeployment } from "./native-initial.js"
 import { NativeResultRetention, advanceCandidateDelivery, type RetentionRequest, type CandidateDeliveryProfile,
   type CandidateTestRequest, type CandidateTestOutcome } from "./native-result-retention.js"
 import type { CandidateReviewAdapter } from "./native-result-retention.js"
@@ -131,6 +133,35 @@ export function nativeRuntimeReference(root:string,hostId:string):RuntimeReferen
   return value?.hostId===hostId?value:undefined
 }
 
+/** In-memory domain-logic delegate box shared across plugin module hot-swaps. Holds only stateless
+ * module functions/factories of the current module generation; never canonical authority, custody
+ * bytes, permissions, timers or planner context. Updated at scope activation and module load. */
+type NativeRuntimeDomainDelegates=Readonly<{
+  prepareProjectChecks:typeof prepareProjectChecks
+  createProjectChecks:(...args:ConstructorParameters<typeof NativeProjectChecks>)=>NativeProjectChecks
+  provisionHarnessExecutionDeployment:typeof provisionHarnessExecutionDeployment
+  decodeNativeExecutionDeployment:typeof decodeNativeExecutionDeployment
+}>
+const runtimeDomainDelegatesKey=Symbol.for("dev.writhelm.native-runtime-domain-delegates-v1")
+const localRuntimeDomainDelegates=():NativeRuntimeDomainDelegates=>({
+  prepareProjectChecks,
+  createProjectChecks:(...args)=>new NativeProjectChecks(...args),
+  provisionHarnessExecutionDeployment,
+  decodeNativeExecutionDeployment,
+})
+const runtimeDomainDelegateSlot=():{current:NativeRuntimeDomainDelegates|undefined}=>{
+  const global=globalThis as unknown as Record<symbol,{current:NativeRuntimeDomainDelegates|undefined}|undefined>
+  if(global[runtimeDomainDelegatesKey]===undefined)Object.defineProperty(globalThis,runtimeDomainDelegatesKey,{value:{current:undefined}})
+  return global[runtimeDomainDelegatesKey]!
+}
+const currentRuntimeDomainDelegates=():NativeRuntimeDomainDelegates=>{
+  const slot=runtimeDomainDelegateSlot()
+  if(slot.current===undefined)slot.current=localRuntimeDomainDelegates()
+  return slot.current
+}
+const publishRuntimeDomainDelegates=():void=>{runtimeDomainDelegateSlot().current=localRuntimeDomainDelegates()}
+publishRuntimeDomainDelegates()
+
 export type NativeRuntimeConfiguration = Readonly<{
   root: string; nativeOrigin: string; serviceOrigin: string; transportOrigin: string
   storeId: string; projectId: string; controllerId: string; hostId: string
@@ -161,7 +192,7 @@ export async function loadCandidateDeliveryBootstrap(bootstrap:LinuxNativeCustod
     !Number.isInteger(pollMillis)||pollMillis<1000||pollMillis>60000||!Number.isInteger(capacity)||capacity<1||capacity>64||
     typeof pin.path!=="string"||!path.isAbsolute(pin.path)||typeof pin.sha256!=="string"||!/^[0-9a-f]{64}$/.test(pin.sha256))nativeUnavailable()
   const selected=JSON.parse(contextJSON(profile)) as CandidateDeliveryProfile
-  const witness=new LinuxGitWitness({path:pin.path,sha256:pin.sha256})
+  const witness=new LinuxGitWitness(await resolveSatelliteGitExecutable({path:pin.path,sha256:pin.sha256},AbortSignal.timeout(15000)))
   return {profile:selected,pollMillis,execute:async(job:CandidateTestRequest,signal:AbortSignal):Promise<CandidateTestOutcome>=>{
     if(job.command[0]!=="immutable-git-file-sha256-v1"||job.command.length!==3)return {outcome:"unavailable",output:"Selected executor does not support this planned check"}
     try {return await witness.checkCandidateFile(source,{...selected.head,...job.candidate},job.command[1]!,job.command[2]!,signal)}
@@ -307,6 +338,11 @@ export interface PlannerCycleCallContext {
   readonly workerRecoveryState: string
   readonly workerRecoveryStage: string
   readonly workerReconstruction: unknown
+  readonly orderCustody?: LinuxNativeCustody
+  readonly orderOpenCustody?: LinuxNativeCustody
+  readonly orderScope?: OwnerOrderScope
+  readonly orderStatus?: string
+  readonly preparationHeldReason?: string
 }
 
 export interface PlannerCycleToolDeps {
@@ -317,9 +353,11 @@ export interface PlannerCycleToolDeps {
   }>
   recordReviewInputs: (value: any, actual: ToolContext, resume: boolean) => Promise<{ content: string }>
   getContext: (actual: ToolContext) => Promise<PlannerCycleCallContext>
+  prepareProjectChecks?: typeof prepareProjectChecks
 }
 
 export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycleToolDeps): void {
+  publishRuntimeDomainDelegates()
   const { preparationCaller, recordReviewInputs, getContext } = deps
       const intentSchema={type:"object",additionalProperties:false,required:["intentId"],
         properties:{intentId:{type:"string",minLength:1,maxLength:128}}}
@@ -383,7 +421,8 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
           const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
           const value=closedObject(input,["intentId","recipes"])
           const {scope}=await preparationCaller(actual)
-          const result=await prepareProjectChecks(scope,deployment,custody,value.intentId,value.recipes,nativeProjectId,
+          const runPrepareChecks=deps.prepareProjectChecks??currentRuntimeDomainDelegates().prepareProjectChecks
+          const result=await runPrepareChecks(scope,deployment,custody,value.intentId,value.recipes,nativeProjectId,
             {signal:actual.signal,authorize:async()=>{await preparationCaller(actual)}})
           await registry.sourceIdentity(actual.sessionID,actual.signal)
           await refreshProjectChecks()
@@ -409,9 +448,9 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
           return {content:contextJSON({...result,verificationConfigured:value.checks.every((check:any)=>c.projectCheckProfile?.checks.some(p=>p.id===check.id))})}
         },options:{codemode:false}})
       editor.add({name:"writhelm_request_launch_order",
-        description:"Propose the exact dispatch plan/task graph for native owner selection; this cannot authorize launch. Empty edges preserve ready-task parallelism; explicit after edges wait for predecessor launch, not result acceptance.",
-        input:{type:"object",additionalProperties:false,required:["planId","edges"],properties:{
-          planId:{type:"string",maxLength:36},edges:{type:"array",maxItems:128,items:{
+        description:"Propose the exact dispatch plan/task graph for native owner selection; this cannot authorize launch. Empty edges preserve ready-task parallelism; explicit after edges wait for predecessor launch, not result acceptance. With openOnly=true (planId/edges not needed) opens this chat's existing launch-order panel without creating a new proposal and reports whether the owner already selected it.",
+        input:{type:"object",additionalProperties:false,required:[],properties:{
+          planId:{type:"string",maxLength:36},openOnly:{type:"boolean"},edges:{type:"array",maxItems:128,items:{
             type:"object",additionalProperties:false,required:["taskId","after"],properties:{
               taskId:{type:"string",maxLength:36},after:{type:"array",maxItems:128,items:{type:"string",maxLength:36}}}}}}},
         execute:async(input,actual)=>{
@@ -419,14 +458,33 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
           const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
           if(actual.sessionID!==controllerSessionID)nativeUnavailable()
           await registry.sourceIdentity(actual.sessionID,actual.signal)
-          const value=closedObject(input,["planId","edges"])
-          if(!uuidPattern.test(value.planId)||!Array.isArray(value.edges))nativeUnavailable()
-          for(const edge of value.edges){closedObject(edge,["taskId","after"])
+          if(!input||typeof input!=="object"||Array.isArray(input)||Object.keys(input).some(k=>!["planId","edges","openOnly"].includes(k)))nativeUnavailable()
+          const value=input as {planId?:unknown;edges?:unknown;openOnly?:unknown}
+          if(value.openOnly!==undefined&&typeof value.openOnly!=="boolean")nativeUnavailable()
+          if(value.openOnly===true){
+            if(!launchAdmission.order)nativeUnavailable()
+            const summary=await readLaunchOrderSummary(launchAdmission.order)
+            if(!summary.proposalId&&!summary.selectedProposalId)
+              return {content:contextJSON({openRequested:false,reason:"NO_LAUNCH_ORDER_PROPOSAL",message:"No launch-order proposal exists yet for this chat. Propose the plan first with writhelm_request_launch_order (planId and edges)."})}
+            if(!c.orderCustody||!c.orderOpenCustody||!c.orderScope)nativeUnavailable()
+            const opened=await openOrderPanelByTarget(c.orderCustody,new OrderOpenDelivery(c.orderOpenCustody),c.orderScope,"launch-order")
+            if(!opened)return {content:contextJSON({openRequested:false,reason:"NO_LAUNCH_ORDER_PROPOSAL"})}
+            return {content:contextJSON({openRequested:true,proposalId:opened.proposalId,orderSelected:opened.selected})+"\n"+
+              (opened.selected
+                ?"The owner has ALREADY selected this launch order. Do NOT ask the owner to choose again and do NOT claim the choice is missing. The panel only displays the recorded choice. Inspect writhelm_recovery_status dispatchFrontiers for actual execution holds."
+                :"Owner selection is still pending in the native panel. Await the owner's choice; never submit it yourself.")}
+          }
+          if(typeof value.planId!=="string"||!uuidPattern.test(value.planId)||!Array.isArray(value.edges))nativeUnavailable()
+          const planId=value.planId,edges=value.edges
+          for(const edge of edges){closedObject(edge,["taskId","after"])
             if(!uuidPattern.test(edge.taskId)||!Array.isArray(edge.after)||edge.after.some((id:unknown)=>typeof id!=="string"||!uuidPattern.test(id)))nativeUnavailable()}
           const call=createHash("sha256").update(contextJSON([controllerSessionID,actual.messageID,actual.id])).digest("hex").slice(0,32)
           const proposalId=`${call.slice(0,8)}-${call.slice(8,12)}-${call.slice(12,16)}-${call.slice(16,20)}-${call.slice(20)}`
-          const proposal=await launchAdmission.propose(value.planId,value.edges,proposalId)
-          return {content:`Launch-order proposal ${proposal.proposalId} awaits explicit native owner selection. No launch authorized.`}
+          const proposal=await launchAdmission.propose(planId,edges,proposalId)
+          const orderInfo=launchAdmission.order?await readLaunchOrderSummary(launchAdmission.order).catch(()=>null):null
+          return {content:`Launch-order proposal ${proposal.proposalId} awaits explicit native owner selection. No launch authorized.\n`+
+            contextJSON({proposalId:proposal.proposalId,launchOrder:orderInfo})+
+            (orderInfo?.selected?"\nIMPORTANT: launchOrder.selected is ALREADY TRUE — the owner already selected this proposal. Do not ask the owner to choose again.":"")}
         },options:{codemode:false}})
       editor.add({name:"writhelm_project_checks",description:"List the protected approved project-check IDs available to this controller. Plan project-check-v1 with exactly one listed ID; do not invent executables or arguments. Missing profile is an explicit hold, not permission for arbitrary shell execution.",
         input:{type:"object",additionalProperties:false,properties:{}},execute:async(input,actual)=>{
@@ -440,7 +498,7 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
           return {content:contextJSON({available:c.projectCheckProfile!==undefined,profileDigest:c.projectCheckProfileDigest,
             checks:c.projectCheckProfile?.checks.map(check=>({id:check.id,timeoutMillis:check.timeoutMillis,outputBytes:check.outputBytes}))??[]})}
         },options:{codemode:false}})
-      editor.add({name:"writhelm_recovery_status",description:"Read this original planner session's operational recovery state, exact last continuation selector and safe reconciliation actions. Read-only: does not resend, reset markers, release claims, grant permissions or assert completion.",
+      editor.add({name:"writhelm_recovery_status",description:"Read this original planner session's operational recovery state, launch-order selection state (launchOrder.selected), active dispatch-frontier holds (dispatchFrontiers), exact last continuation selector and safe reconciliation actions. Read-only: does not resend, reset markers, release claims, grant permissions or assert completion.",
         input:{type:"object",additionalProperties:false,properties:{}},execute:async(input,actual)=>{
           const c = await getContext(actual)
           const { controllerSessionID, nativeProjectId, candidateDelivery, dispatch, registry, custody, deployment, launchAdmission, canonicalDispatch, canonicalCandidate, candidateReview, roles, plannerWait, refreshProjectChecks } = c
@@ -448,7 +506,37 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
           const caller=await registry.resolve(actual)
           if(caller?.scope!=="controller"||actual.sessionID!==controllerSessionID)nativeUnavailable()
           await registry.sourceIdentity(actual.sessionID,actual.signal)
+          let launchOrder=null
+          try{launchOrder=launchAdmission.order?await readLaunchOrderSummary(launchAdmission.order):null}catch{launchOrder=null}
+          const dispatchFrontiers:Array<{planId:string;held:boolean;code?:string;message:string;note?:string}>=[]
+          let activeFrontierCount=0
+          try{
+            const active=(canonicalDispatch as unknown as {active?:unknown}|undefined)?.active
+            if(active instanceof Map){
+              activeFrontierCount=active.size
+              for(const [planId,frontier] of [...active.entries()].slice(0,32)){
+                let failure:unknown
+                try{failure=(frontier as {lastFailure?:unknown}|undefined)?.lastFailure??(frontier as {failure?:unknown}|undefined)?.failure}
+                catch{failure=undefined}
+                if(failure===undefined||failure===null)continue
+                const rawMessage=failure instanceof Error?failure.message:String(failure)
+                const cleanMessage=rawMessage.replace(/wh1\.[A-Za-z0-9._-]+/g,"[redacted]").replace(/[\r\n\t]+/g," ").slice(0,220)
+                const rawCode=(failure as {code?:unknown}|null)?.code
+                const code=typeof rawCode==="string"&&/^[A-Z][A-Z0-9_]{1,63}$/.test(rawCode)?rawCode:undefined
+                const generic=rawMessage==="native runtime unavailable or forbidden"
+                dispatchFrontiers.push({planId:String(planId),held:true,...(code?{code}:{}),message:cleanMessage,
+                  ...(generic?{note:"Adapter generic nativeUnavailable() refusal in worker launch before native session creation. It is NOT an owner launch-order choice refusal; reconcile execution deployment provisioning (provider baseURL format: http: or https: URL without credentials, query or fragment, and exact match with the model request baseURL; model/profile/compaction policy match) and check prerequisites via authorized reads."}:{})})
+              }
+            }
+          }catch{/* best-effort operational observation; never fail the status read */}
+          const launchOrderMessage=!launchOrder
+            ?"Launch-order selection state unavailable; do not assume the owner has or has not chosen without further authorized reads."
+            :launchOrder.selected
+              ?"The owner ALREADY selected the current launch-order proposal. Do NOT ask the owner to choose again. Worker execution, if not started, is held by canonical dispatch/deployment gates (see dispatchFrontiers), not by a missing owner choice."
+              :"The current launch-order proposal is not selected by the owner yet. Never submit a choice yourself; if the owner asks to open the panel, use writhelm_open_approval with its proposalId."
           return {content:contextJSON({continuation:roles.recoveryStatus(actual.sessionID),
+            launchOrder,launchOrderMessage,orderStatus:c.orderStatus??null,activeFrontierCount,dispatchFrontiers,
+            preparationHeldReason:c.preparationHeldReason??null,
             selectedWorkerObservation:c.workerRecoveryState,plannerWaitHold:plannerWait?.lastFailure??null,
             workerRecoveryStage:c.workerRecoveryStage,
             lastWorkerReconstruction:c.workerReconstruction??null,
@@ -529,6 +617,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
     || config.transportProof.length !== 32 || !path.isAbsolute(config.root)
     || config.assignmentSessionIDs.length > 256 || new Set(config.assignmentSessionIDs).size !== config.assignmentSessionIDs.length
     || config.assignmentSessionIDs.includes(config.controllerSessionID)||runtimeReferences.has(config.root)) nativeUnavailable()
+  publishRuntimeDomainDelegates()
   // Derive excluded coding locations from actual SDK sessions, not caller-asserted work roots.
   await config.activationStage?.("runtime-sessions-requested")
   const actual = await Promise.all([config.controllerSessionID, ...config.assignmentSessionIDs].map(async sessionID => {
@@ -554,6 +643,8 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
   await config.activationStage?.("runtime-controller-inspected")
   const orderCustody=new LinuxNativeCustody(path.join(config.ownerOrderRoot??config.root,"owner-orders"),forbidden)
   await orderCustody.initialize()
+  const orderOpenCustody=new LinuxNativeCustody(path.join(config.ownerOrderRoot??config.root,"order-open-delivery"),forbidden)
+  await orderOpenCustody.initialize()
   const launchAdmission=new NativeLaunchAdmission(new NativeOwnerOrder(orderCustody,{
     storeId:config.storeId,projectId:config.projectId,controllerId:config.controllerId,sessionID:config.controllerSessionID}),
     registry,config.controllerSessionID,config.projectId,custody)
@@ -580,6 +671,8 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
     (sessionID,bindingJSON)=>adapter.continuedPacketMatches(sessionID,bindingJSON),
     assignment=>{const a=assignment as {key:unknown;generation:unknown}
        return launchAdmission.assignment(a.key,a.generation,new AbortController().signal)},undefined,true)
+  ;(initial as unknown as {deploymentModel?:(profileJSON:string,deploymentJSON:string)=>unknown}).deploymentModel=
+    (profileJSON,deploymentJSON)=>currentRuntimeDomainDelegates().decodeNativeExecutionDeployment(profileJSON,deploymentJSON)
    let selectInitialExecution:((bindingJSON:string,signal:AbortSignal)=>Promise<NativeInitialExecution|undefined>)|undefined
    const initialStart=new NativeInitialStart(registry,initial,custody,deployment,config.controllerSessionID,config.projectId,launchAdmission,
      (bindingJSON,signal)=>selectInitialExecution?.(bindingJSON,signal)??Promise.resolve(undefined))
@@ -689,7 +782,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
     if(p.formatVersion?.value!=="1"||typeof p.worktreeParent!=="string"||!path.isAbsolute(p.worktreeParent)||
       typeof p.repositoryId!=="string"||typeof git.path!=="string"||typeof git.sha256!=="string"||
       [agents["executor-v1"],agents["reviewer-v1"]].some(s=>typeof s!=="string"||!s.length))nativeUnavailable()
-    const witness=new LinuxGitWitness({path:git.path,sha256:git.sha256})
+    const witness=new LinuxGitWitness(await resolveSatelliteGitExecutable({path:git.path,sha256:git.sha256},orderAbort.signal))
     preparationScope={storeId:config.storeId,projectId:config.projectId,controllerId:config.controllerId,sessionID:config.controllerSessionID,root:config.root,
       workRoot:controller.workRoot,worktreeParent:p.worktreeParent,repositoryId:p.repositoryId}
     projectPreparation=new ProjectPreparation(preparationScope,custody,witness,native,plannerActivity)
@@ -700,7 +793,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
       witness,async profileRecordJSON=>{
         const profileKeyJSON=contextJSON(exactJSON(profileRecordJSON,nativeUnavailable).key)
         if(await deployment.read("execution-profile",profileKeyJSON)!==undefined)return
-        await provisionHarnessExecutionDeployment({root:config.root,projectId:config.projectId,
+        await currentRuntimeDomainDelegates().provisionHarnessExecutionDeployment({root:config.root,projectId:config.projectId,
           forbiddenAreas:[controller.workRoot,p.worktreeParent],sessionID:config.controllerSessionID,
            workRoot:controller.workRoot,profileRecordJSON},native)
         },(selection,signal,assignmentId)=>launchAdmission.preparation(selection,signal,assignmentId))
@@ -803,7 +896,7 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
           const raw=template??explicit
           return (raw===undefined?null:createHash("sha256").update(raw).digest("hex"))===selectedDigest
         }
-        const projectChecks=selectedChecks?new NativeProjectChecks(native,custody,witness,selectedChecks,async(job,signal)=>{
+        const projectChecks=selectedChecks?currentRuntimeDomainDelegates().createProjectChecks(native,custody,witness,selectedChecks,async(job,signal)=>{
           if(!await projectPolicyCurrent())nativeUnavailable()
           const original=await custody.read("candidate-operation",profile.operationId)
           if(original===undefined)nativeUnavailable()
@@ -908,6 +1001,9 @@ export async function startProtectedNativeRuntime(ctx: Plugin.Context, native: O
         get workerRecoveryState() { return workerRecoveryState },
         get workerRecoveryStage() { return workerRecoveryStage },
         get workerReconstruction() { return workerReconstruction },
+        orderCustody, orderOpenCustody,
+        orderScope: { storeId: config.storeId, projectId: config.projectId, controllerId: config.controllerId, sessionID: config.controllerSessionID },
+        get orderStatus() { return orderStatus },
       }) })
       editor.add({name:"writhelm_prepare_worker",
        description:"Reserve an exact ready task, create a passive native receiver, enroll its bounded credential and bind. No model wake/start. Input JSON: task key, manifest reference, profile key, resources, reviewSubjects. Retry original preparationId after uncertain reply; never create a new identity to bypass a refusal.",

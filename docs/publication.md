@@ -1,5 +1,46 @@
 # Publication policy
 
+## P48 — Owner-requested checkpoint and contract-coverage test strengthening (2026-12-27)
+
+The owner explicitly instructed «Коммить и доводи покрытие контрактов до полного» on 2026-12-27,
+and chose the scope rule «Реализованное — до strong, held не ослаблять»: implemented contract
+behavior is pinned to strong test coverage, local implementation defects found along the way are
+fixed to satisfy the unchanged contracts, and contract clauses or held gates are NOT weakened or
+rewritten to manufacture green tests. Unimplemented mechanisms and physically unavailable
+platform/host qualifications remain explicitly held, with fail-closed refusal tests where
+required by the unchanged contract.
+
+This admits local commit(s) ONLY (NO push, no private export) of:
+- accumulated tracked source/test modifications in `adapters/opencode/src` and
+  `adapters/opencode/tests` (G1 shared execution baseURL validation, G2 project-check node/npm
+  toolchain, owner-order reopen delivery, delegate worker hot-swap and related tests);
+- these exact additional Writhelm-owned AGPL-3.0-only source and synthetic test paths:
+  - `adapters/opencode/src/execution-base-url.ts`
+  - `adapters/opencode/src/order-open-delivery.ts`
+  - `adapters/opencode/tests/execution-base-url.test.ts`
+  - `adapters/opencode/tests/owner-clean-gui.test.ts`
+  - `adapters/opencode/tests/project-check-toolchain.test.ts`
+  - `adapters/opencode/tests/registered-worker-hotswap.test.ts`
+  (`project-check-toolchain.test.ts` was made host-portable before publication: portable npm/node
+  toolchain discovery without personal absolute paths, clean skip when no npm toolchain is
+  present, self-created deterministic broken `bin/npm` and group-writable fixture copies);
+- subsequent contract-coverage tests added under this task, admitted only by exact paths recorded
+  in follow-up amendments to this section and explicit `.gitignore` entries (for `backend/server`
+  test sources, covered by P44's tracked source-tree rule, explicit file staging is used; new
+  adapter `.ts` tests additionally require `!` lines in `.gitignore`).
+
+Explicit exclusions and limits:
+- `backend/server/src/test/kotlin/dev/writhelm/service/RecoveryDriver.kt` is NOT admitted: its own
+  header records owner decision «А+» (2026-12-24) that this one-time operator driver is never
+  committed. It stays untracked and untouched.
+- `.private/**` (including audit outputs, baseline logs, private tasks/evidence), compiled bundles
+  (`adapters/opencode/build/**`, `adapters/opencode/dist/**`, `backend/server/build/**`),
+  credentials, stand state, toolchains and caches remain excluded.
+- Stage explicit file paths only, inspect the complete staged diff, scan for personal absolute
+  paths/usernames/secrets/session data, preserve SPDX AGPL-3.0-only notices, and run green
+  regression checks before each commit. No platform qualification or held gate closure is
+  claimed by committing tests.
+
 ## P47 — Owner-authorized IMPORT-001 local implementation checkpoint (renumbered from feature-branch P45 at the import merge)
 
 The owner explicitly approved the exact additional source/generated-protocol/native-helper

@@ -225,7 +225,7 @@ export class NativeRoleContinuation {
          (candidates.length?"Observed phases of this controller's exact retained candidate operations (not readiness, test success, review or acceptance): "+
            candidates.map(item=>contextJSON(item)).join("\n")+
            ". Reconcile the exact candidate status with authorized tools; handle required composed review inputs or a concrete blocker. ":"")+
-        "Complete necessary exact tasks/contracts and required approvals; show the concise graph and obtain the owner's native launch-order choice before launch. "+
+        "Complete necessary exact tasks/contracts and required approvals; show the concise graph and obtain the owner's native launch-order choice before launch (skip obtaining that choice if current owner-order state already shows a selection). "+
         "Reconcile actual reports, evidence, independent review and exact acceptance within authorized scope. Do not take another chat's task frontier, "+
         "invent authority, approve as the owner, retry an unknown effect with new IDs or use Goal UI. A component pass or announcing next work is not completion. "+
         "Use native questions or exact canonical requests for genuine decisions, retain blockers/resumption points, and stop for a real pause/failure/unknown effect.":

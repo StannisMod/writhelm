@@ -250,9 +250,9 @@ test("model-free exact intent -> bound controller -> readable panel -> rendered 
     assert.equal(acknowledged,1,root.textContent??"no panel content");assert.equal(await f.delivery.shown(f.a.id,ref),true)
     assert.equal(f.sends(),0)
     assert.ok(root.textContent?.includes(request.payload.packet.question))
-    const canonical=[...root.querySelectorAll("h3")].find(h=>h.textContent==="Complete canonical packet, material and original attribution")!
-    assert.equal(canonical.closest("details")!.hasAttribute("open"),false)
-    assert.equal(canonical.nextElementSibling!.textContent,fixtureRaw)
+    assert.equal([...root.querySelectorAll("h3")].some(h=>h.textContent?.startsWith("Complete canonical packet")),false,"canonical JSON dump is not rendered")
+    assert.equal(root.textContent!.includes(fixtureRaw),false)
+    assert.equal(root.textContent!.includes(request.key),false,"request UUID is not rendered in approval panel")
     assert.equal(root.querySelectorAll('input[type="radio"]').length,0)
     const submit=[...root.querySelectorAll("button")].find(b=>b.textContent==="Утвердить")!
     f.reply();submit.click()

@@ -83,7 +83,13 @@ export function loopback(origin: string): string {
   return exactLoopback(origin, () => { throw new Fault("INVALID_INPUT") })
 }
 export async function http(origin: string, token: string, route: "reads" | "commands", body: string, fetcher: typeof fetch = fetch): Promise<{ raw: string, value: Json, status: number }> {
-  const result=await httpRaw(origin,token,route,body,fetcher)
+  let result=await httpRaw(origin,token,route,body,fetcher)
+  // Controller.read uses route "reads". Only pre-admission HTTP 429 on reads is recaptured with paced
+  // jittered backoff; commands (reconcile/resolve/rotate) are never retried here.
+  for(let attempt=0;route==="reads"&&result.status===429&&attempt<4;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,Math.min(180*(attempt+1),1000)+Math.floor(Math.random()*120)))
+    result=await httpRaw(origin,token,route,body,fetcher)
+  }
   return {...result,value:serviceResult(result.raw)}
 }
 /** Bounded native transport only. Each protocol caller must validate its own envelope;

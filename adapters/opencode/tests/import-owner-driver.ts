@@ -86,7 +86,7 @@ if(c.desktopOwner){
     const binding=await openPanel(c.sessionId)
     const start="Начать импорт с последующей сверенной очисткой"
     const freeze="Заморозить и передать указанному чату"
-    const activate="В целевом чате: подтвердить fencing и активировать владельца"
+    const activate="В целевом чате: подтвердить приём и активировать владельца"
     const activating=c.desktopPhase==="activate"||c.desktopPhase==="activate-attempt"
     let actionReply:any
     const replies=async(kind:string)=>{
@@ -101,8 +101,8 @@ if(c.desktopOwner){
     }
     const recovering=c.desktopPhase==="recover"||c.desktopPhase==="recover-attempt"
     if(c.desktopPhase==="apply"||recovering){
-      const label=c.desktopPhase==="apply"?"Очистить этот сверенный источник":"Отдельно восстановить исходный intent после сбоя"
-      await evaluate(`(()=>{window.__cleanupStatuses=[];const o=new MutationObserver(()=>{const t=document.body.innerText;const s=t.split('\\n').filter(x=>/cleanup|Cleanup|Исход неизвестен|Импорт недоступен/.test(x)).join('\\n');if(window.__cleanupStatuses.at(-1)!==s)window.__cleanupStatuses.push(s)});o.observe(document.body,{subtree:true,childList:true,characterData:true})})()`)
+      const label=c.desktopPhase==="apply"?"Очистить этот сверенный источник":"Восстановить прежний запрос очистки после сбоя"
+      await evaluate(`(()=>{window.__cleanupStatuses=[];const o=new MutationObserver(()=>{const t=document.body.innerText;const s=t.split('\\n').filter(x=>/очистк|Очистк|Исход неизвестен|Импорт недоступен/.test(x)).join('\\n');if(window.__cleanupStatuses.at(-1)!==s)window.__cleanupStatuses.push(s)});o.observe(document.body,{subtree:true,childList:true,characterData:true})})()`)
       await awaitButton(label)
       const before=(await replies("cleanup-reply")).length
       const click=await evaluate(`(()=>{const b=${button(label)};if(!b||b.disabled)return {clicked:false,disabled:b?.disabled};
@@ -112,15 +112,15 @@ if(c.desktopOwner){
       const completed=await awaitReply("cleanup-reply",before)
       actionReply=completed
       if(c.traceIPC&&c.desktopPhase==="recover")assert.equal(completed.ok,true,JSON.stringify(completed))
-      const expected=recovering?"Исход cleanup: AFTER":"Cleanup не подтверждён:"
+      const expected=recovering?"Очистка подтверждена":"Очистка пока не подтверждена"
       const observed=()=>c.traceIPC&&(c.desktopPhase==="apply"||c.desktopPhase==="recover-attempt"&&!completed.ok)?
         Promise.resolve(completed.ok===false):evaluate(`document.body.innerText.includes(${JSON.stringify(expected)})`+
-        (recovering?`||document.body.innerText.includes('Очистка подтверждена:')`:""))
+        (recovering?`||document.body.innerText.includes('Очистка подтверждена')`:""))
       while(Date.now()<until){if(await observed())break;await wait(100)}
       assert.equal(await observed(),true,JSON.stringify(await evaluate("window.__cleanupStatuses")))
     }else if(c.desktopPhase==="old-held"){
-      assert.equal(await evaluate("document.body.innerText.includes(' · held')"),true)
-      for(const text of [start,freeze,activate,"Очистить этот сверенный источник","Отдельно восстановить исходный intent после сбоя"])
+      assert.equal(await evaluate("document.body.innerText.includes('Передача импорта в этот чат пока не завершена')"),true)
+      for(const text of [start,freeze,activate,"Очистить этот сверенный источник","Восстановить прежний запрос очистки после сбоя"])
         assert.equal(await evaluate(`!!(${button(text)})`),false)
     }else if(c.desktopPhase==="old-refusal"||c.desktopPhase==="writer-held"){
       const before=(await replies("activate-reply")).length
@@ -128,21 +128,21 @@ if(c.desktopOwner){
       const completed=await awaitReply("activate-reply",before)
       if(c.traceIPC)assert.equal(completed.ok,false,JSON.stringify(completed))
       else{
-        while(Date.now()<until){if(await evaluate("document.body.innerText.includes('Передача удерживается:')"))break;await wait(100)}
-        assert.equal(await evaluate("document.body.innerText.includes('Передача удерживается:')"),true)
+        while(Date.now()<until){if(await evaluate("document.body.innerText.includes('Передача удерживается')"))break;await wait(100)}
+        assert.equal(await evaluate("document.body.innerText.includes('Передача удерживается')"),true)
       }
       if(c.desktopPhase==="writer-held"&&!c.traceIPC)
-        assert.equal(await evaluate("document.body.innerText.includes('Передача удерживается: UNAVAILABLE')"),true)
+        assert.equal(await evaluate("document.body.innerText.includes('Передача удерживается')"),true)
     }else{
       if(!activating&&c.desktopPhase!=="freeze-only"){
         await awaitButton(start)
         assert.equal(await evaluate(`(${button(start)}).disabled`),true)
         await evaluate(`(()=>{const b=${button(start)},s=b.closest('section'),check=s.querySelector('input[type=checkbox]');check.checked=true;check.dispatchEvent(new Event('change'));b.click()})()`)
         while(Date.now()<until){
-          if(await evaluate(`document.body.innerText.includes('RECONSTRUCTING · importer')`))break
+          if(await evaluate(`document.body.innerText.includes('Импорт знаний · восстановление знаний в каноне')`))break
           await wait(100)
         }
-        assert.equal(await evaluate(`document.body.innerText.includes('RECONSTRUCTING · importer')`),true)
+        assert.equal(await evaluate(`document.body.innerText.includes('Импорт знаний · восстановление знаний в каноне')`),true)
       }
       if(!activating&&c.desktopPhase!=="consent"){
         await awaitButton(freeze)
@@ -161,7 +161,7 @@ if(c.desktopOwner){
         if(c.traceIPC&&c.desktopPhase!=="activate-attempt")assert.equal(completed.ok,true,JSON.stringify(completed))
         while(!c.traceIPC&&Date.now()<until){
           if(await evaluate(`document.body.innerText.includes('Новый владелец активирован.')`))break
-          const refusal=await evaluate(`document.body.innerText.includes('Передача удерживается:')`)
+          const refusal=await evaluate(`document.body.innerText.includes('Передача удерживается')`)
           if(refusal)throw Error("Installed target activation held: "+await evaluate("document.body.innerText"))
           await wait(100)
         }
@@ -260,7 +260,7 @@ if(c.guiOwner){
       console.log(JSON.stringify({role:after.mode.role,phase:after.mode.phase,importId:after.mode.importId}))
     }else{
     const label=action==="freeze"?"Заморозить и передать указанному чату":
-      action==="activate"?"В целевом чате: подтвердить fencing и активировать владельца":
+      action==="activate"?"В целевом чате: подтвердить приём и активировать владельца":
       "Начать импорт с последующей сверенной очисткой"
     while(!await window.webContents.executeJavaScript(`Array.from(document.querySelectorAll('button')).some(b=>b.textContent===${JSON.stringify(label)})`)&&Date.now()<until)
       await new Promise(r=>setTimeout(r,10))

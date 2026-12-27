@@ -4,7 +4,10 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs/promises"
 import path from "node:path"
-import { ReviewDraftStore, type DraftScope } from "../src/review-drafts.js"
+import { ReviewDraftStore, validateDraft, type DraftScope } from "../src/review-drafts.js"
+import { Schema } from "effect"
+import { Inputs, DraftInputs, MAX_REVIEW_COMMENTS } from "../src/contracts.js"
+import { randomUUID } from "node:crypto"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
 const scope:DraftScope={storeId:"store",projectId:"project",controllerId:"controller",sessionID:"ses_draft",
@@ -62,4 +65,41 @@ test("actual protected files reopen exact multiline draft without a canonical co
   const entries=await reopened.scan("review-draft");assert.equal(entries.length,1)
   const record=JSON.parse(entries[0].raw)
   assert.deepEqual(Object.keys(record).sort(),["comments","formatVersion","reason","scope"])
+})
+test("review comment limit is 128 (not 16): 17 and 128 pass store, validateDraft and IPC schemas; 129 refuse without writing", async () => {
+  assert.equal(MAX_REVIEW_COMMENTS, 128)
+  const allIds = Array.from({ length: 129 }, (_, i) => ({ id: "point-" + i, uuid: randomUUID() }))
+  const itemSet = new Set(allIds.map(x => x.id))
+  const store = new ReviewDraftStore(memory())
+  let expectedDigest = ""
+  for (const n of [17, 128]) {
+    const draft = { comments: allIds.slice(0, n).map(x => ({ itemId: x.id, text: "Замечание " + x.id })), reason: "" }
+    assert.doesNotThrow(() => validateDraft(draft, itemSet))
+    const saved = await store.save(scope, expectedDigest, draft, itemSet)
+    expectedDigest = saved.digest
+    assert.equal((await store.load(scope, itemSet)).comments.length, n)
+    assert.ok(saved.digest)
+  }
+  const before = await store.load(scope, itemSet)
+  const tooMany = { comments: allIds.slice(0, 129).map(x => ({ itemId: x.id, text: "x" })), reason: "" }
+  assert.throws(() => validateDraft(tooMany, itemSet))
+  await assert.rejects(store.save(scope, expectedDigest, tooMany, itemSet))
+  assert.deepEqual(await store.load(scope, itemSet), before, "129-comment draft is never persisted over a valid one")
+
+  const session = { key: "sidecar\ns", id: "s", server: "sidecar", directory: "/d", projectRoot: "/d" }
+  const answerBase = { session, handle: randomUUID(), choice: "changes-required" as const }
+  for (const n of [17, 128]) {
+    const input = { ...answerBase, comments: allIds.slice(0, n).map(x => ({ itemId: x.uuid, text: "а".repeat(2000) })) }
+    const encoded = Schema.decodeUnknownSync(Inputs.answer)(input)
+    assert.equal(encoded.comments.length, n)
+    assert.ok(Buffer.byteLength(JSON.stringify(input)) <= 1024 * 1024, "128 max-byte comments fit the answer byte budget")
+    const draftInput = Schema.decodeUnknownSync(DraftInputs.save)({
+      session, requestId: randomUUID(), requestDigest: "a".repeat(64), packetDigest: "b".repeat(64),
+      expectedDigest: "", reason: "", comments: input.comments })
+    assert.equal(draftInput.comments.length, n)
+  }
+  assert.throws(() => Schema.decodeUnknownSync(Inputs.answer)({ ...answerBase, comments: tooMany.comments.map((c, i) => ({ itemId: allIds[i]!.uuid, text: c.text })) }))
+  assert.throws(() => Schema.decodeUnknownSync(DraftInputs.save)({
+    session, requestId: randomUUID(), requestDigest: "a".repeat(64), packetDigest: "b".repeat(64),
+    expectedDigest: "", reason: "", comments: allIds.slice(0, 129).map(x => ({ itemId: x.uuid, text: "x" })) }))
 })

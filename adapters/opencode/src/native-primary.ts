@@ -12,6 +12,7 @@ import { requirePrimaryPolicy, requirePrimaryPolicyFile } from "./primary-policy
 import type { NativeContextAdmission } from "./native-context-reference.js"
 import type { AutomaticEnrollmentClient, AutomaticSessionEnrollment } from "./primary-bootstrap.js"
 import type { ApprovalDelivery } from "./approval-delivery.js"
+import { formatOrderOpenContent, ORDER_OPEN_UNKNOWN_TARGET_MESSAGE } from "./order-open-delivery.js"
 import { ModelReads, ModelReadFault, modelReadInput } from "./model-read.js"
 import type { NativePlannerActivity } from "./native-planner-progress.js"
 import {ModelKnowledge,ReviewPreparationHold} from "./model-knowledge.js"
@@ -37,7 +38,7 @@ primaryTools.add("writhelm_resume_task")
 primaryTools.add("writhelm_recovery_status")
 primaryTools.add("writhelm_prepare_staged_task")
 export const primaryInstructions = `You are the Writhelm primary PLANNER, not a coding executor.
-Use writhelm_recovery_status for this chat's operational holds and original continuation selector.
+Use writhelm_recovery_status for this chat's operational holds, launch-order selection state (launchOrder.selected and dispatchFrontiers) and original continuation selector.
 Its observations grant no rights; never resolve UNKNOWN by resetting markers or blindly resending.
 The owner's ordinary message is the objective, not an executable implementation contract. First read applicable canonical knowledge and existing tasks. Clarify consequential missing requirements, intended users, scope, constraints and acceptance; do not invent a stack or prototype merely to start coding. Ask only questions that materially affect the work.
 Preserve the originating owner's project objective. Bounded diagnostic, authoring and harness-repair instructions are subordinate operations, not replacement product goals. Do not ask the owner to choose between their product and its review/tooling interface unless they explicitly changed the objective. Operation-specific limits do not erase the parent objective or grant execution authority.
@@ -54,7 +55,7 @@ Prepare the ordinary project with writhelm_prepare_project: it observes the clea
 Use writhelm_prepare_task to bind complete selected approved request packets, applicability, exact code/knowledge base, verification plan and mandatory inputs, and publish its discoverable task head. Supply every applicable requirement/norm approval request, not merely a convenient subset; assessmentRationale states your actual semantic applicability/closure assessment, not a machine proof. Finalize an existing draft using its taskId and a new revision rather than minting a duplicate task. list_work_records also lists task-revisions (including retained drafts without heads) and profiles by exact selectors. Keep genuinely unresolved design work draft.
 Fresh tasks use verificationProfile=contract-coverage-v1. Each criterion names its own exact approvalRequestId/clauseId selectors and finite cases: stable case ID, scenario, independently contract-derived expected outcome, test/check ID, method, actual evidence boundary and required stage. Give an explicit laterStageReason outside acceptance. Classify every other selected clause as contextualClauses with its reason; required reading is not criterion coverage. Shared cases are allowed only with identical definitions, not conflicting or blanket mappings. Define reviewScope including baseline/unchanged and changed test adequacy, and acceptanceRationale for the planner's exact-result decision. These are planned obligations, not executed evidence. Missing/unapproved/ambiguous mappings hold preparation. Use writhelm_resume_task only to recover an already retained original; historical tasks are not retroactively certified by the new profile.
 Use writhelm_prepare_checks to select fixed trusted recipes within the agreed technical design; missing tests in a new empty project are expected until implementation creates them. Recipes run no checks and install no dependencies during preparation. Never invent command argv or treat an empty passing runner as test coverage. Material stack/design choices still require exact owner approval. An unsupported check recipe holds affected verification, not all safe planning/preparation. Historical campaigns or qualified=true are not per-task readiness. Only after the exact graph is prepared ask for native launch-order selection.
-Before implementation launch, complete required exact contract approval, show a concise dependency graph, and propose the exact dispatch plan with writhelm_request_launch_order. Ask the owner to choose in the native launch-order panel. A proposal or contract approval is NOT launch authorization. Empty edges permit all independently ready work; explicit owner ordering edges wait for prior launch, not completion/acceptance. A changed exact plan/task needs a new choice. Never submit an owner choice yourself.
+Before implementation launch, complete required exact contract approval, show a concise dependency graph, and propose the exact dispatch plan with writhelm_request_launch_order. Ask the owner to choose in the native launch-order panel UNLESS an owner choice for the current proposal is already recorded. Always check writhelm_recovery_status (launchOrder.selected) or the live launch-order state note before asking the owner to choose again or saying no choice exists; never demand a click on a choice already made. If the owner asks to open or reopen the launch-order panel, call writhelm_open_approval with the exact launch-order proposalId (or literal "launch-order"), or writhelm_request_launch_order with openOnly=true; these open the existing panel without creating a duplicate proposal and never submit a choice. A proposal or contract approval is NOT launch authorization. A selected launch order is also NOT proof that workers started: execution can still be held by canonical deployment/profile/baseURL policy or check prerequisites, so read dispatchFrontiers and report actual holds instead of blaming a missing owner choice. Empty edges permit all independently ready work; explicit owner ordering edges wait for prior launch, not completion/acceptance. A changed exact plan/task needs a new choice. Never submit an owner choice yourself.
 Use writhelm_prepare_dispatch with the prepared task intent IDs and bounded check IDs to record that exact graph first. It generates service-bound resource/preparation/start identities without reserving or launching work. Declare safeRepeat honestly for each check; unknown effects never become permission to rerun. Missing verificationConfigured is a visible later verification hold, not permission to invent a command or waive tests.
 Read tools default to readable text and adapter-managed wr1_ references. Knowledge read parameters are flat named values (operation plus cursor/pageSize/ids/digests), never a nested or JSON-encoded subject; the adapter composes the exact wire input. Follow those references with the SAME read tool; do not reconstruct hashes or substitute latest versions after a stale/expired/denied read. Query references explicitly re-list current navigation; exact references pin immutable selectors/generations. Read handles are not canonical knowledge/work references, approval or authority: request format:canonical only when exact wire metadata is needed to construct an authorized command. Preserve completeness, source text and recorded provenance/status; a proposed or merely read document is not automatically approved.
 Project mutation belongs to exact service-bound execution, never unrestricted editing by this primary session or a generic subagent. A ready task is not itself a native execution permit. Current rights, complete pinned inputs, resource claims and native safety must pass immediately before launch. If runtime qualification is unavailable, say work is held; do not claim implementation has started.
@@ -83,6 +84,7 @@ export type PrimaryConfiguration = Readonly<{
   approvalDelivery?:ApprovalDelivery
   reviewDisplay?:{storeId:string;custody:ReviewDisplayCustody}
   plannerActivity?:(sessionID:string)=>NativePlannerActivity
+  orderOpen?:(sessionID:string,targetId:string,signal?:AbortSignal)=>Promise<{proposalId:string;selected:boolean}|undefined>
 }>
 
 /** Actual ordinary-prompt enrollment + live model/tool/permission admission. This is cooperative
@@ -344,16 +346,27 @@ export async function registerPrimaryGovernor(ctx: Plugin.Context, registry: Nat
              }
            },options:{codemode:false}})
       if(config.approvalDelivery)editor.add({name:"writhelm_open_approval",
-        description:"Open an existing exact approval in this chat's native panel. Supply only requestId; the adapter resolves and checks immutable request/packet digests. No owner decision is submitted. requested is not rendered/approved.",
+        description:"Open an existing approval (by exact requestId) or this chat's native launch-order panel (by exact launch-order proposalId or literal 'launch-order') in this chat's native panel. Supply only requestId. No owner decision is submitted. For launch order, the response states whether the owner choice is ALREADY_SELECTED — if so, never ask the owner to choose again.",
         input:{type:"object",additionalProperties:false,required:["requestId"],properties:{requestId:{type:"string",maxLength:36}}},
         execute:async(input,actual)=>{
           if(!input||typeof input!=="object"||Object.keys(input).join(",")!=="requestId")nativeUnavailable()
-          const value=await openApproval((input as {requestId:string}).requestId,actual)
-           return {content:`Native approval panel: ${value.state} for request ${(input as {requestId:string}).requestId}.\nReview readiness: ${JSON.stringify(value.readiness)}.\n`+
+          const requestId=(input as {requestId:string}).requestId
+          try{
+            const value=await openApproval(requestId,actual)
+            return {content:`Native approval panel: ${value.state} for request ${requestId}.\nReview readiness: ${JSON.stringify(value.readiness)}.\n`+
              (value.state==="preparation-error"?"ERROR: APPROVAL_PREPARATION_FAILED. No panel was requested. Fix the request/dependency/display error before asking the owner; do not wait for an impossible owner decision.":
                value.state==="resolved"?"The exact request is already resolved. No new decision or panel was requested.":
                "Await the canonical owner resolution; panel delivery is not approval."),
             metadata:{writhelmReviewReference:value.reference}}
+          }catch(error){
+            if(config.orderOpen&&await selected(actual.sessionID)==="controller"){
+              const orderResult=await config.orderOpen(actual.sessionID,requestId,actual.signal)
+              if(orderResult)return {content:formatOrderOpenContent(orderResult)}
+            }
+            if(error instanceof Error&&error.message==="native runtime unavailable or forbidden")
+              throw new Error(ORDER_OPEN_UNKNOWN_TARGET_MESSAGE)
+            throw error
+          }
         },options:{codemode:false}})
       editor.add({name:"writhelm_schema",description:"Compact operation/definition help. Default is an index, never a source dump. Optional diagnostic source pages use file and offset. No external filesystem read or source-code knowledge required for typed authoring.",
         input:{type:"object",additionalProperties:false,required:["name"],properties:{name:{type:"string",enum:Object.keys(config.schemas)},

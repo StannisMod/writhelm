@@ -10,6 +10,7 @@ import { exactJSON } from "./strict-json.js"
 import { closedObject, nativeUnavailable, uuidPattern, type NativeSubject } from "./native-runtime-client.js"
 import { reviewerToolAllowed, nativeEffortMatches, NativeContextPolicy } from "./native-context-policy.js"
 import { primaryPermissionRules } from "./primary-policy.js"
+import { validateExecutionBaseURL } from "./execution-base-url.js"
 
 const parse=(raw:string)=>exactJSON(raw,nativeUnavailable)
 const same=(a:unknown,b:unknown)=>contextJSON(a)===contextJSON(b)
@@ -29,13 +30,9 @@ export function decodeNativeExecutionDeployment(profileJSON:string,deploymentJSO
   if(typeof selected.providerID!=="string"||!selected.providerID||typeof selected.id!=="string"||!selected.id)nativeUnavailable()
   if(d.formatVersion?.value!=="1"||d.profileKeyJSON!==contextJSON(record.key)||!same(d.model,selected)||
     d.routeID!==p.route||!nativeEffortMatches(p.effort,d.effortOptionKey,d.nativeOptions)||
-    !d.nativeOptions.maxTokens||BigInt(d.nativeOptions.maxTokens.value??d.nativeOptions.maxTokens)>BigInt(p.outputReserveTokens.value))nativeUnavailable()
-  if(d.baseURL!==null){
-    if(typeof d.baseURL!=="string")nativeUnavailable()
-    const url=new URL(d.baseURL)
-    if(url.username||url.password||url.search||url.hash||!['http:','https:'].includes(url.protocol)||
-      url.protocol==='http:'&&!['127.0.0.1','[::1]'].includes(url.hostname))nativeUnavailable()
-  }
+    !d.nativeOptions.maxTokens||BigInt(d.nativeOptions.maxTokens.value??d.nativeOptions.maxTokens)>BigInt(p.outputReserveTokens.value))
+    throw new Error("NATIVE_EXECUTION_PROFILE_MISMATCH: execution deployment model/route/effort/nativeOptions do not match the canonical profile and outputReserveTokens. No execution profile provisioned.")
+  validateExecutionBaseURL(d.baseURL)
   const options:Record<string,string|boolean|number>={}
   for(const [key,value]of Object.entries(d.nativeOptions)){
     if(/headers|credentials?|secrets?|api.?key|authorization/i.test(key))nativeUnavailable()

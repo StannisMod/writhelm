@@ -9,7 +9,7 @@ import {LinuxNativeCustody} from "./native-runtime-custody.js"
 import {LinuxWorkRequestCustody,registerConnectedWorkTools} from "./connected-tools.js"
 import {NativeContextPolicy} from "./native-context-policy.js"
 import {NativeContextSources,NativeContextProvenanceHold} from "./native-context-source.js"
-import {LinuxGitWitness} from "./linux-git-witness.js"
+import {LinuxGitWitness,resolveSatelliteGitExecutable} from "./linux-git-witness.js"
 import {NativePassiveWorkers} from "./native-passive-worker.js"
 import {NativeResultRetention} from "./native-result-retention.js"
 import {resultSubmissionPreflight} from "./native-runtime.js"
@@ -40,7 +40,7 @@ export async function createBoundWorkerRuntime(ctx:Plugin.Context,native:OpenCod
   const layout=closedObject(parse(layoutRaw),["formatVersion","repositoryId","worktreeParent","git","agents"])
   const git=closedObject(layout.git,["path","sha256"]),agents=closedObject(layout.agents,["executor-v1","reviewer-v1"])
   if(layout.formatVersion?.value!=="1"||typeof layout.worktreeParent!=="string")nativeUnavailable()
-  const witness=new LinuxGitWitness({path:git.path,sha256:git.sha256})
+  const witness=new LinuxGitWitness(await resolveSatelliteGitExecutable({path:git.path,sha256:git.sha256},AbortSignal.timeout(15000)))
   const modelReads=new ModelReads(new LinuxNativeCustody(path.join(p.root,"read-references"),[p.workRoot,layout.worktreeParent]))
   await modelReads.initialize()
   const passive=new NativePassiveWorkers(native,registry,custody,p.originSessionID,{sourceRoot:p.workRoot,

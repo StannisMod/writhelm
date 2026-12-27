@@ -21,7 +21,7 @@ import { NativeContextPolicy } from "./native-context-policy.js"
 import { NativeOwnerOrder } from "./native-owner-order.js"
 import { NativeLaunchAdmission } from "./native-launch-admission.js"
 import { NativePassiveWorkers } from "./native-passive-worker.js"
-import { LinuxGitWitness } from "./linux-git-witness.js"
+import { LinuxGitWitness, resolveSatelliteGitExecutable } from "./linux-git-witness.js"
 import { registerConnectedWorkTools } from "./connected-tools.js"
 import { ModelReads } from "./model-read.js"
 import { NativeContextSources } from "./native-context-source.js"
@@ -33,6 +33,7 @@ import { nativeContextAdmission } from "./native-context-reference.js"
 import { ClientAdmission } from "./primary-rpc.js"
 import { NativeSessionCreation, userSessionID } from "./native-session-creation.js"
 import { ApprovalDelivery } from "./approval-delivery.js"
+import { OrderOpenDelivery, openOrderPanelByTarget } from "./order-open-delivery.js"
 import { NativePlannerActivity } from "./native-planner-progress.js"
 import {selectedContractSchemas} from "./contract-release.js"
 import {ReviewDisplayCustody} from "./review-display-custody.js"
@@ -231,7 +232,7 @@ export function automaticWorkerLocationResolver(ctx:Plugin.Context,native:Return
           typeof p.worktreeParent!=="string"||!path.isAbsolute(p.worktreeParent)||
           typeof git.path!=="string"||typeof git.sha256!=="string"||
           Object.values(agents).some(v=>typeof v!=="string"||!v.length))nativeUnavailable()
-        witness=new LinuxGitWitness({path:git.path,sha256:git.sha256})
+        witness=new LinuxGitWitness(await resolveSatelliteGitExecutable({path:git.path,sha256:git.sha256},AbortSignal.timeout(15000)))
         workers=new NativePassiveWorkers(native,registry,custody,c.controllerSessionID,{sourceRoot:c.sourceRoot,
           worktreeParent:p.worktreeParent,nativeProjectId:ctx.location.project.id,repositoryId:p.repositoryId,
           controllerId:c.controllerId,hostId:c.hostId,agents:agents as Record<"executor-v1"|"reviewer-v1",string>},witness)
@@ -395,7 +396,13 @@ export async function startAutomaticPrimaryServer(ctx:Plugin.Context,root:string
     try {
       primary=await registerPrimaryGovernor(scoped,registry,deployment,{workRoot:binding.workRoot,controllerId:binding.controllerId,
         controllerCredentialId:binding.credentialId,projectId:binding.projectId,schemas:cfg.schemas,clientPolicyFile:cfg.clientPolicyFile,admissionHooks:false,activationStage:stage,approvalDelivery,
-         plannerActivity:()=>plannerActivity,reviewDisplay},async sessionID=>{
+         plannerActivity:()=>plannerActivity,reviewDisplay,orderOpen:(()=>{
+          const orderCustody=new LinuxNativeCustody(path.join(root,"owner-orders"),[binding.workRoot])
+          const orderOpen=new OrderOpenDelivery(new LinuxNativeCustody(path.join(root,"order-open-delivery"),[binding.workRoot]))
+          return (sessionID:string,targetId:string)=>sessionID!==binding.sessionID?Promise.resolve(undefined):
+            openOrderPanelByTarget(orderCustody,orderOpen,{storeId:cfg.storeId,projectId:binding.projectId,
+              controllerId:binding.controllerId,sessionID:binding.sessionID},targetId)
+        })()},async sessionID=>{
         await stage("native-runtime-requested")
         runtime=await startProtectedNativeRuntime(scoped,native,{root:selected.root,nativeOrigin:cfg.nativeOrigin,serviceOrigin:cfg.serviceOrigin,transportOrigin:selected.transportOrigin,
           storeId:cfg.storeId,projectId:binding.projectId,controllerId:binding.controllerId,hostId:selected.hostId,controllerSessionID:sessionID,ownerOrderRoot:root,

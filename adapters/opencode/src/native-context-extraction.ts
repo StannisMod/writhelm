@@ -9,6 +9,7 @@ import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
 import { closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
 import { nativeEffortMatches } from "./native-context-policy.js"
+import { validateExecutionBaseURL } from "./execution-base-url.js"
 
 export type ContextExtractionProfile = Readonly<{
   profileJSON: string; model: Readonly<{ providerID: string; id: string; variant?: string }>
@@ -60,13 +61,8 @@ export class NativeContextExtraction {
     exactJSON(profile.profileJSON, nativeUnavailable)
     if (!profile.model.providerID || !profile.model.id || !profile.routeID
       || !nativeEffortMatches(profile.effortOptionKey===null?"native-default":profile.nativeOptions[profile.effortOptionKey],
-        profile.effortOptionKey,profile.nativeOptions)
-      || typeof profile.baseURL !== "string" && profile.baseURL !== null) nativeUnavailable()
-    if (profile.baseURL !== null) {
-      const url = new URL(profile.baseURL)
-      if (url.username || url.password || url.search || url.hash || !["http:", "https:"].includes(url.protocol)
-        || url.protocol === "http:" && !["127.0.0.1", "[::1]"].includes(url.hostname)) nativeUnavailable()
-    }
+        profile.effortOptionKey,profile.nativeOptions)) nativeUnavailable()
+    validateExecutionBaseURL(profile.baseURL)
     if (!Number.isSafeInteger(profile.nativeOptions.maxTokens) || Number(profile.nativeOptions.maxTokens) < 1
       || Number(profile.nativeOptions.maxTokens) > 2147483647) nativeUnavailable()
     for (const [key, value] of Object.entries(profile.nativeOptions)) {

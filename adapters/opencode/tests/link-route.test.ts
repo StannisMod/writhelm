@@ -32,7 +32,7 @@ function fixture(reference=literal()){
  // old object lacked answer the same empty pageJSON (their polls swallow either way).
  const bridgeHandlers:Record<string,(payload:any)=>Promise<any>>={'review.status':async()=>reply('OK',{pageJSON:JSON.stringify({formatVersion:1,kind:'read',basis:{algorithm:'sha1',hex:'a'.repeat(40)},operation:'list_projects',data:{snapshotId:'00000000-0000-0000-0000-000000000777',nextCursor:null,complete:true,items:[{projectId:ref.project}]}})}),'review.pending':async()=>reply(),
   'review.open':async(input:any)=>{reads.push(input);return reply('OK',{handle:'00000000-0000-4000-a000-000000000899',bundleJSON:raw})},'review.answer':async()=>{answers++;return reply()},'review.dismiss':async()=>reply(),'review.connect':async()=>reply(),'review.setup':async()=>reply(),'review.rotate':async()=>reply(),'review.reconcile':async()=>reply(),
-   'import.view':async()=>reply('OK',{pageJSON:''}),'owner-order.view':async()=>reply('OK',{pageJSON:''}),
+   'import.view':async()=>reply('OK',{pageJSON:''}),'owner-order.view':async()=>reply('OK',{pageJSON:''}),'owner-order.requested':async()=>reply('OK',{pageJSON:''}),
    // H1-PLANNER-REGISTRATION-001 A4: setup's one-shot availability probe replaces the demolished
    // interim nativeServer signal; this route fixture answers not-available so the registration
    // offer effect stays dormant while link routing is exercised.

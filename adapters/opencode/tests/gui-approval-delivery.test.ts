@@ -57,6 +57,7 @@ function fixture(delayed=false,journal?:ApprovalDelivery,retained=new Map<string
     // not-available and the offer effect stays dormant (no sessions.list/servers are mocked).
     "import.view":async()=>reply("OK",{pageJSON:""}),
     "owner-order.view":async()=>reply("OK",{pageJSON:""}),
+    "owner-order.requested":async()=>reply("OK",{pageJSON:""}),
     "planner-registration.availability":async()=>reply("OK",{pageJSON:JSON.stringify({kind:"planner-registration-availability",available:false})}),
   }
   const bridge={call:async(envelope:any)=>bridgeHandlers[envelope.method](envelope.payload)}

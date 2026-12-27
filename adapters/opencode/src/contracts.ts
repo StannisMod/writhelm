@@ -34,12 +34,13 @@ export const Codes = ["OK", "UNCONFIGURED", "INVALID_INPUT", "FORBIDDEN", "UNAUT
 export type Code = typeof Codes[number]
 export const Reply = closed(Schema.Struct({ ok: Schema.Boolean, code: Schema.Literals(Codes), handle: text(36), bundleJSON: text(4 * 1024 * 1024), pageJSON: text(4 * 1024 * 1024), resultJSON: text(4 * 1024 * 1024), pending: Schema.Boolean }))
 export type Reply = typeof Reply.Type
+export const MAX_REVIEW_COMMENTS = 128
 export const Inputs = {
   status: closed(Schema.Struct({ session: Session })),
   connect: closed(Schema.Struct({ session: Session })),
   pending: closed(Schema.Struct({ session: Session, cursor: text(36) })),
   open: closed(Schema.Struct({ session: Session, requestId: uuid, requestDigest: digest, packetDigest: digest })),
-  answer: closed(Schema.Struct({ session: Session, handle: uuid, choice: Schema.Literals(["approve", "reject", "changes-required"]), reason:Schema.optional(text(4096)), comments: Schema.Array(Schema.Struct({ itemId: uuid, text: text(4096) })).check(Schema.isMaxLength(16)) })),
+  answer: closed(Schema.Struct({ session: Session, handle: uuid, choice: Schema.Literals(["approve", "reject", "changes-required"]), reason:Schema.optional(text(4096)), comments: Schema.Array(Schema.Struct({ itemId: uuid, text: text(4096) })).check(Schema.isMaxLength(MAX_REVIEW_COMMENTS)) })),
   reconcile: closed(Schema.Struct({ session: Session })), rotate: closed(Schema.Struct({ session: Session })),
   setup: closed(Schema.Struct({ session: Session, origin: text(4096) })),
   dismiss: closed(Schema.Struct({ session: Session, handle: text(36) })),
@@ -90,7 +91,7 @@ export const PlannerIncidentInput=closed(Schema.Struct({session:Session,
 export const PlannerIncident=defineIpc({id:"writhelm-opencode.planner-incident",methods:{
   report:{input:PlannerIncidentInput,output:Reply},
 }})
-const draftComments=Schema.Array(Schema.Struct({itemId:uuid,text:text(4096)})).check(Schema.isMaxLength(16))
+const draftComments=Schema.Array(Schema.Struct({itemId:uuid,text:text(4096)})).check(Schema.isMaxLength(MAX_REVIEW_COMMENTS))
 const draftRef={session:Session,requestId:uuid,requestDigest:digest,packetDigest:digest}
 export const DraftInputs={
   load:closed(Schema.Struct(draftRef)),
@@ -104,9 +105,12 @@ export const OwnerOrderInputs={
   view:Inputs.status,
   select:closed(Schema.Struct({session:Session,proposalId:uuid,proposalDigest:digest,expectedDecision:text(64)})),
 }
+export const OwnerOrderOpenShown=closed(Schema.Struct({session:Session,token:uuid}))
 export const OwnerOrderPresentation=defineIpc({id:"writhelm-opencode.owner-order",methods:{
   view:{input:OwnerOrderInputs.view,output:Reply},
   select:{input:OwnerOrderInputs.select,output:Reply},
+  requested:{input:OwnerOrderInputs.view,output:Reply},
+  shown:{input:OwnerOrderOpenShown,output:Reply},
 }})
 /** Desktop human-interface planner registration (H1-PLANNER-REGISTRATION-001). The window names
  * only the primary session it wants registered — never a serve URL, credential, folder or grant:
@@ -187,6 +191,7 @@ export const BridgeMethods:Readonly<Record<string,BridgeInputCodec>>={
   "planner-incident.report":PlannerIncidentInput,
   "review-drafts.load":DraftInputs.load,"review-drafts.save":DraftInputs.save,
   "owner-order.view":OwnerOrderInputs.view,"owner-order.select":OwnerOrderInputs.select,
+  "owner-order.requested":OwnerOrderInputs.view,"owner-order.shown":OwnerOrderOpenShown,
   "planner-registration.register":PlannerRegistrationInput,
   "planner-registration.availability":PlannerRegistrationAvailability,
   "planner-registration.projectOpen":PlannerProjectInput,

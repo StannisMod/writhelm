@@ -55,7 +55,8 @@ test("ownership controls require explicit clicks and separate freeze from activa
   const {document,window}=parseHTML("<html><body></body></html>");Object.assign(globalThis,{document,window})
   const calls:any[]=[]
   const view={mode:{role:"importer",phase:"CLEANING",importId:id,version:"3",generation:"0"},
-    warning:"Exact warning",state:{state:{questions:[],sources:[],cleanup:[],ownership:[]}}}
+    warning:"Exact warning",targetBinding:{controllerId:id,sessionId:"ses_target_binding_secret",hostId:id},
+    state:{state:{questions:[],sources:[],cleanup:[],ownership:[]}}}
   const bridge={view:async()=>reply("OK",{pageJSON:JSON.stringify(view)}),
     freeze:async(input:any)=>{calls.push(input);return reply("OK")},
     activate:async()=>{throw Error("Freeze must not activate")}}
@@ -63,7 +64,15 @@ test("ownership controls require explicit clicks and separate freeze from activa
   createRoot(d=>{dispose=d;root=importPanel(()=>session,bridge as any);document.body.append(root)})
   try{
     await turn();assert.equal(calls.length,0)
-    const inputs=Array.from(root.querySelectorAll("input"))
+    const details=[...root.querySelectorAll("details")].find(d=>d.querySelector("summary")?.textContent==="Служебная передача импортёра в другой чат")!
+    assert.ok(details,"manual cross-chat handoff is inside a dedicated details block")
+    assert.equal(details.hasAttribute("open"),false,"operator UUID handoff fields are collapsed by default")
+    assert.equal(root.textContent!.includes("ses_target_binding_secret"),false,"targetBinding values are never rendered as text")
+    assert.equal(root.textContent!.includes('"controllerId"'),false,"raw targetBinding JSON is not rendered")
+    assert.equal(root.textContent!.includes(id),false,"raw binding UUIDs are never rendered as text")
+    details.setAttribute("open","")
+    const inputs=Array.from(details.querySelectorAll("input"))
+    assert.equal(inputs.length,3)
     inputs[0]!.value=id;inputs[1]!.value="ses_target";inputs[2]!.value=id
     Array.from(root.querySelectorAll("button")).find(b=>b.textContent==="Заморозить и передать указанному чату")!.click()
     await turn();assert.equal(calls.length,1)

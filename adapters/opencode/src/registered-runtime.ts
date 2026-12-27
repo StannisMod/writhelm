@@ -20,17 +20,19 @@ import { exactJSON } from "./strict-json.js"
 import {
   ensureRegisteredWorkerContext, recoverRegisteredWorkerContexts, registeredAssignmentPreflight,
   registeredAssignmentResolver, registeredAssignmentRole, registeredPlannerActivityFor, registeredStatus,
-  satelliteRegisteredAssignment,
+  satelliteOwnServe, satelliteRegisteredAssignment,
+  refreshRegisteredWorkerDelegates, ensureRegisteredWorkerDelegatesCurrent, currentRegisteredWorkerDelegates,
   waitForSatelliteWorkerContext, type RegisteredAssignment, type RegisteredWorkerContext
 } from "./registered-workers.js"
 import { projectStatusPlanner, beginSessionRedemption, awaitSessionRedemption } from "./planner-registration-server.js"
 import { hasSatelliteTrustedBootstrap, registerRegisteredPlanningTools } from "./registered-planning.js"
 import { addPlannerCycleTools, type PlannerCycleCallContext } from "./native-runtime.js"
-import { ProjectPreparationHold } from "./project-preparation.js"
+import { ProjectPreparation, ProjectPreparationHold } from "./project-preparation.js"
 import { retainAndPublishReviewInputs, originalReviewInputJudgment } from "./native-review-inputs.js"
 import { sendContext } from "./native-context-protocol.js"
 import { OwnerOrderRpc } from "./primary-rpc.js"
-import { OwnerOrderHold, type NativeOwnerOrder } from "./native-owner-order.js"
+import { OwnerOrderHold, NativeOwnerOrder } from "./native-owner-order.js"
+import { readLaunchOrderSummary } from "./order-open-delivery.js"
 
 /** Task E3 (E-d): the planner gate's bounded wait for a pending redemption. A healthy
  * redemption (main event hop, redeem RPC, service call and binding write) settles within a
@@ -171,6 +173,9 @@ export interface RegisteredSatelliteRuntimeDeps {
 export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, root: string,
   deps: RegisteredSatelliteRuntimeDeps = {}): Promise<RegisteredSessionsRuntime> {
   if (typeof root !== "string" || !path.isAbsolute(root)) throw new Error("registered-session runtime requires an absolute primary root")
+  // New plugin scope activation publishes this module generation's domain functions/classes into the
+  // process-global delegate box so long-lived contexts/frontiers survive hot-swap with fresh logic.
+  refreshRegisteredWorkerDelegates()
   const registrations: Array<{ dispose(): Promise<void> }> = []
   const ensureContext = deps.ensureWorkerContext ?? ensureRegisteredWorkerContext
   const serveDirectory = await fs.realpath(ctx.location.directory)
@@ -179,6 +184,11 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
   // Two serves sharing one primary root serialize through the custody's own exclusive lock;
   // a lost race refuses that one command honestly (the model retries the same retained bytes).
   const requests = new LinuxWorkRequestCustody(path.join(root, "satellite-requests"), [serveDirectory])
+  const orderReadStorage = new LinuxNativeCustody(path.join(root, "owner-orders"), [serveDirectory])
+  const orderOpenStorage = new LinuxNativeCustody(path.join(root, "order-open-delivery"), [serveDirectory])
+  let orderReadStorageInit: Promise<void> | undefined
+  const initOrderReadStorage = () => orderReadStorageInit ??= orderReadStorage.initialize()
+    .catch(error => { orderReadStorageInit = undefined; throw error })
   let reads: ModelReads | undefined
   try {
     const references = new LinuxNativeCustody(path.join(root, "satellite-read-references"), [serveDirectory])
@@ -260,7 +270,28 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
       // double-gate the execution of anything that still reaches them. A cut tool the model
       // cannot name is the first gate; the execution gates are the second.
       for (const name of Object.keys(event.tools)) if (!plannerToolAllowed(name)) delete event.tools[name]
-      if (instructionSurfaceComplete) event.system.push({ type: "text", text: primaryInstructions + "\nCanonical projectId: " + binding.projectId })
+      if (instructionSurfaceComplete) {
+        event.system.push({ type: "text", text: primaryInstructions + "\nCanonical projectId: " + binding.projectId })
+        try {
+          await initOrderReadStorage()
+          const summary = await readLaunchOrderSummary(new NativeOwnerOrder(orderReadStorage, {
+            storeId: binding.storeId, projectId: binding.projectId,
+            controllerId: binding.controllerId, sessionID: binding.sessionId,
+          }))
+          if (summary.proposalId !== null || summary.selectedProposalId !== null) {
+            const stateLabel = summary.selected ? "OWNER_ORDER_ALREADY_SELECTED" : "AWAITING_OWNER_LAUNCH_ORDER_CHOICE"
+            const text = stateLabel === "OWNER_ORDER_ALREADY_SELECTED"
+              ? `Live launch-order state for this exact chat (read this turn from retained owner-order custody; overrides generic prompt or continuation boilerplate about obtaining a launch-order choice): ${contextJSON({ state: stateLabel, ...summary })}. ` +
+                "The owner ALREADY chose this launch order. Treat any step telling you to obtain the owner's native launch-order choice as ALREADY SATISFIED. " +
+                "Do NOT ask the owner to choose again, do NOT say the choice is missing, and do NOT create a new proposal to get a panel. " +
+                `If the owner asks to open or show the launch-order panel, call writhelm_open_approval with requestId "${summary.proposalId}" (opens the existing panel without creating a proposal or submitting a choice). ` +
+                "Workers starting is a separate canonical dispatch/deployment matter: check writhelm_recovery_status dispatchFrontiers for actual execution holds and report them honestly."
+              : `Live launch-order state for this exact chat (read this turn from retained owner-order custody): ${contextJSON({ state: stateLabel, ...summary })}. ` +
+                `No owner launch-order choice is recorded for the current proposal yet. Never submit one yourself; if the owner asks to open the panel, call writhelm_open_approval with requestId "${summary.proposalId}".`
+            event.system.push({ type: "text", text })
+          }
+        } catch { /* operational custody read failure never blocks chat context assembly */ }
+      }
     }))
     // Assignment admission (B2): every location instance routes its own events for sessions a
     // satellite worker context owns through that context's governed admission machinery — the
@@ -527,8 +558,15 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
           if (!await context.registry.controllerPlanningAdmission(actual.sessionID, actual.signal)) nativeUnavailable()
           const work = await context.registry.resolve(actual)
           if (work?.scope !== "controller" || work.projectID !== b.projectId) nativeUnavailable()
-          const preparation = context.projectPreparation, preparationScope = context.preparationScope
-          if (!preparation || !preparationScope) throw new ProjectPreparationHold("PROJECT_REPOSITORY_ADAPTER_UNAVAILABLE")
+          const preparationScope = context.preparationScope
+          if (!preparationScope) throw new ProjectPreparationHold("PROJECT_REPOSITORY_ADAPTER_UNAVAILABLE")
+          if (context.witness) {
+            const serve = await satelliteOwnServe(ctx)
+            return { work, scope: preparationScope,
+              preparation: new ProjectPreparation(preparationScope, context.custody, context.witness, serve.client, context.plannerActivity) }
+          }
+          const preparation = context.projectPreparation
+          if (!preparation) throw new ProjectPreparationHold("PROJECT_REPOSITORY_ADAPTER_UNAVAILABLE")
           return { work, preparation, scope: preparationScope }
         }
         const cyclePreparationCaller = async (actual: ToolContext) => {
@@ -545,6 +583,7 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
           return { content: contextJSON(await retainAndPublishReviewInputs(scope, rationale, proposal, context.custody, work, knowledge, actual.signal)) }
         }
         const getContext = async (actual: ToolContext): Promise<PlannerCycleCallContext> => {
+          ensureRegisteredWorkerDelegatesCurrent()
           const { binding: b, context } = await resolveBoundCycle(actual)
           await context.resolvePreparationView().catch(() => undefined)
           return {
@@ -567,10 +606,17 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
             get workerRecoveryState() { return context.getRecoveryObservation().selectedWorkerObservation },
             get workerRecoveryStage() { return context.getRecoveryObservation().workerRecoveryStage },
             get workerReconstruction() { return context.getRecoveryObservation().lastWorkerReconstruction },
+            orderCustody: context.orderCustody,
+            orderOpenCustody: orderOpenStorage,
+            orderScope: { storeId: b.storeId, projectId: b.projectId, controllerId: b.controllerId, sessionID: b.sessionId },
+            get orderStatus() { return context.orderStatus },
+            get preparationHeldReason() { return context.preparationHeldReason },
           }
         }
         const cycleRegistration = await modelInputToolContext.tool.transform(editor => {
-          addPlannerCycleTools(editor, { preparationCaller: cyclePreparationCaller, recordReviewInputs: satelliteRecordReviewInputs, getContext })
+          addPlannerCycleTools(editor, { preparationCaller: cyclePreparationCaller, recordReviewInputs: satelliteRecordReviewInputs, getContext,
+            prepareProjectChecks: (scope, deployment, custody, intentId, recipes, nativeProjectId, options) =>
+              currentRegisteredWorkerDelegates().prepareProjectChecks(scope, deployment, custody, intentId, recipes, nativeProjectId, options) })
         })
         try { await ctx.tool.reload() } catch (error) {
           await cycleRegistration.dispose().catch(() => { /* best-effort cleanup of unconfirmed transform */ })
@@ -759,6 +805,7 @@ export function registerSatelliteRegisteredRuntime(ctx: EffectPlugin.Context): E
   if (root === undefined || !path.isAbsolute(root) || process.env.WRITHELM_WORKER_ROOT !== undefined) return Effect.void
   const bridge = fromPromise(Plugin.define({ id: "writhelm-registered-satellite", async setup(boundary) {
     try {
+      refreshRegisteredWorkerDelegates()
       const runtime = await registerRegisteredSessionsRuntime(boundary, root)
       return async () => { await runtime.dispose() }
     } catch {

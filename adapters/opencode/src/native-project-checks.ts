@@ -10,7 +10,7 @@ import { closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-c
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
 import type { CandidateTestRequest, CandidateTestOutcome } from "./native-result-retention.js"
-import {observeCheckExecutable,type CheckCompatibility} from "./project-check-executable.js"
+import {observeCheckExecutable,checkExecutionPath,checkPathSegments,type CheckCompatibility} from "./project-check-executable.js"
 
 type CheckExecutable=Readonly<{path:string;sha256:string;compatibility?:CheckCompatibility}>
 export type ProjectCheckProfile=Readonly<{formatVersion:1|2;platform:"linux";nativeProjectId:string;sourceRoot:string;worktreeParent:string;
@@ -56,6 +56,8 @@ export function decodeProjectCheckProfile(raw:string):ProjectCheckProfile {
       BigInt(value.value)<=BigInt(maximum)
     if(typeof check.id!=="string"||!check.id.length||check.id.length>128||!Array.isArray(check.args)||check.args.some(arg=>typeof arg!=="string")||
       !check.environment||typeof check.environment!=="object"||Array.isArray(check.environment)||Object.values(check.environment).some(v=>typeof v!=="string")||
+      Object.keys(check.environment).some(key=>!/^[A-Z][A-Z0-9_]*$/.test(key)||/TOKEN|SECRET|AUTH|PASSWORD|CREDENTIAL|API_KEY|^LD_|^DYLD_|BASH_ENV|ENV$/.test(key))||
+      Object.hasOwn(check.environment,"PATH")&&checkPathSegments(check.environment.PATH)===undefined||
       !bounded(check.timeoutMillis,maximumProjectCheckTimeoutMillis)||!bounded(check.outputBytes,512*1024))nativeUnavailable()
   }
   return JSON.parse(raw) as ProjectCheckProfile
@@ -79,14 +81,17 @@ export class NativeProjectChecks {
     private readonly authorize:(request:CandidateTestRequest,signal:AbortSignal)=>Promise<boolean>){
     this.profile=decodeProjectCheckProfile(JSON.stringify(profile))
   }
-  private async pin(pin:CheckExecutable,signal:AbortSignal){
+  /** Verifies and probes the canonical realpath, and returns that exact path so command execution
+   * runs the identical file that was inspected and probed (never one inode checked, another run). */
+  private async pin(pin:CheckExecutable,signal:AbortSignal,checkPath:string):Promise<string>{
     if(!path.isAbsolute(pin.path)||!/^[a-f0-9]{64}$/.test(pin.sha256))nativeUnavailable()
     const real=await fs.realpath(pin.path)
     if(!(this.profile.formatVersion===2&&pin.compatibility)&&real!==pin.path)nativeUnavailable()
     const stat=await fs.lstat(real)
     if(!stat.isFile()||stat.size>128*1024*1024||stat.mode&0o022)nativeUnavailable()
-    if(this.profile.formatVersion===2&&pin.compatibility)await observeCheckExecutable(pin.path,pin.compatibility,signal)
-    else if(hash(await fs.readFile(pin.path))!==pin.sha256)nativeUnavailable()
+    if(this.profile.formatVersion===2&&pin.compatibility)await observeCheckExecutable(real,pin.compatibility,signal,{path:checkPath})
+    else if(hash(await fs.readFile(real))!==pin.sha256)nativeUnavailable()
+    return real
   }
   /** Called even for cached test receipts. A changed/missing execution profile cannot inherit
    * a pass recorded under another invocation or bypass its original runner custody. */
@@ -120,6 +125,7 @@ export class NativeProjectChecks {
     if(!Number.isSafeInteger(check.timeoutMillis)||check.timeoutMillis<1||check.timeoutMillis>maximumProjectCheckTimeoutMillis||
       !Number.isSafeInteger(check.outputBytes)||check.outputBytes<1||check.outputBytes>512*1024||check.args.length>128)nativeUnavailable()
     if(Object.keys(check.environment).some(key=>!/^[A-Z][A-Z0-9_]*$/.test(key)||/TOKEN|SECRET|AUTH|PASSWORD|CREDENTIAL|API_KEY|^LD_|^DYLD_|BASH_ENV|ENV$/.test(key)))nativeUnavailable()
+    const checkPath=checkExecutionPath(check.environment.PATH)
     const authority=async()=>{if(signal.aborted||!await this.authorize(request,signal))nativeUnavailable()}
     phase("current-authority");await authority();await this.custody.initialize()
     phase("protected-layout")
@@ -127,7 +133,8 @@ export class NativeProjectChecks {
     await this.custody.requireOutside(p.sourceRoot);await this.custody.requireOutside(p.worktreeParent)
     const parent=await fs.lstat(p.worktreeParent)
     if(!parent.isDirectory()||parent.uid!==process.getuid!()||parent.mode&0o022)nativeUnavailable()
-    phase("executable-pins");await this.pin(p.envExecutable,signal);await this.pin(check.executable,signal)
+    phase("executable-pins")
+    const envExecutablePath=await this.pin(p.envExecutable,signal,checkPath),checkExecutablePath=await this.pin(check.executable,signal,checkPath)
     const retainToolchain=async()=>{if(p.formatVersion===2){
       // Actual invocation provenance is distinct from a policy's historical discovery digests.
       // A replay cannot relabel a different toolchain as the original native job.
@@ -171,15 +178,17 @@ export class NativeProjectChecks {
       return value.replaceAll("{workRoot}",directory).replaceAll("{outputRoot}",outputRoot)
         .replaceAll("{candidateCommit}",snapshot.commit.hex).replaceAll("{candidateTree}",snapshot.tree.hex)
     }
-    const environment:Record<string,string>={...check.environment,HOME:outputRoot,TMPDIR:outputRoot,PATH:"/usr/bin:/bin",LANG:"C.UTF-8"}
-    const command="exec "+[p.envExecutable.path,"-i",...Object.entries(environment).map(([key,value])=>`${key}=${expand(value)}`),
-      check.executable.path,...check.args.map(expand)].map(quote).join(" ")
+    const environment:Record<string,string>={...check.environment,HOME:outputRoot,TMPDIR:outputRoot,PATH:checkPath,LANG:"C.UTF-8"}
+    const command="exec "+[envExecutablePath,"-i",...Object.entries(environment).map(([key,value])=>`${key}=${expand(value)}`),
+      checkExecutablePath,...check.args.map(expand)].map(quote).join(" ")
     const metadata={writhelmProjectCheck:{runId:request.runId,digest}}
     let jobId:string|undefined
     const dispatched=await this.custody.read("project-check-dispatch",request.runId)
     if(dispatched!==undefined&&dispatched!==original)nativeUnavailable()
     phase("shell-dispatch");if(dispatched===undefined){
-      await authority();await this.pin(p.envExecutable,signal);await this.pin(check.executable,signal)
+      await authority()
+      if(await this.pin(p.envExecutable,signal,checkPath)!==envExecutablePath||
+        await this.pin(check.executable,signal,checkPath)!==checkExecutablePath)nativeUnavailable()
       await retainToolchain()
       if(await this.custody.retain("project-check-dispatch",request.runId,original)){
         try{

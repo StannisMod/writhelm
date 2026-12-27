@@ -13,6 +13,7 @@ import { operationSchema, typedKnowledgeReadInput, typedReadInput, modelContract
 import { selectedContractSchemas } from "./contract-release.js"
 import { ReviewDisplayCustody } from "./review-display-custody.js"
 import { ApprovalDelivery } from "./approval-delivery.js"
+import { OrderOpenDelivery, openOrderPanelByTarget, formatOrderOpenContent, ORDER_OPEN_UNKNOWN_TARGET_MESSAGE } from "./order-open-delivery.js"
 import { selectReviewDisplay } from "./review-display.js"
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
@@ -222,6 +223,15 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
       await deliveryStorage.initialize()
       approvalDelivery = new ApprovalDelivery(deliveryStorage)
     } catch { approvalDelivery = undefined }
+    let orderCustody: LinuxNativeCustody | undefined, orderOpenDelivery: OrderOpenDelivery | undefined
+    try {
+      const orderStorage = new LinuxNativeCustody(path.join(root, "owner-orders"), [serveDirectory])
+      await orderStorage.initialize()
+      const openStorage = new LinuxNativeCustody(path.join(root, "order-open-delivery"), [serveDirectory])
+      await openStorage.initialize()
+      orderCustody = orderStorage
+      orderOpenDelivery = new OrderOpenDelivery(openStorage)
+    } catch { orderCustody = undefined; orderOpenDelivery = undefined }
     const resolver = registeredPlanningResolver(root, requests)
     const modelKnowledge = new ModelKnowledge(reads)
     // OpenCode's ctx.tool.transform may defer invoking its editor callback until after this
@@ -277,18 +287,32 @@ export async function registerRegisteredPlanningTools(ctx: Plugin.Context, root:
              }
            }, options: { codemode: false } })
       if (approvalDelivery) add({ name: "writhelm_open_approval",
-        description: "Open an existing exact approval in this chat's native panel. Supply only requestId; the adapter resolves and checks immutable request/packet digests. No owner decision is submitted. requested is not rendered/approved.",
+        description: "Open an existing approval (by exact requestId) or this chat's native launch-order panel (by exact launch-order proposalId or literal 'launch-order') in this chat's native panel. Supply only requestId. No owner decision is submitted. For launch order, the response states whether the owner choice is ALREADY_SELECTED — if so, never ask the owner to choose again.",
         input: { type: "object", additionalProperties: false, required: ["requestId"], properties: { requestId: { type: "string", maxLength: 36 } } },
         execute: async (input, actual: ToolContext) => {
           if (!input || typeof input !== "object" || Object.keys(input).join(",") !== "requestId") nativeUnavailable()
           const channel = await resolver.resolve(actual)
           if (channel === undefined) nativeUnavailable()
-          const value = await openApproval((input as { requestId: string }).requestId, actual, channel, reads, reviewDisplay, approvalDelivery)
-          return { content: `Native approval panel: ${value.state} for request ${(input as { requestId: string }).requestId}.\nReview readiness: ${JSON.stringify(value.readiness)}.\n` +
-            (value.state === "preparation-error" ? "ERROR: APPROVAL_PREPARATION_FAILED. No panel was requested. Fix the request/dependency/display error before asking the owner; do not wait for an impossible owner decision." :
-              value.state === "resolved" ? "The exact request is already resolved. No new decision or panel was requested." :
-              "Await the canonical owner resolution; panel delivery is not approval."),
-            metadata: { writhelmReviewReference: value.reference } }
+          const requestId = (input as { requestId: string }).requestId
+          try {
+            const value = await openApproval(requestId, actual, channel, reads, reviewDisplay, approvalDelivery)
+            return { content: `Native approval panel: ${value.state} for request ${requestId}.\nReview readiness: ${JSON.stringify(value.readiness)}.\n` +
+              (value.state === "preparation-error" ? "ERROR: APPROVAL_PREPARATION_FAILED. No panel was requested. Fix the request/dependency/display error before asking the owner; do not wait for an impossible owner decision." :
+                value.state === "resolved" ? "The exact request is already resolved. No new decision or panel was requested." :
+                "Await the canonical owner resolution; panel delivery is not approval."),
+              metadata: { writhelmReviewReference: value.reference } }
+          } catch (error) {
+            if (orderCustody && orderOpenDelivery && channel.binding.sessionId === actual.sessionID) {
+              const orderResult = await openOrderPanelByTarget(orderCustody, orderOpenDelivery, {
+                storeId: channel.binding.storeId, projectId: channel.binding.projectId,
+                controllerId: channel.binding.controllerId, sessionID: channel.binding.sessionId,
+              }, requestId)
+              if (orderResult) return { content: formatOrderOpenContent(orderResult) }
+            }
+            if (error instanceof Error && error.message === "native runtime unavailable or forbidden")
+              throw new Error(ORDER_OPEN_UNKNOWN_TARGET_MESSAGE)
+            throw error
+          }
         }, options: { codemode: false } })
       add({ name: "writhelm_schema", description: "Compact operation/definition help. Default is an index, never a source dump. Optional diagnostic source pages use file and offset. No external filesystem read or source-code knowledge required for typed authoring.",
         input: { type: "object", additionalProperties: false, required: ["name"], properties: { name: { type: "string", enum: Object.keys(schemas) },

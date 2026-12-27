@@ -103,6 +103,7 @@ function guiFixture(options:{available:boolean;registerOk?:boolean;chats?:{id:st
         reply("OK",{pageJSON:JSON.stringify({kind:"planner-service-action",action:input.action,applied:true})})},
     "import.view":async()=>options.importRefused===true?reply("UNAVAILABLE"):reply("OK",{pageJSON:""}),
     "owner-order.view":async()=>reply("OK",{pageJSON:""}),
+    "owner-order.requested":async()=>reply("OK",{pageJSON:""}),
     "approval-presentation.requested":async()=>options.approvalResult==="refused"
       ?reply("UNAVAILABLE",{pageJSON:JSON.stringify({kind:"approval-preparation-error",blockers:["PROJECT_MISSING"]})})
       :reply("OK",{pageJSON:""}),
@@ -217,6 +218,8 @@ test("availability opens the one-shot new-chat offer for a fresh sidecar chat on
       "the offer names only the current chat's id and directory")
     assert.equal(f.toasts[1].variant,"success")
     assert.equal(f.toasts[1].title,"Сессия зарегистрирована как планировщик Writhelm")
+    assert.ok(f.toasts[1].description.includes("offer-project"),"registration toast names the human folder, not a UUID prefix")
+    assert.ok(!f.toasts[1].description.includes("00000000"))
   }finally{f.close()}
 })
 test("a chat created before this window started is never offered",async()=>{
@@ -236,6 +239,7 @@ test("a refused registration surfaces the honest error toast, never a second sil
     assert.equal(f.registrations.length,1)
     assert.equal(f.toasts[1].variant,"error")
     assert.equal(f.toasts[1].title,"Регистрация не выполнена")
+    assert.ok(!/[A-Z]{4,}(?:_[A-Z0-9]+)+/.test(f.toasts[1].description??""),"registration error toast carries no machine error codes")
     assert.equal(f.toasts[1].actions[0].label,"Повторить",
       "E-g-7: a registration failure is never a dead end; the retry is one explicit click")
     f.toasts[1].actions[0].run();await tick()
@@ -324,6 +328,8 @@ test("[Повторить] on the unresolved surface re-drives the redemption an
       "the retry names only the current chat's id and directory")
     assert.equal(f.toasts[1].variant,"success")
     assert.equal(f.toasts[1].title,"Сессия зарегистрирована как планировщик Writhelm")
+    assert.ok(!/[A-Z]{4,}(?:_[A-Z0-9]+)+/.test(f.toasts[1].description??""))
+    assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}-/.test(f.toasts[1].description??""))
   }finally{f.close()}
 })
 test("a retry that still fails re-surfaces the persistent choice, never a silent ordinary",async()=>{

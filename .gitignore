@@ -344,3 +344,11 @@
 !/adapters/opencode/tests/planner-continuation.test.ts
 # H1-TUI-PARITY-IPC-SPLIT-001: host-neutral Ipc token contracts load without @opencode/plugin/gui at runtime.
 !/adapters/opencode/tests/contracts-host-neutral.test.ts
+
+# P48: owner instruction 2026-12-27 «Коммить и доводи покрытие контрактов до полного» (local commits only, no push).
+!/adapters/opencode/src/execution-base-url.ts
+!/adapters/opencode/src/order-open-delivery.ts
+!/adapters/opencode/tests/execution-base-url.test.ts
+!/adapters/opencode/tests/owner-clean-gui.test.ts
+!/adapters/opencode/tests/project-check-toolchain.test.ts
+!/adapters/opencode/tests/registered-worker-hotswap.test.ts

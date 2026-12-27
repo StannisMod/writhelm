@@ -79,7 +79,7 @@ export class Controller {
     let reservation: Reservation | undefined
     try {
       Schema.decodeUnknownSync(Inputs[name])(input)
-      requireThat(Buffer.byteLength(JSON.stringify(input)) <= 96 * 1024)
+      requireThat(Buffer.byteLength(JSON.stringify(input)) <= (name === "answer" ? 1024 * 1024 : 96 * 1024))
       if (["answer", "rotate", "reconcile"].includes(name)) reservation = this.reserve()
       else { this.live(); requireThat(!this.active, "BUSY") }
       const epoch = this.epoch
@@ -96,7 +96,20 @@ export class Controller {
       if (name === "pending") {
         const cursor = (input as Input<"pending">).cursor
         const r = await this.read("list_requests", { cursor: cursor || null, pageSize: 32, pendingOnly: true })
-        return reply("OK", { pageJSON: r.raw, pending: !!p.pending })
+        // Human topic per inbox button without exposing request UUIDs in labels. Uses direct
+        // read-only HTTP reads (never dispatch("open")), so no window handle is invalidated.
+        const topics: { requestId: string; question: string }[] = []
+        const rows = Array.isArray(r.value.data?.items) ? r.value.data.items.slice(0, 8) : []
+        for (const row of rows) {
+          try {
+            if (typeof row?.id !== "string" || typeof row?.requestDigest !== "string" || typeof row?.packetDigest !== "string") continue
+            const b = await this.read("read_review_bundle", { id: row.id, requestDigest: row.requestDigest, packetDigest: row.packetDigest })
+            const packet = b.value?.data?.request?.payload?.packet
+            const question = typeof packet?.question === "string" ? packet.question.trim().slice(0, 500) : ""
+            if (b.value.kind === "read" && b.value.operation === "read_review_bundle" && question) topics.push({ requestId: row.id, question })
+          } catch { /* a topic is optional display metadata; the exact selector in pageJSON stays authoritative */ }
+        }
+        return reply("OK", { pageJSON: r.raw, pending: !!p.pending, resultJSON: JSON.stringify({ kind: "inbox-topics", topics }) })
       }
       if (name === "workList" || name === "workOpen" || name === "workBody") {
         let operation: string, subject: unknown

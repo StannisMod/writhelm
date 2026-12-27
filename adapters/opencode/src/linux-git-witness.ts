@@ -17,20 +17,24 @@ export type GitExecutable = Readonly<{path:string;sha256:string}>
  * behavior identical). Only when the pinned path is not usable AND this process runs inside a
  * Flatpak sandbox (`/.flatpak-info` present, where host `/usr/bin` is hidden by the runtime's `/usr`)
  * is the sandbox runtime's `/app/bin/git` admitted on the same capability qualification. Outside
- * Flatpak a missing/unqualified pinned binary refuses explicitly — never silent PATH hunting. */
-export async function resolveSatelliteGitExecutable(pinned:GitExecutable,signal:AbortSignal):Promise<GitExecutable>{
+ * Flatpak a missing/unqualified pinned binary refuses explicitly — never silent PATH hunting.
+ * Optional `locations` only overrides the marker/fallback paths for isolated model-free tests. */
+export async function resolveSatelliteGitExecutable(pinned:GitExecutable,signal:AbortSignal,
+  locations?:Readonly<{flatpakInfoPath?:string;fallbackGitPath?:string}>):Promise<GitExecutable>{
   if(process.platform!=="linux"||!path.isAbsolute(pinned.path)||!/^[0-9a-f]{64}$/.test(pinned.sha256))nativeUnavailable()
+  const flatpakInfoPath=locations?.flatpakInfoPath??"/.flatpak-info"
+  const fallbackGitPath=locations?.fallbackGitPath??"/app/bin/git"
   try{
     await observeSystemGit(pinned.path,signal)
     return Object.freeze({path:pinned.path,sha256:pinned.sha256})
   }catch(error){
     if(signal.aborted||!(error instanceof GitCompatibilityError))throw error
   }
-  const flatpakSandbox=await fs.access("/.flatpak-info").then(()=>true,()=>false)
-  if(flatpakSandbox&&pinned.path!=="/app/bin/git"){
+  const flatpakSandbox=await fs.access(flatpakInfoPath).then(()=>true,()=>false)
+  if(flatpakSandbox&&pinned.path!==fallbackGitPath){
     try{
-      await observeSystemGit("/app/bin/git",signal)
-      return Object.freeze({path:"/app/bin/git",sha256:pinned.sha256})
+      await observeSystemGit(fallbackGitPath,signal)
+      return Object.freeze({path:fallbackGitPath,sha256:pinned.sha256})
     }catch(error){
       if(signal.aborted)throw error
     }
@@ -85,7 +89,10 @@ export class LinuxGitWitness {
   private readonly executable:GitExecutable
   constructor(executable:GitExecutable){this.executable=Object.freeze({...executable})}
   private gitEnv(dates?:Readonly<{time:string}>){
-    return {PATH:"/usr/bin:/bin",LC_ALL:"C",GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",GIT_TERMINAL_PROMPT:"0",GIT_OPTIONAL_LOCKS:"0",
+    // Include the selected git binary's own directory first so sandbox installs (e.g. /app/bin/git)
+    // find sibling helpers, while keeping the system directories and all Git isolation flags.
+    const segments=[path.dirname(this.executable.path),"/usr/bin","/bin"].filter((value,index,all)=>all.indexOf(value)===index)
+    return {PATH:segments.join(":"),LC_ALL:"C",GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",GIT_TERMINAL_PROMPT:"0",GIT_OPTIONAL_LOCKS:"0",
       ...(dates?{GIT_AUTHOR_DATE:dates.time,GIT_COMMITTER_DATE:dates.time}:{})}
   }
   private async run(directory:string,args:readonly string[],signal:AbortSignal,dates?:Readonly<{time:string}>):Promise<Buffer>{
@@ -95,8 +102,7 @@ export class LinuxGitWitness {
     await observeSystemGit(this.executable.path,signal)
     return new Promise((resolve,reject)=>{
       execFile(this.executable.path,["-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-C",directory,...args],
-         {encoding:"buffer",maxBuffer:8*1024*1024,timeout:10000,signal,env:{PATH:"/usr/bin:/bin",LC_ALL:"C",GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",GIT_TERMINAL_PROMPT:"0",GIT_OPTIONAL_LOCKS:"0",
-           ...(dates?{GIT_AUTHOR_DATE:dates.time,GIT_COMMITTER_DATE:dates.time}:{})}},
+         {encoding:"buffer",maxBuffer:8*1024*1024,timeout:10000,signal,env:this.gitEnv(dates)},
         (error,stdout)=>error?reject(new Error("qualified Git witness unavailable")):resolve(stdout))
     })
   }

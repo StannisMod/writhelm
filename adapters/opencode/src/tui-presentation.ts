@@ -269,8 +269,8 @@ export const registerTuiPresentation = (context: Plugin.Context, inject?: TuiCom
     const retry = bindHint("writhelm-registration-retry")
     context.ui.toast.show({ variant: "error", title: "Регистрация не выполнена",
       message: (detail.includes("no-sidecar-serve-credentials")
-        ? "Учётные данные собственного serve приложения недоступны; регистрация невозможна."
-        : "Регистрация не выполнена (" + (detail.split(":")[0] || "UNAVAILABLE") + ").") +
+        ? "Учётные данные сервиса приложения недоступны; повторная регистрация сейчас невозможна."
+        : "Регистрация не выполнена. Повторная попытка безопасна.") +
         (retry.length > 0 ? " Повторить: " + retry + " или /writhelm_register." : " Повторить: /writhelm_register.") })
   }
   /** GUI parity (gui.ts registerPlanner): one invocation is one registration intent —
@@ -285,7 +285,7 @@ export const registerTuiPresentation = (context: Plugin.Context, inject?: TuiCom
       registrationFailureToast("UNAVAILABLE"); return
     }
     context.ui.toast.show({ variant: "success", title: "Сессия зарегистрирована как планировщик Writhelm",
-      message: "Проект " + view.projectId.slice(0, 8) + ". Дальнейшая работа — в чате." })
+      message: "Проект «" + folderOf(session.directory) + "» зарегистрирован. Дальнейшая работа — в чате." })
   }
   /** The rule-B offer (D2: a modal DialogSelect, exactly once per session key). The
    * desktop drove this from its reactive current-chat signal; the TUI's documented
@@ -296,7 +296,7 @@ export const registerTuiPresentation = (context: Plugin.Context, inject?: TuiCom
    * projectOpen gate are the desktop's exact rule B (gui.ts:333-373). */
   const offered = new Set<string>()
   const baseline = Date.now()
-  const folderOf = (directory: string): string => directory.split("/").filter(Boolean).pop() ?? directory
+  const folderOf = (directory: string): string => directory.split(/[\\/]/).filter(Boolean).pop() ?? directory
   const considerOffer = (sessionID: unknown): void => {
     if (typeof sessionID !== "string" || sessionID.length === 0) return
     if (!registrationAvailable()) return

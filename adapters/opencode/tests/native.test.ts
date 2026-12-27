@@ -245,10 +245,11 @@ async function panelCase(language?:string) {
   const drain = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)) }
   await drain()
   if(!language){
-    assert.ok(root.textContent!.includes("нет точного представления на языке интерфейса"))
-    assert.equal(answered.length,0);assert.equal(dismissed,1)
+    assert.ok(root.textContent!.includes("готовится"))
+    assert.equal(answered.length,0);assert.equal(dismissed,0,"pending interface language keeps the handle alive without showing raw text")
     assert.equal(root.querySelectorAll('input[type="radio"]').length,0)
-    dispose();await drain();assert.equal(answered.length,0)
+    assert.equal(root.querySelectorAll("[data-canonical-text]").length,0)
+    dispose();await drain();assert.equal(answered.length,0);assert.equal(dismissed,1,"handle dismissed once when panel is closed")
     return
   }
   for (const material of b.materials) for (const fragment of material.fragments) assert.ok(root.textContent!.includes(fragment.text))

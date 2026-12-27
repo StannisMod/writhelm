@@ -34,8 +34,30 @@ test("unknown selectors and credential-bearing environment refuse before native 
   const base={repositoryId:request.runId,...request.candidate,dirtyContentDigest:null,retainedLocatorId:request.runId}
   assert.equal((await create(profile).run(request,base,new AbortController().signal)).outcome,"unavailable")
   assert.equal((await create(profile).run({...request,command:["project-check-v1","test","arbitrary-argv"]},base,new AbortController().signal)).outcome,"unavailable")
-  await assert.rejects(create({...profile,checks:[{...profile.checks[0]!,environment:{OPENAI_API_KEY:"must-not-reach-execution"}}]})
+  await assert.rejects(async()=>create({...profile,checks:[{...profile.checks[0]!,environment:{OPENAI_API_KEY:"must-not-reach-execution"}}]})
     .run({...request,command:["project-check-v1","test"]},base,new AbortController().signal))
+  assert.equal(authorizations,0)
+})
+test("profile decoder refuses secret/LD_* keys and unsafe PATH segments, and runner refuses them before authority",async()=>{
+  for(const environment of [
+    {LD_PRELOAD:"/tmp/libevil.so"},{LD_LIBRARY_PATH:"/tmp/lib"},{MY_SECRET:"x"},{AUTH_TOKEN:"x"},{SERVICE_PASSWORD:"x"},
+    {PATH:"relative/bin"},{PATH:"/usr/bin::/bin"},{PATH:"/usr/bin/\0bad"},{PATH:"/usr/bin\n/bin"},{PATH:""},
+  ] as Array<Record<string,string>>)assert.throws(()=>decodeProjectCheckProfile(JSON.stringify({...profile,checks:[{...profile.checks[0]!,environment}]})))
+  const withPath={...profile,checks:[{...profile.checks[0]!,environment:{PATH:"/opt/toolchain/bin:/usr/bin:/bin"}}]}
+  assert.deepEqual(decodeProjectCheckProfile(JSON.stringify(withPath)),withPath)
+
+  let authorizations=0
+  const runId="10000000-0000-4000-8000-000000000001"
+  const request={runId,candidate:{commit:{algorithm:"sha1" as const,hex:"1".repeat(40)},tree:{algorithm:"sha1" as const,hex:"2".repeat(40)}},
+    checkId:"test",command:["project-check-v1","test"],safeRepeat:false,previousRunId:null}
+  const base={repositoryId:runId,...request.candidate,dirtyContentDigest:null,retainedLocatorId:runId}
+  for(const environment of [
+    {LD_PRELOAD:"/tmp/libevil.so"},{LD_LIBRARY_PATH:"/tmp/lib"},{MY_SECRET:"x"},{AUTH_TOKEN:"x"},{SERVICE_PASSWORD:"x"},
+  ] as Array<Record<string,string>>){
+    const p:ProjectCheckProfile={...profile,checks:[{...profile.checks[0]!,environment}]}
+    assert.throws(()=>new NativeProjectChecks({} as never,{} as never,{} as never,p,async()=>{authorizations++;return true}))
+    void request;void base
+  }
   assert.equal(authorizations,0)
 })
 test("protected profile refuses out-of-runner bounds at preparation rather than losing a later execution outcome",()=>{

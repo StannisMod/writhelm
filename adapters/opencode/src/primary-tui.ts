@@ -21,9 +21,15 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
     return value.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g,"").replace(/\x1b/g,"")
       .replace(/[\u0000-\u001f\u007f-\u009f]/g," ").replace(/\s+/g," ").trim().slice(0,max)
   }
-  const sanitizeCode=(value:unknown):string=>{
-    const code=sanitizeText(value,64)
-    return /^[A-Za-z0-9_]{1,64}$/.test(code)?code:"UNAVAILABLE"
+  const cleanTaskProse=(value:unknown,max:number):string=>{
+    const clean=sanitizeText(value,max+40)
+      .replace(/\([^()]*\bevreg-[^()]*\)/gi,"")
+      .replace(/\bevreg-\d+\b/gi,"")
+      .replace(/\s+([,.;:])/g,"$1")
+      .replace(/\(\s*\)/g,"")
+      .replace(/[ \t]{2,}/g," ")
+      .trim()
+    return sanitizeText(clean,max)
   }
   const currentSessionID=():string|undefined=>{
     try{const route=ctx.ui.router.current();return route.type==="session"?route.sessionID:undefined}
@@ -86,16 +92,17 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
           const payload=data&&typeof data==="object"?(data as {payload?:unknown}).payload:undefined
           if(payload&&typeof payload==="object"){
             const p=payload as {objective?:unknown;title?:unknown}
-            if(typeof p.title==="string"&&p.title.trim())title=sanitizeText(p.title,120)
-            if(!title)title=sanitizeText(p.objective,120)
-            if(typeof p.objective==="string")objective=sanitizeText(p.objective,380)
+            if(typeof p.title==="string"&&p.title.trim())title=cleanTaskProse(p.title,120)
+            if(!title)title=cleanTaskProse(p.objective,120)
+            if(typeof p.objective==="string")objective=cleanTaskProse(p.objective,380)
           }
-        }catch{/* fall back to task identity below */}
-        if(!title)title=t.taskId?"task "+sanitizeText(t.taskId,48):"задача "+(i+1)
-        const afterText=t.after.length
-          ?"После запуска задач: "+t.after.map(id=>indexByTaskId.has(id)?String(indexByTaskId.get(id)):sanitizeText(id,12)).join(", ")
+        }catch{/* fall back to task position */}
+        if(!title)title="Задача "+(i+1)
+        const knownPreds=t.after.map(id=>indexByTaskId.get(id)).filter((v):v is number=>v!==undefined)
+        const afterText=knownPreds.length
+          ?"После запуска задач: "+knownPreds.join(", ")
           :"Без ограничения порядка владельцем"
-        const detail=sanitizeText(`Задача ${i+1}${t.taskId?" ("+t.taskId+")":""}: ${objective||title}. ${afterText}.`,500)
+        const detail=sanitizeText(`Задача ${i+1}: ${objective||title}. ${afterText}.`,500)
         lines.push({title:sanitizeText(`${i+1}. ${title} · ${afterText}`,200),description:detail,detail})
       }
       return {proposalId:selection.proposalId,proposalDigest:page.proposalDigest,
@@ -116,13 +123,16 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
     let reply:unknown
     try{reply=await ctx.client.rpc(OwnerOrderRpc).view({sessionID},rpcOptions())}
     catch{
-      if(!closed)ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Панель недоступна: RPC"})
+      if(!closed)ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Порядок запуска временно недоступен. Попробуйте открыть панель ещё раз."})
       return
     }
     if(closed)return
     const view=safeParseView(reply)
     if(!view||!view.ok){
-      ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Панель недоступна: "+sanitizeCode(view?view.code:"UNAVAILABLE")})
+      const changed=view?.code==="STALE_VIEW"||view?.code==="INCOMPLETE"||view?.code==="EXPIRED_VIEW"
+      ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:changed
+        ?"Предложение порядка изменилось. Откройте панель ещё раз, чтобы увидеть актуальный порядок."
+        :"Порядок запуска сейчас недоступен. Проверьте, что открыт чат планировщика, и попробуйте позже."})
       return
     }
     if(view.pageJSON===""){
@@ -131,15 +141,15 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
     }
     const page=parsePage(view.pageJSON)
     if(!page){
-      ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Панель недоступна: STALE_VIEW"})
+      ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Список задач этого порядка изменился или ещё загружается. Откройте панель ещё раз перед выбором."})
       return
     }
     while(!closed){
       const options:Array<{title:string;value:string;description?:string;disabled?:boolean}>=page.lines.map((line,i)=>({
         title:line.title,value:"inspect:"+i,description:line.description,
       }))
-      if(!page.selected)options.push({title:"Выбрать показанный точный порядок запуска",value:"choose",
-        description:sanitizeText("Точный proposalId "+page.proposalId+"; выбор не отменяет проверки допуска сервиса",200)})
+      if(!page.selected)options.push({title:"Выбрать показанный порядок запуска",value:"choose",
+        description:"Выбор записывается от вашего имени и не отменяет проверки допуска сервиса"})
       else options.push({title:"Порядок уже выбран владельцем (просмотр)",value:"already-selected",
         description:"Этот точный порядок запуска уже выбран; повторный выбор не требуется",disabled:true})
       options.push({title:"Закрыть",value:"close",description:"Закрыть без изменения порядка"})
@@ -155,8 +165,8 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
       }
       if(choice!=="choose")continue
       const confirmed=await ctx.ui.dialog.confirm({
-        title:"Подтвердить точный порядок запуска?",
-        message:sanitizeText(`Будет выбран предложенный порядок из ${page.taskCount} задач (proposal ${page.proposalId}). Выбор записывается владельцем; запуск всё ещё требует текущего допуска сервиса.`,1000),
+        title:"Подтвердить порядок запуска?",
+        message:sanitizeText(`Будет выбран предложенный порядок из ${page.taskCount} задач. Выбор записывается от вашего имени; запуск задач всё равно потребует текущего допуска сервиса.`,1000),
         label:{confirm:"Подтвердить",cancel:"Отмена"},
       }).catch(()=>undefined)
       // A cancelled confirmation closes the dialog without writing any owner decision.
@@ -170,8 +180,7 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
         bannerText=null
         ctx.ui.toast.show({variant:"success",title:"Порядок запуска Writhelm",message:"Порядок выбран. Запуск всё ещё требует текущего допуска сервиса."})
       }else{
-        const code=selected&&typeof selected==="object"?sanitizeCode((selected as {code?:unknown}).code):"UNAVAILABLE"
-        ctx.ui.toast.show({variant:"error",title:"Порядок запуска Writhelm",message:"Выбор не подтверждён: "+code})
+        ctx.ui.toast.show({variant:"error",title:"Порядок запуска Writhelm",message:"Выбор не подтверждён. Порядок задач не изменён — откройте панель заново и проверьте актуальный порядок перед повтором."})
       }
       return
     }
@@ -209,7 +218,7 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
           if(oldest!==undefined)lastToastBySession.delete(oldest)
         }
         ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",
-          message:"Предложен новый порядок запуска. Откройте «Порядок запуска Writhelm» (<leader>wo), чтобы посмотреть граф и выбрать порядок."})
+          message:"Предложен новый порядок запуска. Откройте «Порядок запуска Writhelm» (<leader>wo), чтобы посмотреть порядок задач и выбрать его."})
       }
     }catch{/* soft poll failure never rejects into host */}
   }
