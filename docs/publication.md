@@ -1,5 +1,34 @@
 # Publication policy
 
+## P64 — AU-10 matrix row 9 transport and client redirect pins from mutation probe (2026-12-27)
+
+Continuation of P48–P63 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+All files below are already tracked; no new paths and no `.gitignore` changes are needed.
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/service/HttpSecurityTransportPinTest.kt` — add one
+  test `exactOriginCookieQueryBodyAndCorsBoundariesArePinned` (real CIO loopback socket, unchanged
+  `HttpPinState` assertion, no secret reflection, no `Access-Control-*` on data plane, exact positive
+  Origin controls, case-insensitive Bearer scheme positives and case-sensitive token negative) and
+  an optional `scheme` parameter (default `"Bearer"`) on private `HttpPinServer.raw`.
+- `adapters/opencode/tests/owner-order-custody-and-presenter-pin.test.ts` — add one `AU-10 pin` test
+  pinning `loopback`/`httpRaw` (`src/wire.ts`) and `workRead` (`src/work-read.ts`) non-loopback refusal
+  with zero `fetcher` calls, `redirect: "error"` and `credentials: "omit"` on loopback requests.
+- This `docs/publication.md` amendment.
+
+Measured verification before commit:
+- Kotlin class baseline 7/7 pass (`RunSelectedTests` on isolated `/tmp` test classes, shadow script
+  `kotlin_shadow_mutate.py`); TS file 6/6 pass (plus canonical TS suite against same-day pre-coverage
+  baseline: `GATE: PASS`, `removed=0`, `flips=0`, `new-failures=[]`, `healed=[]`, order identical).
+- Kotlin `HttpAdapter` shadow mutants 4/4 `killed-behavioral`, each `ok=6 fail=1` failing ONLY in
+  `exactOriginCookieQueryBodyAndCorsBoundariesArePinned` (`origin-startsWith` prefix acceptance,
+  `cookie-only-token` non-token cookie acceptance, `cors-header` wildcard CORS header emission, and
+  `bearer-case-sensitive` scheme regex — the last one survived 7/7 before the Bearer-scheme positive
+  was added, proving a real test gap and then its closure).
+- TS shadow mutants 4/4 `killed-assert` (`wire.js` `redirect:"follow"`, `credentials:"include"`,
+  skipped `loopback(origin)` pre-check, `work-read.js` `redirect:"follow"`).
+
 ## P63 — Non-redundant WF-09 previousItemId completeness negative from mutation survivor (2026-12-27)
 
 Continuation of P48–P62 under the owner's instruction «Коммить и доводи покрытие контрактов до

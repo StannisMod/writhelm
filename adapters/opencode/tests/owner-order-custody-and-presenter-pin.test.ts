@@ -14,7 +14,8 @@ import { randomUUID } from "node:crypto"
 import { Schema } from "effect"
 import type { Caller } from "@opencode/plugin/gui"
 import { Inputs, Fault, type Session } from "../src/contracts.js"
-import { serviceResult } from "../src/wire.js"
+import { serviceResult, httpRaw, loopback } from "../src/wire.js"
+import { workRead } from "../src/work-read.js"
 import { Controller } from "../src/controller.js"
 import { openProtected } from "../src/protected.js"
 import { credential } from "../src/helper.js"
@@ -266,4 +267,63 @@ test("API-06 pin: a changed request or packet isolates the locally prepared draf
     await assert.rejects(store.save(scope, "0".repeat(64), { comments: [], reason: "concurrent edit" }, items), /STALE_VIEW/)
     assert.equal((await reopened.scan("review-draft")).length, 1)
   } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+test("AU-10 pin: client HTTP surfaces pin loopback destination, forbid redirect following and omit ambient cookies", async () => {
+  const badOrigins = [
+    "http://evil.example.com:8080", "https://127.0.0.1:8080", "http://localhost:8080",
+    "http://127.0.0.1", "http://user:pw@127.0.0.1:8080", "http://127.0.0.1:8080/path",
+    "http://127.0.0.1:8080?x=1", "http://127.0.0.1:8080#frag", "http://127.0.0.1:8080/",
+  ]
+  for (const bad of badOrigins) {
+    assert.throws(() => loopback(bad), (e: unknown) => e instanceof Fault && e.code === "INVALID_INPUT")
+  }
+  const origin = "http://127.0.0.1:49152"
+  const token = "wh1." + id(40) + "." + id(41) + "." + "a".repeat(43)
+
+  // httpRaw (wire.ts): refuses every non-exact loopback origin before fetcher is called.
+  let badFetches = 0
+  const neverFetch = (async () => { badFetches++; return new Response("{}") }) as unknown as typeof fetch
+  for (const bad of badOrigins) {
+    await assert.rejects(httpRaw(bad, token, "reads", "{}", neverFetch),
+      (e: unknown) => e instanceof Fault && e.code === "INVALID_INPUT")
+  }
+  assert.equal(badFetches, 0, "non-loopback destination never reaches fetch")
+
+  // httpRaw positive: exact loopback URL, POST, redirect:"error" (Authorization never forwarded on redirect), credentials:"omit".
+  const rawCalls: Array<{ url: string, init: RequestInit }> = []
+  const okRawFetcher = (async (url: unknown, init: RequestInit = {}) => {
+    rawCalls.push({ url: String(url), init })
+    return new Response('{"formatVersion":1,"kind":"read","operation":"list_projects","data":[]}', { status: 200 })
+  }) as unknown as typeof fetch
+  const rawOk = await httpRaw(origin, token, "reads", '{"formatVersion":1}', okRawFetcher)
+  assert.equal(rawOk.status, 200)
+  assert.equal(rawCalls.length, 1)
+  assert.equal(rawCalls[0]!.url, origin + "/api/v1/reads")
+  assert.equal(rawCalls[0]!.init.method, "POST")
+  assert.equal(rawCalls[0]!.init.redirect, "error")
+  assert.equal(rawCalls[0]!.init.credentials, "omit")
+  assert.equal((rawCalls[0]!.init.headers as Record<string, string>).Authorization, "Bearer " + token)
+
+  // workRead (work-read.ts): refuses non-loopback before fetcher, and on loopback also pins redirect:"error" and credentials:"omit".
+  for (const bad of ["http://evil.example.com:49152", "https://127.0.0.1:49152", "http://127.0.0.1:49152/"]) {
+    await assert.rejects(workRead(bad, token, id(1), "list_documents", { cursor: null, pageSize: 8 }, neverFetch, new AbortController().signal),
+      (e: unknown) => e instanceof Fault && e.code === "INTEGRITY")
+  }
+  assert.equal(badFetches, 0, "workRead non-loopback destination never reaches fetch")
+
+  const workBody = JSON.stringify({ formatVersion: 2, kind: "read", operation: "list_documents",
+    basis: { algorithm: "sha1", hex: "a".repeat(40) }, data: [] })
+  const workCalls: Array<{ url: string, init: RequestInit }> = []
+  const okWorkFetcher = (async (url: unknown, init: RequestInit = {}) => {
+    workCalls.push({ url: String(url), init })
+    return new Response(workBody, { status: 200 })
+  }) as unknown as typeof fetch
+  const workOk = await workRead(origin, token, id(1), "list_documents", { cursor: null, pageSize: 8 }, okWorkFetcher, new AbortController().signal)
+  assert.equal(workCalls.length, 1)
+  assert.equal(workCalls[0]!.url, origin + "/api/v1/reads")
+  assert.equal(workCalls[0]!.init.method, "POST")
+  assert.equal(workCalls[0]!.init.redirect, "error")
+  assert.equal(workCalls[0]!.init.credentials, "omit")
+  assert.equal(workOk.value.operation, "list_documents")
 })

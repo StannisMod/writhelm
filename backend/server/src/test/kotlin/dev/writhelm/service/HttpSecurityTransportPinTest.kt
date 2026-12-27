@@ -97,6 +97,48 @@ class HttpSecurityTransportPinTest {
         assertFalse(refusals.contains(plannerToken))
         before.assertUnchanged(HttpPinState(s.f))
     }
+    @Test fun exactOriginCookieQueryBodyAndCorsBoundariesArePinned()=HttpPinServer().use { s ->
+        val secret=plannerToken.substringAfterLast('.')
+        val before=HttpPinState(s.f)
+        fun check(r: String,expected: Int,code: String) {
+            assertEquals(expected,statusOf(r),r)
+            assertTrue(bodyOf(r).contains("\"code\":\"$code\""),r)
+            assertFalse(r.substringBefore("\r\n\r\n").contains("Access-Control-",ignoreCase=true),"no CORS header on data plane: $r")
+            assertFalse(r.contains(secret),"secret never reflected: $r")
+            assertFalse(r.contains(plannerToken),"token never reflected: $r")
+        }
+        // Positive controls: exact configured same Origin (any header-name case) and absent Origin succeed.
+        for(r in listOf(s.raw("POST","/api/v1/reads",listOf("Origin: ${s.origin}"),listProjectsBody),
+            s.raw("POST","/api/v1/reads",listOf("origin: ${s.origin}"),listProjectsBody),
+            s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody))) {
+            assertEquals(200,statusOf(r),r)
+            assertFalse(r.substringBefore("\r\n\r\n").contains("Access-Control-",ignoreCase=true),"no CORS header on 200")
+        }
+        // Bearer scheme matching is HTTP case-insensitive, while token bytes stay case-sensitive.
+        for(scheme in listOf("bearer","bEaReR","BEARER")) {
+            val r=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=plannerToken,scheme=scheme)
+            assertEquals(200,statusOf(r),"scheme $scheme must authenticate: $r")
+            assertFalse(r.substringBefore("\r\n\r\n").contains("Access-Control-",ignoreCase=true))
+        }
+        check(s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=plannerToken,scheme="Basic"),401,"UNAUTHENTICATED")
+        val lowerSecret=plannerToken.takeLast(43).lowercase()
+        assertTrue(lowerSecret!=plannerToken.takeLast(43),"non-vacuous case change in secret segment")
+        check(s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=plannerToken.dropLast(43)+lowerSecret,scheme="bearer"),401,"UNAUTHENTICATED")
+        // Loopback bind and same-origin Origin never substitute for bearer authentication.
+        check(s.raw("POST","/api/v1/reads",listOf("Origin: ${s.origin}"),listProjectsBody,token=null),401,"UNAUTHENTICATED")
+        check(s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=null),401,"UNAUTHENTICATED")
+        // Ambiguous, non-exact Origin, any cookie and any query refuse before dispatch.
+        check(s.raw("POST","/api/v1/reads",listOf("Origin: ${s.origin}","Origin: ${s.origin}"),listProjectsBody),403,"FORBIDDEN")
+        check(s.raw("POST","/api/v1/reads",listOf("Origin: ${s.origin}/"),listProjectsBody),403,"FORBIDDEN")
+        check(s.raw("POST","/api/v1/reads",listOf("Cookie: theme=dark"),listProjectsBody),403,"FORBIDDEN")
+        check(s.raw("POST","/api/v1/reads?foo=bar",emptyList(),listProjectsBody),403,"FORBIDDEN")
+        // Credential-bearing body alternative never authenticates and is refused by the closed subject.
+        val bodyWithToken=StrictJson.encode(obj("formatVersion" to num(1),"projectId" to JNull,
+            "operation" to str("list_projects"),"subject" to obj("cursor" to JNull,"pageSize" to num(8),"token" to str(plannerToken)))).decodeToString()
+        check(s.raw("POST","/api/v1/reads",emptyList(),bodyWithToken,token=null),401,"UNAUTHENTICATED")
+        check(s.raw("POST","/api/v1/reads",emptyList(),bodyWithToken),400,"INVALID_INPUT")
+        before.assertUnchanged(HttpPinState(s.f))
+    }
     @Test fun routeMethodMediaAndProtocolSurfaceAreExact()=HttpPinServer().use { s ->
         val secret=plannerToken.substringAfterLast('.')
         val before=HttpPinState(s.f)
@@ -221,11 +263,11 @@ private class HttpPinServer: AutoCloseable {
     /** Hand-written HTTP/1.1 for cases the standard client cannot express (raw Host, duplicate
      * headers, declared lengths). Always Connection: close and a bounded read timeout. */
     fun raw(method: String,path: String,headers: List<String>,body: String="",token: String?=plannerToken,
-        host: String="127.0.0.1:$port"): String {
+        host: String="127.0.0.1:$port",scheme: String="Bearer"): String {
         val head=buildString {
             append(method);append(' ');append(path);append(" HTTP/1.1\r\n")
             append("Host: ").append(host).append("\r\n")
-            token?.let { append("Authorization: Bearer ").append(it).append("\r\n") }
+            token?.let { append("Authorization: ").append(scheme).append(' ').append(it).append("\r\n") }
             if(body.isNotEmpty())append("Content-Type: application/json\r\nContent-Length: ").append(body.toByteArray().size).append("\r\n")
             headers.forEach { append(it);append("\r\n") }
             append("Connection: close\r\n\r\n")
