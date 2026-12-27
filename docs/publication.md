@@ -1,5 +1,36 @@
 # Publication policy
 
+## P49 — Wave 1 of verified contract-coverage pins and journey fixture repairs (2026-12-27)
+
+Continuation of P48 under the owner's unchanged instruction «Коммить и доводи покрытие контрактов
+до полного» with scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY,
+NO push). This amendment admits explicit staging and local commit of exactly these paths:
+
+- `adapters/opencode/tests/approval-service-client.ts` — updated the GUI `setup`/`main` mock
+  contexts to current `Plugin` SDK contract (added required P2 `storage`/`serverEndpoints`/`log`
+  fields and settled `planner` state for the already-enrolled planner session; updated item comment
+  placeholder literal and exact 3-heading literal assertion to current `src/panel.ts` markup).
+  No canonical approval/resolution/authority/revocation assertion was weakened.
+  Verified by execution: `LocalH1SetupTest#realServiceExactApprovalPanelJourneyWithoutModels`
+  passes 1/1 (all 6 end-to-end model-free service/HTTP/GUI journeys PASS).
+- `adapters/opencode/tests/integration-client.ts` — updated stale UI text expectations in
+  `NativeControllerJourneyTest` driver: verifies both default exact-language presentation and
+  exact source body after clicking «Оригинал» (preserving BOM/CRLF), and verifies the honest
+  pending/reconcile surface (`Проверить отправку решения`) on a lost post-publication response
+  instead of a non-existent "исходная команда сохранена" message. Existing custody/replay/rotation/
+  token-isolation assertions unchanged. Verified by execution: `NativeControllerJourneyTest`
+  passes 1/1 (java exit 0).
+- `adapters/opencode/tests/context-authority-and-budget-pin.test.ts` — new AGPL-3.0-only
+  `node:test` suite (6 tests) pinning CT-10 binding workRoot/scope/controllerSessionID checks and
+  CT-02/CT-07 byte-envelope/compaction-reserve boundaries. Verified: 6/6 pass on pristine; all 3
+  previously-surviving CT-10 mutants measured `killed-assert` via `mutation_probe.py`.
+- `.gitignore` entry `!/adapters/opencode/tests/context-authority-and-budget-pin.test.ts` and this
+  `docs/publication.md` amendment.
+
+All P48 exclusions remain in force (`RecoveryDriver.kt`, `.private/**`, `build/**`, `dist/**`
+excluded; `OCQ-*` / `RUN-01/03/06` / Win-macOS held gates unchanged). Further coverage pins will be
+admitted by subsequent exact-path amendments.
+
 ## P48 — Owner-requested checkpoint and contract-coverage test strengthening (2026-12-27)
 
 The owner explicitly instructed «Коммить и доводи покрытие контрактов до полного» on 2026-12-27,

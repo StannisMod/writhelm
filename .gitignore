@@ -352,3 +352,6 @@
 !/adapters/opencode/tests/owner-clean-gui.test.ts
 !/adapters/opencode/tests/project-check-toolchain.test.ts
 !/adapters/opencode/tests/registered-worker-hotswap.test.ts
+
+# P49: verified model-free journey driver fixture updates and CT-10/budget pin.
+!/adapters/opencode/tests/context-authority-and-budget-pin.test.ts

@@ -88,10 +88,19 @@ if (config.stage === "prepare") {
   createRoot(d => { dispose = d; panel = nativePanel(() => session, bridge, () => binding, undefined, undefined, () => "ru"); document.body.append(panel) })
   const waitFor = async (condition: () => boolean) => { const start = performance.now(); while (!condition()) { assert.ok(performance.now() - start < 15000, "Bounded native component condition timed out; panel="+String(panel.outerHTML).slice(0,1500)); await new Promise(r => setTimeout(r, 20)) } }
   await waitFor(() => [...panel.querySelectorAll("button")].some(b=>b.textContent==="Утвердить"))
-  assert.ok(panel.textContent!.includes(body)); assert.ok(panel.textContent!.includes("Material retention exception stays visible"))
+  // Exact-language presentation is shown by default in "ru"; switching to «Оригинал» shows the
+  // exact source fragment text (preserving BOM and CRLF without normalization).
+  assert.ok(panel.textContent!.includes("Точный пункт X: сохранить исходные байты без нормализации."))
+  ;[...panel.querySelectorAll("button")].find(b => b.textContent === "Оригинал")!.click()
+  await waitFor(() => panel.textContent!.includes(body))
+  assert.ok(panel.textContent!.includes("Material retention exception stays visible"))
   assert.equal(panel.querySelectorAll('input[type="radio"]:checked').length, 0)
   const send = [...panel.querySelectorAll("button")].find(b => b.textContent === "Утвердить")!; send.click()
-  await waitFor(() => panel.textContent!.includes("исходная команда сохранена"))
+  // Lost response after publication: panel never fabricates a confirmed message — it surfaces honest
+  // pending status and offers explicit reconcile via the retry button without auto-resending.
+  await waitFor(() => panel.textContent!.includes("Решение принято к обработке, подтверждение ещё идёт"))
+  const retryBtn = [...panel.querySelectorAll("button")].find(b => b.textContent === "Проверить отправку решения")
+  assert.ok(retryBtn && !retryBtn.hidden, "explicit reconcile button offered on pending lost answer")
   const retained = await files.read(); assert.equal(retained.pending.kind, "answer"); const originalBytes = retained.pending.commandJSON
   assert.ok(!panel.textContent!.includes(originalOwner)); assert.ok(!panel.textContent!.includes(profile.agent.token))
   dispose(); await controller.close()

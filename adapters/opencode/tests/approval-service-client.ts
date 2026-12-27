@@ -102,7 +102,11 @@ try{
   closeMain=await definition.main({app:{platform:"desktop",version:"2.2.5"},options:{},
     client:{session:{get:async({sessionID}:any)=>({id:sessionID,location:{directory:input.work}})},
       project:{list:async()=>[{canonical:input.work,sandboxes:[]}]}},
-    windows:{get:()=>({}),on:()=>{}},storage:{store:()=>({value:{root:""},set:()=>{}})},
+    windows:{get:()=>({}),on:()=>{}},storage:{store:(_key:string,opts:{initial?:unknown})=>{
+      let v:unknown=opts?.initial
+      return {get value(){return v},set(next:unknown){v=next},ready:()=>true}
+    }},
+    serverEndpoints:{get:()=>undefined},log:{write:()=>{}},
     provide:(token:any,implementation:any)=>provided.set(token,implementation),
   })
   // Exact fresh native chat, not yet enrolled: idle delivery polling must not demand owner keys.
@@ -180,6 +184,9 @@ try{
           return result
         }
       }}),layout:{open:(key:any,s:any)=>opens.push({key,session:s}),close:(key:any,s:any)=>closes.push({key,session:s})},
+      // Session is an already-enrolled planner: its settled main-boundary registration state is "planner",
+      // so the window's P2 registration status surface stays silent (gui.ts: state === "planner" -> return).
+      storage:{store:()=>({get value(){return {state:"planner"}},set(){},ready:()=>true})},
       toast:{show:(options:any)=>{toasts.push(options);return {dismiss(){}}}},
     })
   })
@@ -294,7 +301,8 @@ try{
   ;(root.querySelector('[role="menuitem"]') as HTMLButtonElement).click()
   for(let n=0;n<6;n++)await new Promise(resolve=>setImmediate(resolve))
   assert.equal(commentArea.hidden,false)
-  assert.equal(commentArea.placeholder,"возражение")
+  assert.equal(commentArea.placeholder,"Ваше замечание к этому пункту")
+  assert.ok(commentArea.getAttribute("aria-label")?.startsWith("Замечание к пункту:"),"exact item comment field aria-label")
   commentArea.value=comment;commentArea.dispatchEvent(new window.Event("input"))
   ;[...root.querySelectorAll("button")].find(b=>b.textContent==="Вернуть с замечаниями")!.click()
   const feedbackLimit=Date.now()+15000
@@ -392,7 +400,8 @@ try{
    assert.equal(typedBundle.request.payload.packet.items.length,3)
   assert.equal(typedBundle.resolution,null)
   assert.equal(typedBundle.request.payload.packet.presentations[0].items[0].itemId,typedBundle.request.payload.packet.items[0].id)
-  assert.ok(root.textContent!.includes("CHECK-01 — Точный срок 🧭"))
+  // panel.ts renders item tag separately from clean heading; translated titles are exact fixture strings.
+  assert.deepEqual([...root.querySelectorAll("[data-item-id] h3")].map(h=>h.textContent),["Точный срок 🧭","Вместимость","Область применения"])
   assert.equal(root.querySelector("[data-item-id] [data-canonical-text]")!.textContent,reviewInput.presentations[0].items[0].text)
   assert.equal((root.querySelector("[data-item-id] textarea") as HTMLTextAreaElement).hidden,true)
   console.log("PASS typed Unicode clauses -> adapter-generated exact byte spans/digests -> protected same-intent replay -> real canonical proposal -> exact read-reference review -> installed-bundle native panel; no manual hashes, schema source reads or owner decision")
