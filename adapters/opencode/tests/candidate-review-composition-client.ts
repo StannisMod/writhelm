@@ -4,7 +4,8 @@
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import assert from "node:assert/strict"
-import { NativeRuntimeClient } from "../src/native-runtime-client.js"
+import { NativeRuntimeClient, nativeUnavailable } from "../src/native-runtime-client.js"
+import { exactJSON } from "../src/strict-json.js"
 import { NativeCredentialRegistry } from "../src/native-credentials.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { LinuxWorkRequestCustody } from "../src/connected-tools.js"
@@ -43,7 +44,9 @@ let automatic:NativeAutomaticCandidateReview
 const automaticLifecycle=new NativeCandidateReviewLifecycle(registry,{runController:async()=>{throw Error("SYNTHETIC pre-native-dispatch cut; no model authorization")}},
   custody,cfg.sessionID,cfg.projectId,(...args)=>automatic.prepare(...args))
 automatic=new NativeAutomaticCandidateReview(registry,{runController:async()=>({phase:"binding-confirmed",assignmentId:ticket.assignment.assignmentId,
-  binding:ticket.binding,execution:ticket.execution})},automaticLifecycle,custody,cfg.sessionID,cfg.projectId) // Synthetic native-binding observation only.
+  binding:ticket.binding,execution:ticket.execution,
+  assignmentSelector:exactJSON(contextJSON({family:"assignments",key:{projectId:cfg.projectId,id:ticket.assignment.assignmentId},generation:0}),nativeUnavailable)})},
+  automaticLifecycle,custody,cfg.sessionID,cfg.projectId) // Synthetic native-binding observation only.
 if(!cfg.preparedStart)await assert.rejects(advanceCandidateDelivery(cfg.sourceRoot,custody,git,registry,cfg.sessionID,cfg.profile,execute,signal,undefined,
   (profile,candidate,selected,abort)=>automaticLifecycle.advance(profile,candidate,selected,abort)),/SYNTHETIC pre-native-dispatch/)
 const reopened=lifecycle()

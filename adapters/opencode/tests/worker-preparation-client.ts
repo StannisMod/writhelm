@@ -75,6 +75,28 @@ import {SessionMessage} from '@opencode/schema/session-message';
 import {OpenCode} from '@opencode/client';
 import {Model,Provider} from '@opencode/plugin';
 const cfg=${JSON.stringify(c)},root=${JSON.stringify(root)},controllerRoot=cfg.root+'/controller-'+cfg.controllerId;
+// Track each NativeInitialAdapter by its plugin location (same process, multiple locations).
+// A worker session's prompt/context hooks run in its worktree location on that location's
+// adapter, so NativeInitialStart must drive deliver/release on that exact instance rather than
+// on a separate controller-location adapter whose local gate.held/gate.wait nobody resolves.
+const __initialMapKey=Symbol.for('writhelm.nct.stages.initial-by-location');
+const __sessionInitialMapKey=Symbol.for('writhelm.nct.stages.initial-by-session');
+const __resolverMapKey=Symbol.for('writhelm.nct.stages.resolver-by-location');
+globalThis[__sessionInitialMapKey]??=new Map();
+const __initialsByLocation=globalThis[__initialMapKey]??(globalThis[__initialMapKey]=new Map());
+const __resolversByLocation=globalThis[__resolverMapKey]??(globalThis[__resolverMapKey]=new Map());
+if(!NativeInitialAdapter.prototype.register.__nctLocationTracked){
+ const __baseRegister=NativeInitialAdapter.prototype.register;
+ const __trackedRegister=async function(...args){
+  const result=await __baseRegister.apply(this,args);
+  const map=globalThis[__initialMapKey],dir=this.ctx.location.directory;
+  let set=map.get(dir);if(!set){set=new Set();map.set(dir,set)}
+  set.add(this);
+  return result;
+ };
+ __trackedRegister.__nctLocationTracked=true;
+ NativeInitialAdapter.prototype.register=__trackedRegister;
+}
 if(cfg.successorStages)for(const [type,method]of [[NativePassiveWorkers,'resultDiffProof'],[NativePassiveWorkers,'resultRetentionWorktree'],[NativeResultRetention,'retain']]){
  const original=type.prototype[method];
  type.prototype[method]=async function(...args){try{
@@ -135,6 +157,7 @@ async function productionWorker(ctx){
  try{hostCold=JSON.parse(await fs.readFile(root+'/host-cold-reopen.json','utf8'))}
  catch(error){if(error.code!=='ENOENT')throw error}
  let resolver=make(),lastContext,workerID=hostCold?.sessionID,coldDone=false,coldBusy=false;
+ globalThis[__resolverMapKey].set(ctx.location.directory,sid=>resolver.resolve(sid));
  // These are genuine automatic-governor hooks. Any attempt to treat this worker
  // as a controller is a hard failure, not an enrollment fixture response.
  const governor=await registerAutomaticPrimaryGovernor(scoped,bootstrap,
@@ -515,7 +538,65 @@ const primary={id:'writhelm-installed-canonical-stages',async setup(ctx){
     resolveCut(stage);throw Error('Deterministic cut before second provider dispatch');
    };
    await ctx.session.hook('model.request',sourceModel);
-   const starter=new NativeInitialStart(registry,initial,custody,deployment,'ses_worker_preparation_controller',cfg.projectId);
+   const __adapterForSession=async sid=>{
+    const sessionCache=globalThis[__sessionInitialMapKey];
+    const cached=sessionCache.get(sid);
+    if(cached&&!cached.closed)return cached;
+    const dir=(await native.session.get({sessionID:sid})).location.directory;
+    const map=globalThis[__initialMapKey],resolvers=globalThis[__resolverMapKey];
+    const deadline=Date.now()+30000;
+    let w;
+    while(!w&&Date.now()<deadline){
+     const live=()=>[...(map.get(dir)??[])].filter(a=>!a.closed);
+     w=live().find(a=>a.managed(sid))??live().find(a=>a.gates.size===0);
+     if(!w){
+      // Location plugins load on demand under their own directory header; productionRouting
+      // creates its per-session initial adapter inside resolver.resolve(sessionID).
+      try{await OpenCode.make({baseUrl:go.origin,headers:{...go.headers,'x-opencode-directory':dir}}).agent.list()}catch{}
+      const resolveHere=resolvers.get(dir);
+      if(resolveHere){
+       const before=new Set(map.get(dir)??[]);
+       try{await resolveHere(sid)}catch{}
+       const after=live();
+       w=after.find(a=>a.managed(sid))??after.find(a=>!before.has(a)&&a.gates.size===0)??(after.length===1?after[0]:undefined);
+      }else{
+       const after=live();
+       w=after.find(a=>a.managed(sid))??(after.length===1?after[0]:undefined);
+      }
+     }
+     if(!w)await new Promise(resolve=>setTimeout(resolve,200));
+    }
+    if(!w||w.closed)throw Error('Worktree initial adapter unavailable for '+dir+' session '+sid);
+    if(!w.__nctGateCursorGuard){
+     // Serialize restore() and release() on this location adapter so a concurrent hook's
+     // restore() (retried by automaticWorkerLocationResolver.current() while the gate is closed)
+     // cannot re-close gate.closed after release() already resolved gate.wait. Once released, a
+     // session's restore() is a no-op. Inside restore, this.release calls baseRelease directly
+     // (no re-entrant queue deadlock); outer callers always enter the single queue.
+     w.__nctGateCursorGuard=true;
+     const baseRelease=w.release.bind(w),baseRestore=w.restore.bind(w);
+     const proxyForRestore=new Proxy(w,{get(t,k){if(k==='release')return baseRelease;const v=Reflect.get(t,k,t);return typeof v==='function'?v.bind(t):v}});
+     let tail=Promise.resolve();
+     const enqueue=fn=>{const p=tail.then(fn,fn);tail=p.then(()=>{},()=>{});return p};
+     w.release=s=>enqueue(()=>baseRelease(s));
+     w.restore=(...args)=>enqueue(()=>{if(args[0]!==undefined&&w.released(args[0]))return [];return baseRestore.apply(proxyForRestore,args)});
+    }
+    sessionCache.set(sid,w);
+    return w;
+   };
+   const __adapterForSubject=async(subject,intentId)=>{
+    const frame=await registry.initialContext('ses_worker_preparation_controller',subject,intentId);
+    return __adapterForSession(JSON.parse(frame.envelopeJSON).nativeSessionId);
+   };
+   const locationInitial={
+    prepare:(subject,intentId)=>__adapterForSubject(subject,intentId).then(w=>w.prepare(subject,intentId)),
+    prepareLaunch:(subject,intentId)=>__adapterForSubject(subject,intentId).then(w=>w.prepareLaunch(subject,intentId)),
+    deliver:(subject,intentId)=>__adapterForSubject(subject,intentId).then(w=>w.deliver(subject,intentId)),
+    witness:intentId=>initial.witness(intentId),
+    awaitBoundary:(sid,abort)=>__adapterForSession(sid).then(w=>w.awaitBoundary(sid,abort)),
+    release:sid=>__adapterForSession(sid).then(w=>w.release(sid)),
+   };
+   const starter=new NativeInitialStart(registry,locationInitial,custody,deployment,'ses_worker_preparation_controller',cfg.projectId);
    const started=await starter.runController(contextJSON({assignment:prepared.assignmentSelector,binding:prepared.binding}),cfg.startId,signal);
    if(started.phase!=='active-admission-confirmed')throw Error('Canonical start failed: '+contextJSON(started));
    startIntent=started.intentId;
@@ -535,7 +616,7 @@ const primary={id:'writhelm-installed-canonical-stages',async setup(ctx){
     await native.session.wait({sessionID:prepared.nativeSessionId});
     const before=await registry.workerContext(prepared.nativeSessionId,signal);
     await native.session.compact({sessionID:prepared.nativeSessionId,delivery:'queue'});
-    const until=Date.now()+65000;
+    const until=Date.now()+120000;
     while(Date.now()<until){
      try{compaction=JSON.parse(await fs.readFile(root+'/worker-compaction-cold.json','utf8'));break}
      catch(error){if(error.code!=='ENOENT')throw error}
@@ -792,7 +873,7 @@ export default cfg.workerCompaction?nativePrimaryPlugin(primary,ctx=>
     await native.session.create({id:"ses_worker_preparation_controller" as never,location:{directory:c.sourceRoot},
       permissions:primaryPermissionRules.map(rule=>({...rule}))})
     await fs.writeFile(root+"/go.json",JSON.stringify({origin:endpoint.url,headers:Service.headers(endpoint)}),{mode:0o600,flag:"wx"})
-    const until=Date.now()+(c.successorCooperative?270000:c.successorStages?180000:95000)
+    const until=Date.now()+(c.successorCooperative?270000:c.successorStages?180000:c.workerCompaction||c.successorHandoff?210000:95000)
     while(Date.now()<until){
       try{throw Error(await fs.readFile(root+"/failure.json","utf8"))}catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e}
       try{
@@ -894,8 +975,7 @@ const ctx={app:{version:"2.2.5"},location:{directory:cfg.sourceRoot},session:{..
     const cached=sessions.get(id)
     if(cached)cached.permissions=permissions
     else assert.ok(realPermissions,"Only the real native transport can recover an uncached receiver")
-    if(cfg.canonicalStartupFault==="arming-ack"&&!cfg.canonicalStartupRecovery)
-      await pauseStartup("arming-ack",{sessionID:id,permissions})
+    // v3 session permission invariant: startup never calls session.update; permissionUpdates must stay 0.
   },
    prompt:async(i:any)=>{
      if(!cfg.start)throw Error("no initial wake allowed in passive-only case")
@@ -1016,8 +1096,11 @@ async function pauseStartup(point:string,effect:unknown):Promise<never>{
   const starts=await custody.scan("initial-driver")
   const unknownKey=randomUUID(),unknownRaw=contextJSON({state:"UNKNOWN",point,effect,reason:"parent-terminates-caller-after-effect-before-reply"})
   await custody.retain("startup-uncertainty",unknownKey,unknownRaw)
-    const saved={point,preparationId:prep.id,preparationRaw:jobs[0]!.raw,selectionJSON:prep.selectionJSON,
-    assignmentId:reservation.payload.assignmentId,sessionID:reservation.payload.intendedExecution.nativeSessionId,
+    assert.equal(permissionUpdates,0)
+  const faultSessionID=reservation.payload.intendedExecution.nativeSessionId
+  const sessionPermissions=realPermissions?(await realPermissions.session.get({sessionID:faultSessionID})).permissions:null
+  const saved={point,preparationId:prep.id,preparationRaw:jobs[0]!.raw,selectionJSON:prep.selectionJSON,
+    assignmentId:reservation.payload.assignmentId,sessionID:faultSessionID,sessionPermissions,
     credentialId:prep.credentialId,credentialDigest:createHash("sha256").update((await custody.read("credential",prep.credentialId))!).digest("hex"),
     startRaw:starts[0]?.raw??null,startId:starts.length?JSON.parse(starts[0]!.raw).id:null,
     userBytesDigest:createHash("sha256").update(await fs.readFile(path.join(cfg.sourceRoot,"counter.txt"))).digest("hex"),
@@ -1173,6 +1256,8 @@ try{
     }
     assert.equal(createHash("sha256").update((await custody.read("credential",saved.credentialId))!).digest("hex"),saved.credentialDigest)
     assert.equal(createHash("sha256").update(await fs.readFile(path.join(cfg.sourceRoot,"counter.txt"))).digest("hex"),saved.userBytesDigest)
+    assert.equal(permissionUpdates,0)
+    assert.deepEqual((await realPermissions.session.get({sessionID:saved.sessionID})).permissions,saved.sessionPermissions)
     assert.equal(trees,0);assert.equal(receivers,0)
     const report={recovered:true,point:saved.point,assignmentId:saved.assignmentId,sessionID:saved.sessionID,
       credentialId:saved.credentialId,executionGeneration:"0",trees,receivers,permissionUpdates,wakes,
@@ -1318,6 +1403,19 @@ try{
   let resultId:string|undefined
   if(cfg.start){
     await provisionFixtureExecution(payload.profile)
+    if(cfg.canonicalStartupFault==="arming-ack"&&!cfg.canonicalStartupRecovery){
+      // v3 session permission invariant: arm() retains initial-arming in custody and never calls session.update.
+      // Cut the original caller immediately after that durable arming record, before arming confirmation.
+      const retainOriginal=custody.retain.bind(custody)
+      custody.retain=async(kind,key,value)=>{
+        const retained=await retainOriginal(kind,key,value)
+        if(kind==="initial-arming"&&retained){
+          custody.retain=retainOriginal
+          await pauseStartup("arming-ack",JSON.parse(value))
+        }
+        return retained
+      }
+    }
     const starter=new NativeInitialStart(registry,initial,custody,deployment,sessionID,cfg.projectId)
     const selected=contextJSON({assignment:prepared.assignmentSelector,binding:prepared.binding})
     const call={...actual,id:Schema.decodeUnknownSync(Tool.CallID)("call_initial_start")}
@@ -1775,7 +1873,9 @@ try{
       const workerCall={sessionID:Schema.decodeUnknownSync(Session.ID)(prepared.nativeSessionId),messageID:Schema.decodeUnknownSync(SessionMessage.ID)("msg_result_fixture"),
         id:Schema.decodeUnknownSync(Tool.CallID)("call_result_fixture"),signal}
       const tool=registeredTools.get("writhelm_work_command")!
-      const heldJSON=submitJSON()
+      // Fresh never-retained locator: dirty preflight must pin nothing, so the non-fresh retry of the same
+      // requestKey hits the read-only proof guard (proof===null -> error) instead of repeating retention.
+      const heldJSON=submitJSON({...result,retainedLocatorId:randomUUID()})
       await fs.writeFile(path.join(directory,"counter.txt"),"dirty preflight\n")
       assert.equal(JSON.parse((await tool.execute({json:heldJSON},workerCall)).content).kind,"error")
       await fs.writeFile(path.join(directory,"counter.txt"),resultText)

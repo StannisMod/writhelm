@@ -1,5 +1,135 @@
 # Publication policy
 
+## P69 — Item-2 NCT journey fixture alignment, durable evidence and documented held defects (2026-12-28)
+
+Continuation of P48–P68 under the owner's explicit scope instruction «Делаем только пункт 2, потом
+коммитим и запускаем стенд на финальной версии кода. С GUI.» (local commits ONLY, NO push).
+Scope of this amendment is test/fixture alignment only; production `backend/server/src/main` and
+`adapters/opencode/src` are unchanged. `RecoveryDriver.kt`, `.private/**`, `docs/tasks/**`,
+`build/**` and `dist/**` are never staged or committed.
+All five files below are already tracked; no new paths and no `.gitignore` changes are needed.
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `docs/publication.md` — this P69 amendment record.
+- `adapters/opencode/tests/candidate-review-composition-client.ts` — synthetic `runController` stub
+  returns the real `assignmentSelector` reference alongside `binding`/`execution` so candidate
+  review composition reaches its native boundary checks.
+- `adapters/opencode/tests/worker-preparation-client.ts` — (a) v3 session permission invariant:
+  fixture asserts `permissionUpdates === 0` and create-time permission preservation instead of
+  post-start `session.update` arming; `arming-ack` startup fault now cuts immediately after the
+  durable `initial-arming` custody retain, and recovery compares retained session permissions;
+  (b) dirty-preflight probe uses a fresh never-retained `retainedLocatorId` so the non-fresh retry
+  hits the read-only proof guard instead of repeating retention; (c) `installedCanonicalStages`
+  drives `NativeInitialStart` through a `locationInitial` port that routes
+  `prepare`/`prepareLaunch`/`deliver`/`awaitBoundary`/`release` to the worktree location's real
+  `NativeInitialAdapter` (found via `register` tracking and the location's production resolver,
+  cached per `sessionID`), with `restore`/`release` serialized per location adapter and `restore`
+  skipped once that session is released (closing a TOCTOU where `automaticWorkerLocationResolver`
+  re-closed `gate.closed` after `release()`). Worktree location activation is triggered by a real
+  native client request carrying `x-opencode-directory` for the worktree. Boundary budgets for cold
+  compaction and handoff observation are widened (120 s / 210 s) without weakening any assertion.
+- `backend/server/src/test/kotlin/dev/writhelm/core/app/NativeWorkerPreparationJourneyTest.kt` —
+  `installedStagedInitial` aligns fixture expectations with v3 create-time permission semantics
+  (`receiverCreatePermissions` instead of post-start deny-all/`session.update`), supplies
+  `scopeForPrivateProof` and independent `dispatch` state on the fixture registry, delivers and
+  observes the held witness before opening the gate, observes `context` tool keys in a hook
+  registered before `adapter.register()` (so `heldInterruptProbe` records `["read"]` before
+  `admitContext` parks on `gate.wait`), and passes `receiverCreatePermissions` at probe session
+  creation; imported knowledge read uses the registered tool's `{json: ...}` envelope; startup
+  fault recovery asserts `permissions == 0L` post-start updates.
+- `backend/server/src/test/kotlin/dev/writhelm/core/app/LocalH1SetupTest.kt` — adds test-local
+  `selectOwnerOrder` that proposes and selects an explicit owner order through the real
+  `NativeOwnerOrder` custody (`private/owner-orders`, `propose` + `select` with current
+  `decisionDigest` precondition), never through a model tool and without changing production
+  `NativeLaunchAdmission`. It is invoked for a published plan covering `taskKey` before the
+  `start_worker` missing-execution-profile check and for `dispatchPlan` before `activate_dispatch`.
+
+Measured local gates on this exact test bytecode (outputs newer than all four sources):
+- TypeScript `tsc6 -p tsconfig.json` — exit 0.
+- Gradle `bash ./gradlew installDist test --offline` — 1940 tests, 1937 pass, 0 failures, 0 errors,
+  3 skipped (`rc=0`; XML totals recorded in `.private/contract-test-audit-001/env-runs`).
+- Canonical TS (`node --conditions=browser --test --test-concurrency=1 --test-reporter=spec
+  build/tests/*.test.js`, clean `env -i`) — 704 pass, 3 pre-existing environment failures
+  (`link-route.test.js`, `native.test.js`, `retention-regression.test.js`), 3 skipped; comparator
+  against `baseline-before-coverage-ts.tap` and `canonical-ts-after-coverage-clean.log` reports
+  `GATE: PASS` (`removed=0`, `flips=0`, `new-failures=0`).
+
+Item-2 NCT measurement (isolated single-method runs via `.private/contract-test-audit-001/env-runs/run_nct_isolated.py`
+with durable scratch/logs/stderr copied into `.private/contract-test-audit-001/env-runs/*-evidence`):
+- **28 of the 35** originally failing methods now have measured isolated single-method **PASS** on
+  this exact code: 8 `canonical*` authority/binding/restoration/startup-ack-loss cases (run with
+  their required isolated native `canonical`/`death` server fixture), 4 of 7 stage-family methods
+  (`installedCanonicalStagesPrepare...`, `canonicalRebindPrepares...`,
+  `productionAutomaticWorkerLocationStages...`, `productionWorkerCompaction...`), 6
+  `installedStaged*`/snapshot/interrupt probes, 3 review/diff/candidate-composition cases
+  (`actualNativeDiffTransport...`, `attributedComposedInputs...`, `authenticatedReviewIssuancePacket...`),
+  3 `automatic*` client/controller cases, plus `contractCoverageReviewerIncludesTestAdequacy...`,
+  `installedNoGitImport...`, `nativeEnrolledRegisteredDispatch...` and
+  `producerResultAutomaticallyStartsDependentSuccessor`. Neighbour regression pins
+  (`reservedTaskGetsExactPassiveReceiverAndScopedCredentialWithoutModelWake`,
+  `firstNormalPromptLostReplyPreparesBeforeActiveAndNeverWakesTwice`,
+  `frontierUsesRealPreparationAndFullContextStart`) and
+  `GroupedAcceptance` (`ordinaryScriptedJourneyJoinsIndependentProducersThroughExactAcceptance`,
+  solo on final code, 811.4 s) also **PASS** with durable evidence.
+- **7 of the 35 remain reproducibly failing** and are NOT claimed green (all first-party stacks and
+  logs retained in `.private/contract-test-audit-001/env-runs/`; consolidated summary in
+  `.private/contract-test-audit-001/env-runs/p69-item2-consolidated-summary.json`):
+  1. Three `canonicalSuccessor*` methods (`canonicalSuccessorRequiresExplicitNativeHandoffBeforeRestoringCurrentGenerationContext`,
+     `canonicalSuccessorAdvancesOnlyItsRemainingInstalledStageThroughProductionRetention`,
+     `canonicalSuccessorCooperativeContinuationColdRestoresExactOriginalWithoutDuplicatePromptOrStage`):
+     after the predecessor stage completes, the generation-1 successor's prompt enters
+     `SessionModelRequest.prepare` → `stageContext`, and `NativeRuntimeAccess.stageContext`
+     (`NativeRuntimeAccess.kt:73`) refuses `INCOMPLETE_HANDOFF` because `a.checkpoint` still points
+     to the generation-0 checkpoint while `subject` is generation 1. `admitContext` calls
+     `configure`/`stageContext` before `gate.heldResolve()`, so the adapter throws
+     `native runtime unavailable or forbidden` (`native-runtime-client.js:289` from
+     `stageContext`, `opencode.log` stack at `21:15:32.831Z`) before parking on `gate.wait`, and
+     `runController` fails `awaitBoundary` after 30 s (`initial boundary wait cancelled` /
+     `initial boundary outcome unknown`). The fixture records the generation-1 `record_checkpoint`
+     only after `runController` returns, so `stageContext` cannot pass before handoff under current
+     server ordering without changing production `admitContext` or handoff contracts.
+  2. Two import methods (`installedGitImportReturnsToProductionPlannerPreparationWithoutModelCalls`,
+     `installedImportedTaskDispatchPublishesResultAndColdRestoresWithLocalResponses`):
+     `check-discovery-result.json` records `Project preparation held: TASK_VERIFICATION_PROFILE_REQUIRED`
+     for legacy `terms` in `prepareImportedTask`. Switching to `contract-coverage-v1` cannot
+     disposition an imported-only `inheritedDecisionReferences` clause under current production
+     code: `selection.packets` is built only from `approvalRequestIds` while imported clauses are
+     admitted only via `inheritedDecisionReferences` (`requireInheritedDecision` requires
+     `observation === "IMPORTED"` and `trace.kind === "imported"`), and `materializeVerification`
+     resolves both `criteria[].clauses` and `contextualClauses` selectors exclusively from
+     `packets`. Executed direct measurement on canonical `ClauseReference` shapes
+     (`p69-inherited-clause-proof.json`): owner-only coverage leaves imported undispositioned →
+     `CLAUSE_DISPOSITION_REQUIRED`; placing the imported clause in `criteria[].clauses` or
+     `contextualClauses` with any `approvalRequestId` → `CRITERION_CLAUSE_UNAVAILABLE_OR_AMBIGUOUS`.
+     This is a production contract gap in `contract-verification.ts` vs `project-preparation.ts`,
+     not bypassed by fake selectors.
+  3. `registeredCandidateRemediationRejectsPriorChecksAndReviewWithoutModelCalls`: manual
+     `writhelm_prepare_worker` for a raw `task(...)`-created `repeatedReview` with
+     `reviewSubjects:[amendedResult]` bypasses `NativeAutomaticCandidateReview` and fails inside
+     `NativeLaunchAdmission.preparation` with `OWNER_ORDER_REQUIRED` before `reserve_assignment`,
+     so the test's intended `reserve_assignment` `NOT_READY` outcome is never reached. Selecting an
+     owner order cannot admit fresh non-empty `reviewSubjects` here: `dispatchPreparationSelection`
+     (`ExecutionDescriptors.kt:619`) hardcodes `reviewSubjects:[]` for plan rows (mismatch →
+     `OWNER_ORDER_INPUTS_CHANGED` for fresh `assignmentId == null`), and `derivedSelection` admits
+     non-plan review selections only with protected `candidate-review-automatic` provenance.
+  4. `registeredDispatchDisplaysReadHoldAndResumesOriginalPlanWithoutModelCalls`: advances past the
+     original `start_worker` failure through the first `activate_dispatch` (`dispatch-activated`),
+     activation file immutability and 16-entry replay provenance checks to line 1100
+     (`readHoldChecks` under `client.holdReads(true)` injecting immediate HTTP 429 on
+     `/internal/native/v1`). `NativeRuntimeClient.request` (`native-runtime-client.ts:223–229`)
+     retries HTTP 429 up to 48 times (`min(250*(r+1),1000)` + jitter backoff, ~46.5 s cumulative
+     delay) and rejects the `wait` on caller signal abort (~35–36 s) with
+     `AbortError("The operation was aborted")` instead of `NativeRuntimeReadHold(429)`.
+     `writhelm_activate_dispatch` catches only `NativeRuntimeReadHold`, so it never emits
+     `phase:"dispatch-held"` (`httpStatus:429`, `reason:"native-service-read-admission-limit"`) and
+     `invoke` times out at 30 s. Measured in `native-boundary-diagnostics.jsonl`
+     (`NativeLaunchAdmission.preparation` 35021 ms; `NativeWorkerPreparation.execute` 36313 ms
+     `The operation was aborted.`).
+
+No production gate, permission contract or negative assertion was weakened; held gates remain held.
+This is not authorization for a public push, live/paid model calls or changes outside the five
+listed paths.
+
 ## P68 — Non-Bearer seven-character prefix refusal and bearer-scheme bypass mutant kill (2026-12-27)
 
 Continuation of P48–P67 under the owner's instruction «Коммить и доводи покрытие контрактов до

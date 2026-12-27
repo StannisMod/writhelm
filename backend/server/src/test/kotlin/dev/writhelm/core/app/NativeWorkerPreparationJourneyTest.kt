@@ -68,7 +68,7 @@ class NativeWorkerPreparationJourneyTest {
             import {createServer} from 'node:http';
             import {Model,Provider} from '@opencode/plugin';
             import {OpenCode} from '@opencode/client';
-             import {NativeInitialAdapter} from './src/native-initial.js';
+             import {NativeInitialAdapter,receiverCreatePermissions} from './src/native-initial.js';
              import {ConnectedNativeAdapter} from './src/connected-native.js';
             import {LinuxNativeCustody} from './src/native-runtime-custody.js';
             import {contextJSON} from './src/native-context-codec.js';
@@ -146,6 +146,7 @@ class NativeWorkerPreparationJourneyTest {
                     compactionReserveTokens:512,compactionPolicyId:'fixture-foreground',requestAccountingProfileId:'no-model',
                     executionAssurance:'E-COOP-1',effort:'native-default',route:'fixture',
                     permissions:[{tool:'read',action:'allow',scope:'workspace'}]}};
+                  const expectedCreatePermissions=receiverCreatePermissions(profile.payload,'executor-v1');
                   await provisionExecutionDeployment({root:root+'/deployment',projectId:id(1),forbiddenAreas:[work],
                     profileRecordJSON:contextJSON(profile),executionJSON:contextJSON({formatVersion:1,
                       profileKeyJSON:contextJSON(profile.key),model:{providerID:'stage-fixture',id:'no-call'},
@@ -154,15 +155,15 @@ class NativeWorkerPreparationJourneyTest {
                       policyId:'fixture-foreground',nativeProfileId:'installed-stage-fixture',
                       auto:true,background:false,keepTokens:2048,bufferTokens:1024})});
                   await deployment.initialize();
-                  let active=false,stageJSON=contextJSON({currentStage:{id:id(70),result:'First installed boundary'},
+                  let active=false,dispatch=true,stageJSON=contextJSON({currentStage:{id:id(70),result:'First installed boundary'},
                     completedStageIds:[],cleanCommits:[]});
                     const boundRecord=()=>({scope:'assignment',assignmentId:id(2),executionGeneration:String(generation),
                      bindingJSON:contextJSON(binding),workRoot:work,epoch:'b'.repeat(64)});
-                    const registry={inspect:async()=>boundRecord(),boundRecord,retainedBinding:async()=>boundRecord(),
+                    const registry={inspect:async()=>boundRecord(),scopeForPrivateProof:boundRecord,boundRecord,retainedBinding:async()=>boundRecord(),
                     stageContext:async()=>({formatVersion:1,stageJSON}),
                     initialContext:async()=>({envelopeJSON:raw,envelopeDigest:createHash('sha256').update(raw).digest('hex'),
                       packetJSON:packet,profileJSON:contextJSON(profile),assignmentJSON:contextJSON({
-                        payload:{intendedExecution:{template:'executor-v1'}}}),active,dispatch:!active})};
+                        payload:{intendedExecution:{template:'executor-v1'}}}),active,dispatch})};
                    let bridgeState='held',connectedEnvelope,pauseClaims=0,deliveryClaims=0;
                    const observations=new Map(),bindingJSON=contextJSON(binding);
                    const connectedBridge={managed:sid=>sid===sessionID,binding:async()=>bindingJSON,
@@ -191,7 +192,12 @@ class NativeWorkerPreparationJourneyTest {
                    const make=()=>new NativeInitialAdapter(ctx,native,registry,custody,deployment,'ses_fixture_controller',
                      sid=>cooperativeAdapter?.owns(sid)===true,undefined,undefined,
                      (sid,binding)=>cooperativeAdapter?.sameBindingCooperativelyPaused(sid,binding),
-                     (sid,binding)=>cooperativeAdapter?.continuedPacketMatches(sid,binding));
+                     (sid,binding)=>cooperativeAdapter?.continuedPacketMatches(sid,binding),undefined,undefined,true);
+                  // Registered before the adapter's holding context hook so the held snapshot is recorded
+                  // before adapter.admitContext parks on gate.wait (hooks run sequentially in registration order).
+                  if(heldInterruptProbe)await ctx.session.hook('context',async e=>{
+                    if(e.sessionID===sessionID&&nativeContextTools.length===0)nativeContextTools.push(Object.keys(e.tools));
+                  });
                   adapter=make();await adapter.register();
                   await ctx.tool.hook('execute.before',async e=>{if(e.sessionID===sessionID)toolAttempts.push(e.tool)});
                   await ctx.permission.hook('evaluate',async e=>{if(e.sessionID===sessionID)permissionObservations.push({action:e.action,effect:e.effect})});
@@ -232,16 +238,22 @@ class NativeWorkerPreparationJourneyTest {
                   if(prompts!==0||cuts!==0||providerRequests!==0)
                     throw Error('Preparation launched the native session before readiness');
                   const heldPermissions=(await ctx.session.get({sessionID})).permissions;
-                  if(contextJSON(heldPermissions)!==contextJSON([{action:'*',resource:'*',effect:'deny'}]))
-                    throw Error('Initial native boundary did not retain deny-all');
+                  if(contextJSON(heldPermissions)!==contextJSON(expectedCreatePermissions))
+                    throw Error('Initial native boundary did not retain exact create-time permission set');
                   let held=false;try{await adapter.admitTool(sessionID,'read')}catch{held=true}
                   if(!held)throw Error('Native tool admitted before ACTIVE fixture observation');
-                  active=true;await adapter.release(sessionID);
-                  if(prompts!==0||cuts!==0||providerRequests!==0)
-                    throw Error('Permission installation must finish before the first native request');
+                  // v3: create-time permissions never change post-start. deliver queues the original while
+                  // the closed context gate holds before any model request; canonical ACTIVE then opens it.
                   const delivery=adapter.deliver(subject,id(3));void delivery.catch(()=>{});
-                  const event=await Promise.race([observed,new Promise((_,reject)=>setTimeout(()=>reject(Error('Native context not observed')),10000))]);
-                  if(!JSON.stringify(event.system).includes('First installed boundary'))throw Error('Native context lost exact current stage');
+                  const holdUntil=Date.now()+15000;let heldWitness;
+                  while(Date.now()<holdUntil){heldWitness=await adapter.witness(id(3));if(heldWitness?.heldJSON)break;await new Promise(r=>setTimeout(r,50))}
+                  if(!heldWitness?.heldJSON)throw Error('Initial native context did not reach held boundary');
+                  if(cuts!==0||providerRequests!==0)throw Error('Held initial boundary reached provider before ACTIVE');
+                  if(!heldInterruptProbe){
+                    active=true;dispatch=false;await adapter.release(sessionID);
+                    const event=await Promise.race([observed,new Promise((_,reject)=>setTimeout(()=>reject(Error('Native context not observed')),10000))]);
+                    if(!JSON.stringify(event.system).includes('First installed boundary'))throw Error('Native context lost exact current stage');
+                  }
                   if(heldInterruptProbe){
                     if(cuts!==0||providerRequests!==0)throw Error('Held request already reached dispatch boundary');
                     const witnessBefore=await adapter.witness(id(3));
@@ -250,7 +262,7 @@ class NativeWorkerPreparationJourneyTest {
                     try{
                       interruption=await Promise.race([native.session.interrupt({sessionID,resume:true}),
                         new Promise((_,reject)=>setTimeout(()=>reject(Error('Held interrupt did not settle')),5000))]);
-                    }finally{unblock()}
+                    }finally{unblock();active=true;dispatch=false;await adapter.release(sessionID).catch(()=>{})}
                     await native.session.wait({sessionID});
                     await delivery;
                     let originalRetry;
@@ -401,6 +413,7 @@ class NativeWorkerPreparationJourneyTest {
             import {promisify} from 'node:util';
             import {createServer} from 'node:net';
             import {primaryPolicyStatements} from './src/primary-policy.js';
+            import {receiverCreatePermissions} from './src/native-initial.js';
             let input='';for await(const chunk of process.stdin)input+=chunk;
             const c=JSON.parse(input);
             const env={PATH:'/usr/bin:/bin',HOME:c.root+'/home',XDG_CONFIG_HOME:c.root+'/config',
@@ -419,7 +432,8 @@ class NativeWorkerPreparationJourneyTest {
               const native=OpenCode.make({baseUrl:endpoint.url,headers:{...Service.headers(endpoint),'x-opencode-directory':c.root+'/work'}});
               await native.agent.list();
               const session=await native.session.create({id:'ses_installed_staged_initial_probe',location:{directory:c.root+'/work'},
-                model:{providerID:'stage-fixture',id:'no-call'},permissions:[{action:'*',resource:'*',effect:'deny'}]});
+                model:{providerID:'stage-fixture',id:'no-call'},
+                permissions:receiverCreatePermissions({platform:'linux',permissions:[{tool:'read',action:'allow',scope:'workspace'}]},'executor-v1')});
               await fs.writeFile(c.root+'/go.json',JSON.stringify({sessionID:session.id,origin:endpoint.url,
                 headers:Service.headers(endpoint)}),{mode:0o600,flag:'wx'});
               const until=Date.now()+65000;
@@ -461,7 +475,7 @@ class NativeWorkerPreparationJourneyTest {
             assertEquals(0L,result.entries.getValue("preProviderCuts").long())
             val contexts=result.entries.getValue("nativeContextTools").list()
             assertEquals(1,contexts.size)
-            assertTrue(contexts.single().list().isEmpty())
+            assertEquals(setOf("read"),contexts.single().list().map { it.string() }.toSet())
             if(originalRetryProbe){
                 assertEquals(JBoolean(true),result.entries.getValue("originalRetryProbe"))
                 assertEquals("msg_installed_staged_original",(result.entries.getValue("originalRetry") as JObject).entries.getValue("id").string())
@@ -825,8 +839,8 @@ class NativeWorkerPreparationJourneyTest {
                        if(!target||target.kind!=='clause')throw Error('Exact imported target missing');
                        const reader=(await ctx.tool.list()).find(t=>t.name==='writhelm_knowledge_read');
                        if(!reader)throw Error('Planner knowledge reader missing');
-                       const result=await reader.execute({operation:'read_revision',
-                         subject:{revisionKey:target.revision,revisionDigest:target.revisionDigest}},actual);
+                       const result=await reader.execute({json:JSON.stringify({formatVersion:1,projectId:identity.projectId,
+                         operation:'read_revision',subject:{revisionKey:target.revision,revisionDigest:target.revisionDigest}})},actual);
                        if(!result.content.includes('Synthetic agent rule: retain exact source wording.'))
                          throw Error('Planner cannot consume exact imported wording through canonical service: '+result.content);
                        return true;
@@ -2847,7 +2861,8 @@ class NativeWorkerPreparationJourneyTest {
                                 assertEquals(0L,assignment.executionGeneration)
                                 if(recovery==1)afterFirst=capture.basis else assertEquals(afterFirst,capture.basis)
                             }
-                            assertEquals(1L,permissions);assertEquals(1L,prompts)
+                            // v3 session permission invariant: permissions are set at create and never updated post-start.
+                            assertEquals(0L,permissions);assertEquals(1L,prompts)
                             assertEquals(1L,receivers);assertEquals(1L,trees)
                             assertEquals("counter=0\n",Files.readString(source.resolve("counter.txt")))
                             Files.write(root.resolve("startup-fault-parent-witness.json"),StrictJson.encode(obj(

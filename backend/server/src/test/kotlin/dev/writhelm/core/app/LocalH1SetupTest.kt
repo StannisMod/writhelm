@@ -487,7 +487,59 @@ class LocalH1SetupTest {
                 "prepare","confirmed",listOf(source),execution,true,"reserved")))
             publish(WorkCommand(java.util.UUID.randomUUID(),enrolled.projectId,CBindAssignmentOperation(CBindAssignment(assignmentId,1,
                 intentId,0,intended.nativeHostId,intended.nativeSessionId,workspaceId,listOf(source),emptyList()))))
+            // Explicit test-owner selection through real NativeOwnerOrder custody (never a model tool).
+            // NativeLaunchAdmission requires a current selected owner order whose selected plan
+            // covers the task/assignment before start/prepare/activate boundaries admit effects.
+            fun selectOwnerOrder(planId:java.util.UUID,onlyTaskIds:List<java.util.UUID>?=null){
+                val projection=(instance.app.nativeDispatchContext(enrolled.token,enrolled.projectId,enrolled.controllerId,
+                    intended.nativeHostId,planId) as JObject).entries
+                val entries=projection.getValue("entries").list().map {(it as JObject).entries}
+                val taskRaws=entries.map {e->val c=e.getValue("closedJSON")
+                    if(c is JString)(StrictJson.decode(c.string().toByteArray()) as JObject).entries.getValue("taskJSON").string() else e.getValue("taskJSON").string()}
+                val input=StrictJson.encode(obj("custodyRoot" to str(root.resolve("private/owner-orders").toString()),
+                    "forbidden" to JArray(listOf(str(workspace.toString()),str(worktrees.toString()))),
+                    "scope" to obj("storeId" to uuid(instance.storeId),"projectId" to uuid(enrolled.projectId),
+                        "controllerId" to uuid(enrolled.controllerId),"sessionID" to str(controllerSession)),
+                    "planJSON" to str(projection.getValue("planJSON").string()),
+                    "taskRaws" to JArray(taskRaws.map(::str)),
+                    "onlyTaskIds" to (onlyTaskIds?.let {ids->JArray(ids.map {uuid(it)})}?:JNull))).decodeToString()
+                val code="""
+                    const {createHash,randomUUID}=await import('node:crypto');
+                    const {LinuxNativeCustody}=await import(process.argv[1]);
+                    const {NativeOwnerOrder}=await import(process.argv[2]);
+                    const {contextJSON}=await import(process.argv[3]);
+                    const inp=JSON.parse(process.argv[4]);
+                    const ref=raw=>{const r=JSON.parse(raw);return contextJSON({family:r.family,key:r.key,digest:createHash('sha256').update(contextJSON(r)).digest('hex')})};
+                    const custody=new LinuxNativeCustody(inp.custodyRoot,inp.forbidden);await custody.initialize();
+                    const order=new NativeOwnerOrder(custody,inp.scope);
+                    const rawTasks=inp.onlyTaskIds?inp.taskRaws.filter(raw=>inp.onlyTaskIds.includes(JSON.parse(raw).key.taskId)):inp.taskRaws;
+                    const tasks=rawTasks.map(raw=>({taskJSON:ref(raw),after:[]}));
+                    if(!tasks.length)throw Error('Owner order has no tasks');
+                    const proposed=await order.propose({proposalId:randomUUID(),planRefJSON:ref(inp.planJSON),tasks});
+                    let cur=null;try{cur=await order.current()}catch(e){if(!e||e.code!=='OWNER_ORDER_REQUIRED')throw e}
+                    await order.select(proposed.proposalId,proposed.proposalDigest,cur?cur.decisionDigest:null);
+                    process.stdout.write(JSON.stringify({selected:true,proposalId:proposed.proposalId}));
+                """.trimIndent()
+                val modules=listOf("native-runtime-custody.js","native-owner-order.js","native-context-codec.js")
+                    .map {root.resolve("plugin/build/src/$it").toUri().toString()}
+                val actor=ProcessBuilder(listOf(requireNotNull(System.getenv("WRITHELM_NODE")),"--input-type=module","-e",code)+modules+listOf(input))
+                    .redirectOutput(root.resolve("owner-order-selection.json").toFile())
+                    .redirectError(root.resolve("owner-order-selection.log").toFile())
+                    .apply{environment().clear();environment().putAll(mapOf("PATH" to "/usr/bin:/bin","LANG" to "C.UTF-8","HOME" to workspace.parent.toString()))}.start()
+                val finished=actor.waitFor(30,TimeUnit.SECONDS)
+                assertTrue(finished,"Owner order selection timed out; inspect $root/owner-order-selection.log")
+                assertEquals(0,actor.exitValue(),"Owner order selection failed: ${Files.readString(root.resolve("owner-order-selection.log"))}")
+            }
             if(dispatchChecks){
+                // Select an explicit owner order covering taskKey on a published plan so launch
+                // admission passes and the start reaches the missing-execution-profile hold below.
+                val ownerResources=(reserve.operation as CReserveAssignmentOperation).value.resources.map {it.resource}
+                val ownerPlan=DispatchPlanCandidate(enrolled.projectId,java.util.UUID.randomUUID(),enrolled.controllerId,
+                    listOf(DispatchPlanEntry(taskKey,input,profileKey,ownerResources,java.util.UUID.randomUUID(),java.util.UUID.randomUUID())))
+                val ownerPlanPublished=assertIs<dev.writhelm.core.store.CommandResult.Settled>(instance.app.execute(enrolled.token,
+                    DispatchPlanCommandCodec().encode(DispatchPlanCommand(java.util.UUID.randomUUID(),ownerPlan))))
+                assertIs<dev.writhelm.core.store.LogicalOutcome.Success>(ownerPlanPublished.receipt.outcome)
+                selectOwnerOrder(ownerPlan.planId,listOf(taskKey.taskId))
                 val bound=instance.app.coordinationCapture(enrolled.token,enrolled.projectId).work
                 val binding=bound.reference(WorkFamily.ASSIGNMENT_BINDINGS,WorkKey.AssignmentBinding(enrolled.projectId,assignmentId,0))
                 val selection=obj("assignment" to obj("family" to str("assignments"),"key" to obj("projectId" to uuid(enrolled.projectId),
@@ -1009,6 +1061,7 @@ class LocalH1SetupTest {
                 val projection=(instance.app.nativeDispatchContext(enrolled.token,enrolled.projectId,enrolled.controllerId,intended.nativeHostId,dispatchPlan.planId) as JObject).entries
                 val entries=projection.getValue("entries").list().map {(it as JObject).entries}
                 assertEquals(JBoolean(false),entries.single {it.getValue("preparationId")==uuid(dispatchEntries[2].preparationId)}.getValue("futureReady"))
+                selectOwnerOrder(dispatchPlan.planId)
                 val activation=(client.invoke(controllerSession,"writhelm_activate_dispatch",obj("planId" to uuid(dispatchPlan.planId))) as JObject).entries
                 assertEquals(str("dispatch-activated"),activation.getValue("phase"))
                 val custody=controllerRoot!!.resolve("native")
