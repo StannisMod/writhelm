@@ -3,11 +3,18 @@ package dev.writhelm.service
 
 import dev.writhelm.core.app.AppFixture
 import dev.writhelm.core.app.ownerToken
+import dev.writhelm.core.app.planner
+import dev.writhelm.core.app.plannerKey
 import dev.writhelm.core.app.plannerToken
 import dev.writhelm.core.app.project
 import dev.writhelm.core.app.readerToken
 import dev.writhelm.core.app.revision
+import dev.writhelm.core.app.storeId
+import dev.writhelm.core.auth.AuthPayload
+import dev.writhelm.core.auth.CredentialVerifier
 import dev.writhelm.core.codec.*
+import dev.writhelm.core.store.CommandResult
+import dev.writhelm.core.store.LogicalOutcome
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
@@ -18,6 +25,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -315,6 +326,146 @@ class McpProtocolContractPinTest {
             }
         } finally { runBlocking { mcp.close() } }
     }
+    @Test fun initializeCapabilitySurfaceAndClientMetadataNonDereferenceArePinned() {
+        val canary=ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))
+        try {
+            // Positive control: canary listener is reachable; any URL/icon dereference would connect here.
+            Socket(InetAddress.getByName("127.0.0.1"),canary.localPort).use { canary.accept().close() }
+            canary.soTimeout=400
+            McpPinServer().use { s ->
+                val before=McpPinState(s.f)
+                val url="http://127.0.0.1:${canary.localPort}"
+                val initBody=StrictJson.encode(obj("jsonrpc" to str("2.0"),"id" to str("init-cap"),"method" to str("initialize"),
+                    "params" to obj("protocolVersion" to str("2025-11-25"),"capabilities" to obj(),
+                        "clientInfo" to obj("name" to str(url+"/client"),"version" to str("1"),
+                            "websiteUrl" to str(url+"/site"),"icons" to JArray(listOf(obj("src" to str("$url/icon.png"),"mimeType" to str("image/png"))))),
+                        "_meta" to obj("iconUrl" to str("$url/meta.png"),"links" to JArray(listOf(str(url+"/u"))))))).decodeToString()
+                val init=s.mcp(initBody)
+                assertEquals(200,init.statusCode(),init.body())
+                assertTrue(init.headers().firstValue("Content-Type").orElse("").startsWith("application/json"),init.headers().toString())
+                // No fabricated OAuth discovery/metadata endpoints (explicit static-token profile, not OAuth 2.1 flow).
+                for(p in listOf("/.well-known/oauth-authorization-server","/.well-known/oauth-protected-resource")) {
+                    val req=HttpRequest.newBuilder(URI(s.origin+p)).header("Authorization","Bearer $plannerToken").GET().build()
+                    val resp=java.net.http.HttpClient.newHttpClient().send(req,HttpResponse.BodyHandlers.ofString())
+                    assertEquals(404,resp.statusCode(),"$p must not be fabricated: ${resp.body()}")
+                }
+                val root=WireJson.json.parseToJsonElement(init.body()).jsonObject
+                val result=root.getValue("result").jsonObject
+                assertEquals("2025-11-25",result.getValue("protocolVersion").jsonPrimitive.content)
+                val caps=result.getValue("capabilities").jsonObject
+                assertEquals(false,caps.getValue("tools").jsonObject.getValue("listChanged").jsonPrimitive.boolean,caps.toString())
+                for(k in listOf("tasks","resources","prompts","logging","completions","experimental"))
+                    assertTrue(caps[k]==null || caps[k]==JsonNull,"capability $k must not be advertised: $caps")
+                val ext=caps["extensions"]
+                assertTrue(ext==null || ext==JsonNull || (ext is JsonObject && ext.isEmpty()),"no extension capability surface: $caps")
+                val session=init.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                assertEquals(202,s.mcp(initializedNotification(),sessionId=session,version="2025-11-25").statusCode())
+                val listed=s.mcp("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""",sessionId=session,version="2025-11-25")
+                assertEquals(200,listed.statusCode(),listed.body())
+                assertTrue(listed.body().contains("writhelm_read") && listed.body().contains("writhelm_command"),listed.body())
+                // Canary listener received zero connections during initialize/handshake/tools-list.
+                assertFailsWith<SocketTimeoutException> { canary.accept().close() }
+                before.assertUnchanged(McpPinState(s.f))
+            }
+        } finally { canary.close() }
+    }
+    @Test fun rotationPreservesSessionForNewCredentialAndDeniesOldKeyOverRealHttp()=McpPinServer().use { s ->
+        val init=s.mcp(initializeRequest())
+        assertEquals(200,init.statusCode(),init.body())
+        val session=init.headers().firstValue("Mcp-Session-Id").orElseThrow()
+        assertEquals(202,s.mcp(initializedNotification(),sessionId=session,version="2025-11-25").statusCode())
+        // Rotate planner credential in the real store via owner MANAGE authority (same principal/project/scope).
+        val newCredId=UUID.randomUUID();val newSecret=ByteArray(32){(it+50).toByte()}
+        val rot=s.f.auth(AuthPayload.RotateCredential(plannerKey,0L,newCredId,
+            CredentialVerifier.digest(storeId,project,planner,newCredId,newSecret)),ownerToken)
+        assertIs<LogicalOutcome.Success>(assertIs<CommandResult.Settled>(rot).receipt.outcome)
+        val newToken=CredentialVerifier.token(storeId,newCredId,newSecret)
+
+        // Old key is denied (401) and that refusal does not tear down the protocol session.
+        val oldOnSession=s.mcp("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""",token=plannerToken,sessionId=session,version="2025-11-25")
+        assertEquals(401,oldOnSession.statusCode(),oldOnSession.body())
+        // New active credential of the SAME principal/project uses the SAME session without reinitialize.
+        val listed=s.mcp("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""",token=newToken,sessionId=session,version="2025-11-25")
+        assertEquals(200,listed.statusCode(),listed.body())
+        assertTrue(listed.body().contains("writhelm_command"),listed.body())
+        // Domain call uses the current new credential, not a cached initial token.
+        val readEnv=StrictJson.encode(obj("formatVersion" to num(1),"projectId" to JNull,
+            "operation" to str("list_projects"),"subject" to obj("cursor" to JNull,"pageSize" to num(8)))).decodeToString()
+        val called=s.mcp("""{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"writhelm_read","arguments":{"read":$readEnv}}}""",
+            token=newToken,sessionId=session,version="2025-11-25")
+        assertEquals(200,called.statusCode(),called.body())
+        assertTrue(called.body().contains("\"isError\":false"),called.body())
+    }
+    @Test fun crossTransportSharedKeyProducesSingleEffectAndConsistentReplayOverRealHttp()=McpPinServer().use { s ->
+        val init=s.mcp(initializeRequest());assertEquals(200,init.statusCode(),init.body())
+        val session=init.headers().firstValue("Mcp-Session-Id").orElseThrow()
+        assertEquals(202,s.mcp(initializedNotification(),sessionId=session,version="2025-11-25").statusCode())
+        val before=McpPinState(s.f)
+        val sharedKey=UUID.randomUUID()
+        val cmd=CommandCodec().encode(CoreCommand(sharedKey,project,CommandPayload.Propose(revision(53)))).decodeToString()
+
+        // First effect via MCP tool call.
+        val mcpFirst=s.mcp("""{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"writhelm_command","arguments":{"command":$cmd}}}""",
+            sessionId=session,version="2025-11-25")
+        assertEquals(200,mcpFirst.statusCode(),mcpFirst.body())
+        assertTrue(mcpFirst.body().contains("\"isError\":false") && mcpFirst.body().contains("\"commandReplayed\":false"),mcpFirst.body())
+
+        // Same domain command bytes retried over HTTP command route: replayed receipt, identical identity/fingerprint, no second effect.
+        val httpReplay=s.httpCommand(cmd)
+        assertEquals(200,httpReplay.statusCode(),httpReplay.body())
+        assertTrue(httpReplay.body().contains("\"kind\":\"settled\"") && httpReplay.body().contains("\"commandReplayed\":true"),httpReplay.body())
+        val fp=StrictJson.decode(httpReplay.body().toByteArray()) as JObject
+        val mcpRoot=WireJson.json.parseToJsonElement(mcpFirst.body()).jsonObject.getValue("result").jsonObject.getValue("structuredContent").jsonObject
+        val mcpIdentity=StrictJson.decode(mcpRoot.getValue("identity").toString().toByteArray())
+        assertEquals(String(StrictJson.encode(mcpIdentity)),String(StrictJson.encode(fp.entries.getValue("identity"))))
+        assertEquals(mcpRoot.getValue("fingerprint").jsonPrimitive.content,fp.entries.getValue("fingerprint").string())
+
+        // Identity conflict under the SAME CommandIdentity (same operation propose_revision and same requestKey):
+        // change only the revision content inside the command payload. HTTP 409 IDENTITY_CONFLICT, MCP isError=true.
+        val otherPayload=CommandCodec().encode(CoreCommand(sharedKey,project,CommandPayload.Propose(revision(54)))).decodeToString()
+        val httpConflict=s.httpCommand(otherPayload)
+        assertEquals(409,httpConflict.statusCode(),httpConflict.body())
+        assertTrue(httpConflict.body().contains("IDENTITY_CONFLICT"),httpConflict.body())
+        val mcpConflict=s.mcp("""{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"writhelm_command","arguments":{"command":$otherPayload}}}""",
+            sessionId=session,version="2025-11-25")
+        assertEquals(200,mcpConflict.statusCode(),mcpConflict.body())
+        assertTrue(mcpConflict.body().contains("\"isError\":true") && mcpConflict.body().contains("IDENTITY_CONFLICT"),mcpConflict.body())
+
+        assertEquals(before.revisions+1,McpPinState(s.f).revisions)
+        assertEquals(before.requests,McpPinState(s.f).requests)
+        assertEquals(before.resolutions,McpPinState(s.f).resolutions)
+    }
+    @Test fun protocolRestartLosesSessionsButRetainsReceiptForNewRpcRetryOverRealHttp()=AppFixture().use { f ->
+        val command=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(52)))).decodeToString()
+        val sid1:String
+        val afterPublish:McpPinState
+        SharedMcpServer(f).use { s1 ->
+            val init=s1.mcp(initializeRequest());assertEquals(200,init.statusCode(),init.body())
+            sid1=init.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            assertEquals(202,s1.mcp(initializedNotification(),sessionId=sid1,version="2025-11-25").statusCode())
+            val pub=s1.mcp("""{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"writhelm_command","arguments":{"command":$command}}}""",
+                sessionId=sid1,version="2025-11-25")
+            assertEquals(200,pub.statusCode(),pub.body())
+            assertTrue(pub.body().contains("\"isError\":false") && pub.body().contains("\"commandReplayed\":false"),pub.body())
+            afterPublish=McpPinState(f)
+        }
+        SharedMcpServer(f).use { s2 ->
+            // Protocol session from before restart is gone (404); domain receipts survived.
+            val oldSession=s2.mcp("""{"jsonrpc":"2.0","id":11,"method":"tools/list"}""",sessionId=sid1,version="2025-11-25")
+            assertEquals(404,oldSession.statusCode(),oldSession.body())
+            val init=s2.mcp(initializeRequest());assertEquals(200,init.statusCode(),init.body())
+            val sid2=init.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            assertNotEquals(sid1,sid2)
+            assertEquals(202,s2.mcp(initializedNotification(),sessionId=sid2,version="2025-11-25").statusCode())
+            // Same domain command (same requestKey/envelope) with a NEW outer RPC id replays the original receipt once.
+            val retry=s2.mcp("""{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"writhelm_command","arguments":{"command":$command}}}""",
+                sessionId=sid2,version="2025-11-25")
+            assertEquals(200,retry.statusCode(),retry.body())
+            assertTrue(retry.body().contains("\"isError\":false"),retry.body())
+            assertTrue(retry.body().contains("\"commandReplayed\":true"),retry.body())
+            afterPublish.assertUnchanged(McpPinState(f))
+        }
+    }
 }
 
 /** One real CIO engine bound to an ephemeral loopback port; routing is installed into the started
@@ -335,6 +486,11 @@ private class McpPinServer: AutoCloseable {
         version?.let { builder.header("MCP-Protocol-Version",it) }
         return client.send(builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(),HttpResponse.BodyHandlers.ofString())
     }
+    fun httpCommand(command: String,token: String=plannerToken): HttpResponse<String> {
+        val builder=HttpRequest.newBuilder(URI(origin+"/api/v1/commands")).timeout(java.time.Duration.ofSeconds(20))
+            .header("Authorization","Bearer $token").header("Content-Type","application/json")
+        return client.send(builder.POST(HttpRequest.BodyPublishers.ofString(command)).build(),HttpResponse.BodyHandlers.ofString())
+    }
     fun endSession(token: String,sessionId: String): HttpResponse<String> {
         val builder=HttpRequest.newBuilder(URI(origin+"/mcp")).timeout(java.time.Duration.ofSeconds(20))
             .header("Authorization","Bearer $token").header("MCP-Session-Id",sessionId).header("MCP-Protocol-Version","2025-11-25")
@@ -345,6 +501,29 @@ private class McpPinServer: AutoCloseable {
         engine.stop(0,5000)
         client.close()
         f.close()
+    }
+}
+
+/** Fresh HTTP/MCP adapter and CIO server over an existing shared AppFixture (protocol restart without closing the store). */
+private class SharedMcpServer(val f: AppFixture): AutoCloseable {
+    val engine=embeddedServer(CIO,host="127.0.0.1",port=0) { }.start(wait=false)
+    val port:Int=runBlocking { engine.engine.resolvedConnectors().first().port }
+    val origin="http://127.0.0.1:$port"
+    val adapter=HttpAdapter(WrithelmService(f.app),HttpProfile(origin))
+    private val client=HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).connectTimeout(java.time.Duration.ofSeconds(5)).build()
+    init { adapter.install(engine.application) }
+    fun mcp(body: String,token: String=plannerToken,sessionId: String?=null,version: String?=null,
+        accept: String="application/json, text/event-stream"): HttpResponse<String> {
+        val builder=HttpRequest.newBuilder(URI(origin+"/mcp")).timeout(java.time.Duration.ofSeconds(20))
+            .header("Authorization","Bearer $token").header("Accept",accept).header("Content-Type","application/json")
+        sessionId?.let { builder.header("MCP-Session-Id",it) }
+        version?.let { builder.header("MCP-Protocol-Version",it) }
+        return client.send(builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(),HttpResponse.BodyHandlers.ofString())
+    }
+    override fun close() {
+        runBlocking { adapter.mcp.close() }
+        engine.stop(0,5000)
+        client.close()
     }
 }
 

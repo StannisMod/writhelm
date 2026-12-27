@@ -83,21 +83,15 @@ assert.deepEqual(canonical.payload.criteria.map((criterion:any)=>criterion.claus
 assert.ok(canonical.payload.criteria[0].statement.includes("future:test:"+c.clauseIds[0]))
 const create=JSON.parse((await custody.read("preparation-command",preparationIdentity(scope,terms.intentId,"create-task")))! )
 const verification=create.payload.newVerificationPlan
+// criterionIds is a canonical unique work set (WorkCodec workArray unique=true): its canonical
+// encoding sorts elements by unsigned byte order of canonical JSON, independent of input order.
+const workSetOrder=(a:unknown,b:unknown)=>Buffer.compare(Buffer.from(contextJSON(a)),Buffer.from(contextJSON(b)))
+const canonicalData={...verification.data,
+  gates:verification.data.gates.map((g:any)=>({...g,criterionIds:[...g.criterionIds].sort(workSetOrder)}))}
 const referenceDigest=createHash("sha256").update(contextJSON({formatVersion:1,family:"verification-plans",
-  key:verification.key,payload:verification.data})).digest("hex")
-const canonicalPlan=await readRecord("read_verification_plans",verification.key,referenceDigest).catch(async e=>{
-  const page=exactJSON(await work.send("reads",contextJSON({formatVersion:2,projectId:c.projectId,operation:"list_work_records",
-    subject:{family:"verification-plans",taskId:null,cursor:null,pageSize:32}}),signal),()=>{throw Error("invalid service reply")})
-  const server=[]
-  for(const item of page.data.items){
-    const rec=exactJSON(await work.send("reads",contextJSON({formatVersion:2,projectId:c.projectId,operation:"read_verification_plans",
-      subject:{key:item.key,digest:item.digest}}),signal),()=>{throw Error("invalid server read")})
-    server.push({key:item.key,serverDigest:item.digest,payload:rec.data?.payload})
-  }
-  const err=new Error("VERIFICATION-PLAN MISMATCH DIAGNOSTIC "+JSON.stringify({clientKey:verification.key,
-    clientDigest:referenceDigest,clientPayload:verification.data,server}))
-  err.cause=e;throw err
-})
+  key:verification.key,payload:canonicalData})).digest("hex")
+const canonicalPlan=await readRecord("read_verification_plans",verification.key,referenceDigest)
+assert.equal(contextJSON(canonicalPlan.payload),contextJSON(canonicalData),"server stores the exact canonical verification plan")
 assert.deepEqual(canonicalPlan.payload.gates.map((g:any)=>g.boundary),["pure","native","native"])
 assert.ok(canonicalPlan.payload.gates.at(-1).reason.includes("baseline/unchanged"))
 assert.ok(canonicalPlan.payload.reason.includes("Planner: reconcile"))

@@ -2,6 +2,7 @@
 package dev.writhelm.service
 
 import dev.writhelm.core.app.AppFixture
+import dev.writhelm.core.app.AppOptions
 import dev.writhelm.core.app.plannerKey
 import dev.writhelm.core.app.plannerToken
 import dev.writhelm.core.app.project
@@ -11,6 +12,8 @@ import dev.writhelm.core.app.storeId
 import dev.writhelm.core.auth.CredentialVerifier
 import dev.writhelm.core.codec.*
 import dev.writhelm.core.knowledge.*
+import dev.writhelm.core.store.StoreFault
+import dev.writhelm.core.store.StoreProblem
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
 import kotlinx.coroutines.runBlocking
@@ -23,6 +26,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.*
 
 /** Real-socket and real-HTTP transport pins for the security admission surface of HttpAdapter.
@@ -139,6 +143,37 @@ class HttpSecurityTransportPinTest {
         check(s.raw("POST","/api/v1/reads",emptyList(),bodyWithToken),400,"INVALID_INPUT")
         before.assertUnchanged(HttpPinState(s.f))
     }
+    @Test fun integrityFaultMapsToExactSafe500WithoutStateChangeAndCleanRetry() {
+        val failReads=AtomicBoolean(false)
+        HttpPinServer(options=AppOptions(fileRead={ if(failReads.get()) throw StoreFault(StoreProblem.INTEGRITY) })).use { s ->
+            val secret=plannerToken.substringAfterLast('.')
+            // Positive control: an ordinary command publishes normally before the fault is armed.
+            val c1=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(41)))).decodeToString()
+            val ok1=s.call("POST","/api/v1/commands",c1)
+            assertEquals(200,ok1.statusCode(),ok1.body())
+            assertTrue(ok1.body().contains("\"commandReplayed\":false"),ok1.body())
+            val before=HttpPinState(s.f)
+
+            // Arm StoreFault(INTEGRITY) on StoreSnapshot.file (execute reads policy/receipt through it).
+            failReads.set(true)
+            val c2=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(42)))).decodeToString()
+            val failed=s.raw("POST","/api/v1/commands",emptyList(),c2)
+            assertEquals(500,statusOf(failed),failed)
+            assertEquals(StrictJson.encode(obj("formatVersion" to num(1),"kind" to str("error"),"code" to str("INTEGRITY"))).decodeToString(),
+                bodyOf(failed),"exact safe diagnostics envelope with no detail/stack fields")
+            assertFalse(failed.contains(secret),"secret never leaked in 500")
+            assertFalse(failed.contains(plannerToken),"token never leaked in 500")
+            assertFalse(failed.substringBefore("\r\n\r\n").contains("Access-Control-",ignoreCase=true))
+
+            // Disarming without clearing store proves the 500 left no hidden effect or partial receipt.
+            failReads.set(false)
+            before.assertUnchanged(HttpPinState(s.f))
+            val retry=s.call("POST","/api/v1/commands",c2)
+            assertEquals(200,retry.statusCode(),retry.body())
+            assertTrue(retry.body().contains("\"commandReplayed\":false"),retry.body())
+            assertEquals(before.revisions+1,HttpPinState(s.f).revisions)
+        }
+    }
     @Test fun routeMethodMediaAndProtocolSurfaceAreExact()=HttpPinServer().use { s ->
         val secret=plannerToken.substringAfterLast('.')
         val before=HttpPinState(s.f)
@@ -221,6 +256,56 @@ class HttpSecurityTransportPinTest {
         assertFalse(absentRefusals.contains(secret))
         before.assertUnchanged(HttpPinState(s.f))
     }
+    @Test fun domainRejection409CarriesConfirmedOutcomeAndDiffersFromIdentityConflictOverHttp()=HttpPinServer().use { s ->
+        val secret=plannerToken.substringAfterLast('.')
+        val r=revision(43)
+        s.f.propose(r)
+        fun src(c:String?)=obj("kind" to str("revision"),"revisionKey" to revisionKey(r.key),
+            "revisionDigest" to digest(r.digest),"clauseId" to (c?.let(::str) ?: JNull))
+        val draft=obj("items" to JArray(listOf(obj("id" to uuid(UUID.randomUUID()),"target" to src("X"),"before" to JNull))),
+            "question" to str("Review exact proposal?"),"scope" to str("Synthetic scope"),
+            "rationale" to str("One source closure"),"consequences" to JArray(listOf(str("Named inputs only"))),
+            "alternatives" to JArray(listOf(str("Request changes"))),"uncertainties" to JArray(emptyList()),
+            "contexts" to JArray(if(r.structure.context.isEmpty())emptyList() else listOf(src(null))),
+            "dependencies" to JArray(emptyList()),"informationGaps" to JArray(emptyList()))
+        val requestKey=UUID.randomUUID();val requestId=UUID.randomUUID()
+        val rejectCmd=CommandCodec().encode(CoreCommand(requestKey,project,CommandPayload.SubmitReview(requestId,draft,true))).decodeToString()
+
+        val rejected=s.call("POST","/api/v1/commands",rejectCmd)
+        assertEquals(409,rejected.statusCode(),rejected.body())
+        val rj=StrictJson.decode(rejected.body().toByteArray()) as JObject
+        assertEquals(setOf("formatVersion","kind","identity","fingerprint","validatedAt","authenticatedByCredentialId",
+            "outcome","commandReplayed","publication"),rj.entries.keys)
+        assertEquals("settled",rj.entries.getValue("kind").string())
+        assertEquals("false",StrictJson.encode(rj.entries.getValue("commandReplayed")).decodeToString())
+        val outcome=rj.entries.getValue("outcome") as JObject
+        assertEquals("rejected",outcome.entries.getValue("kind").string())
+        assertEquals("UNAPPROVED_INPUT",outcome.entries.getValue("code").string())
+        assertTrue(rj.entries.getValue("publication") !is JNull,"published domain rejection names its canonical publication basis")
+        val afterReject=HttpPinState(s.f)
+
+        // Retrying the exact same rejected command under current authority replays the SAME receipt (commandReplayed true).
+        val replay=s.call("POST","/api/v1/commands",rejectCmd)
+        assertEquals(409,replay.statusCode(),replay.body())
+        assertTrue(replay.body().contains("\"commandReplayed\":true"),replay.body())
+        assertTrue(replay.body().contains("\"fingerprint\":\"${rj.entries.getValue("fingerprint").string()}\""),replay.body())
+
+        // Same CommandIdentity (principal, project, submit_review operation, requestKey) with a changed payload field
+        // (requireReady true -> false) is identity conflict: HTTP 409 with a DIFFERENT code and NO confirmed outcome.
+        val conflictBytes=CommandCodec().encode(CoreCommand(requestKey,project,CommandPayload.SubmitReview(requestId,draft,false))).decodeToString()
+        val conflict=s.call("POST","/api/v1/commands",conflictBytes)
+        assertEquals(409,conflict.statusCode(),conflict.body())
+        assertEquals(StrictJson.encode(obj("formatVersion" to num(1),"kind" to str("error"),"code" to str("IDENTITY_CONFLICT"))).decodeToString(),
+            conflict.body())
+        afterReject.assertUnchanged(HttpPinState(s.f))
+
+        // Positive control after refusals: a fresh valid command still publishes exactly once.
+        val ok=s.call("POST","/api/v1/commands",CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(45)))).decodeToString())
+        assertEquals(200,ok.statusCode(),ok.body())
+        assertEquals(afterReject.revisions+1,HttpPinState(s.f).revisions)
+        assertEquals(afterReject.requests,HttpPinState(s.f).requests)
+        listOf(rejected,replay,conflict,ok).forEach { assertFalse(it.body().contains(secret)) }
+    }
     @Test fun readOnlyCredentialCannotCommandOverTransport()=HttpPinServer().use { s ->
         val command=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(30)))).decodeToString()
         val before=HttpPinState(s.f)
@@ -244,8 +329,8 @@ class HttpSecurityTransportPinTest {
 
 /** One real CIO engine bound to an ephemeral loopback port. The adapter profile needs the actual
  * port, so routing is installed into the started application after the connectors resolve. */
-private class HttpPinServer: AutoCloseable {
-    val f=AppFixture()
+private class HttpPinServer(options: AppOptions=AppOptions()): AutoCloseable {
+    val f=AppFixture(options=options)
     val engine=embeddedServer(CIO,host="127.0.0.1",port=0) { }.start(wait=false)
     val port:Int=runBlocking { engine.engine.resolvedConnectors().first().port }
     val origin="http://127.0.0.1:$port"

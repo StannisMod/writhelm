@@ -166,6 +166,30 @@ test("PP-05 execution pin: group-writable check executable (0o775, sha256 unchan
   }
 })
 
+test("PP-05 profile environment refuses secret/linker/lowercase keys before any native effect and accepts safe keys",async()=>{
+  const harness=await makeRunnerHarness(`process.stdout.write("OK_ENV_PROFILE")`)
+  const beforeShell=harness.state.shellCreates
+  const beforeCustody=(await harness.custody.scan("project-check-original")).map(e=>e.raw)
+  const gitStub={verify:async()=>{}} as unknown as LinuxGitWitness
+  const badKeys=["LD_PRELOAD","DYLD_INSERT_LIBRARIES","BASH_ENV","ENV","MY_API_TOKEN","APP_SECRET","AUTH_TOKEN","DB_PASSWORD","API_KEY","lowercase"]
+  for(const key of badKeys){
+    const badProfile:ProjectCheckProfile={...harness.profile,
+      checks:harness.profile.checks.map(c=>({...c,environment:{PATH:harness.binDir+":/usr/bin:/bin",[key]:"injected-value"}}))}
+    assert.throws(()=>new NativeProjectChecks(harness.nativeMock as never,harness.custody,gitStub,badProfile,async()=>true),
+      Error,`environment key ${key} must be refused at profile decode`)
+  }
+  assert.equal(harness.state.shellCreates,beforeShell,"refused profiles never dispatch shell.create")
+  assert.deepEqual((await harness.custody.scan("project-check-original")).map(e=>e.raw),beforeCustody,"refused profiles never retain project-check state")
+  // Positive control: the same harness profile with an additional safe variable constructs and executes.
+  const okProfile:ProjectCheckProfile={...harness.profile,
+    checks:harness.profile.checks.map(c=>({...c,environment:{PATH:harness.binDir+":/usr/bin:/bin",LC_ALL:"C.UTF-8"}}))}
+  const okRunner=new NativeProjectChecks(harness.nativeMock as never,harness.custody,gitStub,okProfile,async()=>true)
+  const runId=randomUUID()
+  const outcome=await okRunner.run(harness.request(runId),harness.snapshot(runId),AbortSignal.timeout(60000))
+  assert.equal(outcome.outcome,"passed",outcome.output)
+  assert.equal(harness.state.shellCreates,beforeShell+1,"safe positive-control profile dispatches exactly once")
+})
+
 test("PP-05 env -i isolation: dispatched command starts with the pinned env executable and '-i', and the real child process sees only declared profile variables (no parent canary, no NPM_CONFIG_USERCONFIG)",async()=>{
   const harness=await makeRunnerHarness(
     `process.stdout.write("ENVJSON:"+JSON.stringify({canary:process.env.WRITHELM_PARENT_CANARY??null,npmCfg:process.env.NPM_CONFIG_USERCONFIG??null,declared:process.env.WRITHELM_DECLARED??null,pathVal:process.env.PATH??null}))`,

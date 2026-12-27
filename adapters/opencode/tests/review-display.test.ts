@@ -6,6 +6,7 @@ import {selectReviewDisplay,displaySourceLanguage} from "../src/review-display.j
 import {ReviewDisplayCustody} from "../src/review-display-custody.js"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {provisionReviewSourceLanguage} from "../src/primary-bootstrap.js"
+import {contextJSON} from "../src/native-context-codec.js"
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import {spawnSync} from "node:child_process"
@@ -63,4 +64,25 @@ test("trusted stdin provisioning binds the original bootstrap and cannot rewrite
   await assert.rejects(provisionReviewSourceLanguage({...input,language:"ru"}))
   await assert.rejects(provisionReviewSourceLanguage({...input,expectedBootstrapDigest:"0".repeat(64)}))
   assert.equal(await bootstrap.read("automatic-bootstrap","current"),original)
+})
+test("WF-12 source declaration bytes carrying a foreign chat scope under another scope key refuse on real LinuxNativeCustody",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"display-scope-foreign-")),root=path.join(area,"private"),work=path.join(area,"work")
+  await fs.mkdir(root,{mode:0o700});await fs.mkdir(work)
+  const custody=new LinuxNativeCustody(path.join(root,"display"),[work]);await custody.initialize()
+  const store=new ReviewDisplayCustody(custody)
+  const rawA=await store.retainSourceLanguage(scope,"ru")
+  assert.equal(await store.sourceLanguage(scope),rawA,"positive control: exact scope reads its own declaration")
+  const scopeB={...scope,sessionID:"ses_foreign_chat_display"}
+  // Cross-chat payload: physically stored under chat B's exact key digest, but inner scope names chat A.
+  const forgedForB=contextJSON({formatVersion:1,scope,language:"ru"})
+  await custody.retain("source-language",contextJSON(scopeB),forgedForB)
+  await assert.rejects(store.sourceLanguage(scopeB),
+    "stored declaration whose inner scope belongs to another chat must throw, not be used as fallback")
+  // Unlisted scope key still cleanly means absence (undefined), not an error and not fallback.
+  const scopeAbsent={...scope,sessionID:"ses_absent_chat_display"}
+  assert.equal(await store.sourceLanguage(scopeAbsent),undefined)
+  // Neither foreign entry nor original declaration was rewritten or cross-contaminated.
+  assert.equal(await custody.read("source-language",contextJSON(scopeB)),forgedForB)
+  assert.equal(await store.sourceLanguage(scope),rawA)
 })

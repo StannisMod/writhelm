@@ -498,6 +498,41 @@ test("T1 fail-closed: no custody, custody session mismatch, ambiguity or tampere
 
 // --- T2: planner incident wakes ---
 
+test("CT-09/CT-06 tampered pc-dispatched bytes diverging from retained pc-original return conflict without resend or state change", async () => {
+  const { root, projectDir } = await areaFixture("pc-tampered-dispatched-bytes")
+  const session = makeSession(projectDir), ref = makeRef()
+  await (await deliveryFor(root, [projectDir])).request(session.id, ref)
+  const receipt = settledReceipt(ref.requestId, ref.project)
+  const native = nativeStub(projectDir)
+  native.setBehavior("throw-no-queue")
+  // First wake claims pc-dispatched and throws before queue admission: pc-dispatched exists, pc-ack does not.
+  assert.equal(await unitContinuation(root, projectDir, native).wakeDecision(session, "approve", receipt), "uncertain-held")
+  assert.equal(native.syntheticInputs.length, 1)
+  const custody = (await continuationCustodyIfAny(root, [projectDir]))!
+  assert.deepEqual(await custody.scan("pc-ack"), [])
+  const key = hash(contextJSON({ kind: "planner-resolution-v1", sessionID: session.id, reference: approvalReference(ref) }))
+  assert.equal(hash(key), (await custody.scan("pc-dispatched"))[0]!.keyDigest, "derived frontier key matches recorded pc-dispatched entry")
+  const original = (await custody.read("pc-original", key))!
+  const dispatchedOld = (await custody.read("pc-dispatched", key))!
+  assert.ok(original && dispatchedOld === original, "pristine pc-dispatched matches pc-original")
+  const forgedDispatched = original + "\n"
+  assert.equal(await custody.replace("pc-dispatched", key, hash(dispatchedOld), forgedDispatched), true)
+
+  const restarted = unitContinuation(root, projectDir, native)
+  const outcome = await restarted.wakeDecision(session, "approve", receipt)
+    .catch((e: unknown) => "THREW:" + ((e as Error)?.message ?? String(e)))
+  assert.equal(outcome, "conflict", "divergent retained dispatch bytes must refuse as explicit conflict")
+  assert.equal(native.syntheticInputs.length, 1, "conflict never auto-resends native input")
+  assert.deepEqual(await custody.scan("pc-ack"), [], "conflict never writes an ack marker")
+  assert.equal(await custody.read("pc-original", key), original, "retained original frontier untouched")
+  assert.equal(await custody.read("pc-dispatched", key), forgedDispatched, "divergent dispatch bytes not silently overwritten")
+
+  // Positive control: restore exact dispatched bytes -> normal reconcile path resumes without conflict.
+  assert.equal(await custody.replace("pc-dispatched", key, hash(forgedDispatched), original), true)
+  assert.equal(await unitContinuation(root, projectDir, native).wakeDecision(session, "approve", receipt), "uncertain-held")
+  assert.equal(native.syntheticInputs.length, 1, "restored reconcile still never auto-resends absent inbox evidence")
+})
+
 test("T2: retained planner incidents wake the scope session once, carry incident pointers, and fail closed without custody/sessionID", async () => {
   const { root, projectDir } = await areaFixture("pc-t2")
   const session = makeSession(projectDir)

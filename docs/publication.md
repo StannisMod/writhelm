@@ -1,5 +1,85 @@
 # Publication policy
 
+## P65 — API-03/04/05/07 transport pins and verification-plan canonical-set digest driver fix (2026-12-27)
+
+Continuation of P48–P64 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+All six code/test files below are already tracked; no new paths and no `.gitignore` changes are needed.
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `adapters/opencode/tests/project-preparation-client.ts` — test-driver fix (not production code):
+  compute the `read_verification_plans` expected digest over the canonical unique set order of
+  `gates[].criterionIds` (`WorkCodec` `workSet` sorts by unsigned byte order of canonical JSON), so
+  a verification plan with two random criterion UUIDs no longer fails with `DIGEST_MISMATCH` (~50%
+  of runs) when client list order differs from canonical set order. Remove the broken diagnostic
+  `.catch` that called `list_work_records` with a nonexistent `"verification-plans"` family (which
+  masked the original error) and assert exact canonical `contextJSON` equality of the stored plan
+  payload with the canonical sent payload. All success-path assertions unchanged or strengthened.
+- `backend/server/src/test/kotlin/dev/writhelm/service/HttpSecurityTransportPinTest.kt` — two new tests
+  over the real CIO loopback socket (`HttpPinServer` gains optional `AppOptions` parameter):
+  `integrityFaultMapsToExactSafe500WithoutStateChangeAndCleanRetry` (armed
+  `AppOptions.fileRead` throwing `StoreFault(INTEGRITY)` on `StoreSnapshot.file` yields exact HTTP 500
+  `{"code":"INTEGRITY","formatVersion":1,"kind":"error"}`, no stack/token/CORS leak, unchanged store
+  state and clean unarmed retry) and `domainRejection409CarriesConfirmedOutcomeAndDiffersFromIdentityConflictOverHttp`
+  (real HTTP 409 published `SubmitReview` domain rejection `UNAPPROVED_INPUT` with confirmed
+  receipt/outcome/publication and `commandReplayed` on retry, distinct from HTTP 409 exact
+  `IDENTITY_CONFLICT` error envelope with no outcome and unchanged state).
+- `backend/server/src/test/kotlin/dev/writhelm/service/McpProtocolContractPinTest.kt` — four new tests:
+  `initializeCapabilitySurfaceAndClientMetadataNonDereferenceArePinned` (capabilities advertise
+  only `tools` with `listChanged=false`, no `tasks`/resources/prompts capabilities, JSON Content-Type,
+  no fabricated `/.well-known/oauth-*` endpoints, untrusted `clientInfo`/`websiteUrl`/`icons`/`_meta`
+  URLs with a live loopback canary socket receive zero network connections), plus OAuth non-fabrication;
+  `rotationPreservesSessionForNewCredentialAndDeniesOldKeyOverRealHttp` (planner credential rotated in
+  the real store: old key 401 on existing session, new active credential of same principal/project
+  continues the same session and executes a domain read); `crossTransportSharedKeyProducesSingleEffectAndConsistentReplayOverRealHttp`
+  (same command requestKey over MCP `tools/call` and HTTP `/api/v1/commands` produces one effect,
+  identical receipt identity/fingerprint, `commandReplayed:true` on cross-transport replay, HTTP 409
+  `IDENTITY_CONFLICT` and MCP `isError:true` on same-key different-payload conflict); and
+  `protocolRestartLosesSessionsButRetainsReceiptForNewRpcRetryOverRealHttp` (fresh `SharedMcpServer` /
+  `McpAdapter` over retained store: old session ID 404, new session retry of the exact same command
+  with a new RPC ID replays original receipt with `commandReplayed:true` and no state change).
+- `adapters/opencode/tests/project-check-runtime-pin.test.ts` — add `PP-05` test refusing secret/linker/
+  dynamic-linker and lowercase environment keys (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`,
+  `ENV`, token/secret/auth/password/API_KEY names, lowercase) at profile decode/construction with zero
+  `shell.create` and unchanged protected custody, plus safe-key positive control executing to pass.
+- `adapters/opencode/tests/review-display.test.ts` — add `WF-12` test on real `LinuxNativeCustody`:
+  a `source-language` declaration stored under chat B's exact key but carrying chat A's `scope` bytes
+  inside is refused (`rejects`), while an unlisted key returns `undefined` and chat A's own declaration
+  remains intact.
+- `adapters/opencode/tests/planner-continuation.test.ts` — add `CT-09`/`CT-06` test on real
+  `LinuxNativeCustody`: tampered `pc-dispatched` bytes diverging from retained `pc-original` (with no
+  `pc-ack`) return `"conflict"` with no native resend, no ack marker and unchanged custody bytes; after
+  restoring exact `pc-dispatched` bytes the normal reconcile path resumes without resending.
+- This `docs/publication.md` amendment.
+
+Measured verification before commit:
+- `LocalH1SetupTest` full class with Gradle heap/CPU limits (`-Xmx128m -XX:ActiveProcessorCount=2`,
+  `umask 0077`): 16/16 pass (including `realServiceExactApprovalPanelJourneyWithoutModels`); the
+  previously flaky preparation method passed 10/10 solo runs under the same limits (previously ~50–67% fail).
+- Full Gradle `test` (`bash ./gradlew test --offline --console=plain --no-daemon --rerun-tasks`, clean
+  `env -i`, `WRITHELM_NODE`/model-free clients set, no Electron): **1936 tests, 1933 pass, 0 fail,
+  0 errors, 3 skipped** (pre-existing skips: 2 Electron cases, 1 source-probe provider case).
+- Canonical TS (`node --conditions=browser --test --test-concurrency=1 --test-reporter=spec
+  build/tests/*.test.js` from `adapters/opencode`, `umask 0022`, protected `0700`
+  `WRITHELM_NATIVE_TEST_ROOT`, `WRITHELM_NATIVE_CLI` set): **710 tests, 704 pass, 3 fail, 3 skipped**
+  (3 fails are the unchanged pre-existing env-fixture file failures `link-route`, `native`,
+  `retention-regression`). Against same-day pre-coverage baseline: **GATE: PASS**, `removed=0`,
+  `flips=0`, `new-failures=0`, `healed=0`, `added=57` (all 57 added tests pass), common-name order identical.
+- Kotlin shadow mutants on P65 tests (`kotlin_shadow_mutate.py`, clean shadow baselines): 7/7 new
+  mutants `killed-behavioral` (500→503 wire mapping; 409 rejected→200; `IDENTITY_CONFLICT` code
+  changed; session bound to born token; null-safe client `websiteUrl` socket connect caught by canary;
+  session principal binding removed; `listChanged=true`). Earlier equivalent mutant
+  `M-API04-session-caches-first-token` survived and is proven equivalent (`s.token` is reset to
+  `null` in `finally` of every `post()` exchange).
+- TS mutants on P65 tests and previously surviving needles (`mutation_probe.py`, green full-file or
+  full-suite baselines): 5/5 `killed-assert`, each failing only the intended test (`PP-05`
+  decode-time env-key filter removal; `WF-12` `sourceLanguage` inner-scope check removal; `CT-09`
+  `dispatched !== undefined` branch bypass; `DP-10` combined workspace-binding `||` condition on
+  post-P58 tests; `EX-07` `native-context-policy` `p.platform !== "linux"` on its own policy suite).
+- Separately measured CD-04 two-file symmetric rename of `proposals.principalId` in both
+  `CoreRecordCodec` and `CoreSnapshotCodec` (`M-CD04-symmetric-proposals-rename`): `killed-behavioral`
+  (10/0 baseline → 8/2 mutant; fails the literal 12-family field-key oracle and per-family rename refusal).
+
 ## P64 — AU-10 matrix row 9 transport and client redirect pins from mutation probe (2026-12-27)
 
 Continuation of P48–P63 under the owner's instruction «Коммить и доводи покрытие контрактов до
