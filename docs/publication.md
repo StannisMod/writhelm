@@ -1,5 +1,55 @@
 # Publication policy
 
+## P54 — H1-06/EV-09 native reviewer principal-exclusion bug fix and K6 contract pins (2026-12-27)
+
+Continuation of P48–P53 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/main/kotlin/dev/writhelm/core/work/WorkReduction.kt`,
+  `backend/server/src/main/kotlin/dev/writhelm/core/work/WorkVerification.kt` and
+  `backend/server/src/main/kotlin/dev/writhelm/core/work/WorkState.kt` — confirmed code bug fix under
+  the unchanged contracts H1-06 («no ... original producer or merely renamed role/session may
+  independently verify») and EV-09 («renaming a role/session ... is not independence»), and matching
+  the already-implemented `nonAuthorCandidate` (ExecutionDescriptors.kt) and mechanical checks:
+  native reviewer paths compared only `executionId`, admitting a reviewer sharing the result
+  producer's `principalId` under a fresh session/execution. Added native `principalId` exclusion at:
+  `bind` reducer (`INVALID_BINDING`, in frozen `bind_assignment` vocabulary), `submit_verification_report`
+  reducer (`INVALID_SUBJECT`), `acceptanceChecks` (`report.reviewer.principalId !in authors`, where
+  `authors` for native results is `setOf(producer.principalId)`), and `WVerificationReportsPayload`
+  graph audit on restore. No schema, wire format or contract text changed.
+- `backend/server/src/test/kotlin/dev/writhelm/core/work/AuthorExclusionContractPinTest.kt` — K6 pin
+  suite extended from 4 to 7 tests (H1-06): candidate/gate/inherited-gate exclusion by principalId and
+  executionId, reserve execution exclusion, positive independent reviewer journey through real
+  reserve→bind→start→observe→report and restore, plus 3 new principalId tests (bind domain refusal with
+  unchanged H and independent-principal control; submit_verification_report domain refusal on an
+  isolated derived state with unchanged H; restore graph audit refusal on a consistently forged
+  binding+assignment+report graph while the honest graph restores cleanly).
+- `backend/server/src/test/kotlin/dev/writhelm/core/store/CanonicalJournalContractPinTest.kt` — K6
+  pin suite (3 tests) over real `GitCommandStore` and read-only `/usr/bin/git` pinning WS-01, EV-07 and
+  H1-01 store boundaries: commit C with exactly one parent H carrying record and receipt together
+  (journalVersion=3, validatedAt=H), byte-identical superseded H, settled replay adding no commit
+  (`commandReplayed=true`), linear first-parent append, frozen canonical path prefixes (no DB/dump/
+  export/transcript artifacts), frozen reference/body key shapes, and real `ServiceHeartbeat` outside
+  store root that never moves the head.
+- This `docs/publication.md` amendment.
+
+Measured verification before commit:
+- RED on unmodified `src/main`: the 3 new principalId tests failed because no exception was thrown
+  (`bind` bound, `submit_report` persisted report, `restore` accepted forged graph; 4 pre-existing
+  tests passed, 0 skipped). After the fix: 7/7 pass and all related regression classes
+  (`ReviewGateLineageTest`, `ReviewerHandoffRemediationTest`, `TaskStagesTest`,
+  `WorkTransitionContractTest`) pass — 41/41 total, 0 skipped.
+- 3 shadow-classpath mutants disabling one layer at a time (bind principalId bypass while report/graph
+  checks stay active; report reducer principalId bypass while bind/graph stay active; report graph
+  principalId bypass while both reducers stay active) were all measured `killed-behavioral` (3/3).
+- `CanonicalJournalContractPinTest`: 3/3 pass, 0 skipped (combined K6 run 7/7 before principalId
+  extension, 10/10 counting final suites: 7 AuthorExclusion + 3 CanonicalJournal verified).
+
+All P48–P53 exclusions and held gates remain in force (`RecoveryDriver.kt`, `.private/**`, `build/**`
+excluded; native principal gap at `reserve` remains schema-bound to executionId by WExecutionIntent
+and is enforced at bind/report/acceptance/restore).
+
 ## P53 — Project-preparation, H1 surface/packet, TASK-02 custody and API-06 pins (2026-12-27)
 
 Continuation of P48–P52 under the owner's instruction «Коммить и доводи покрытие контрактов до

@@ -260,7 +260,7 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
                 val plan=h.governingVerificationPlan(d.task,d.plan)
                 workRequire(plan.gates.filterNot {it.deferred}.all {it.id in d.gateIds},WorkProblem.INCOMPLETE_HANDOFF)
             }
-            d.subjects.forEach { workRequire((resolve(it,WorkFamily.RESULTS).payload as WResultsPayload).value.producer.executionId!=a.execution!!.executionId,WorkProblem.INVALID_SUBJECT) }
+            d.subjects.forEach { val producer=(resolve(it,WorkFamily.RESULTS).payload as WResultsPayload).value.producer; workRequire(producer.executionId!=a.execution!!.executionId && producer.principalId!=a.execution!!.principalId,WorkProblem.INVALID_SUBJECT) }
             source(d.freshContextBasis);d.readOnlySnapshotBasis.forEach(::source)
             put(v.key,WVerificationReportsPayload(WVerificationReports(d.task,d.assignment,a.execution!!,d.subjects,d.plan,d.gateIds,d.freshContextBasis,d.readOnlySnapshotBasis,d.findings,d.evidence,d.report,d.limits))) }
         is CRecordEvidenceOperation -> op.value.let { v ->
@@ -309,6 +309,14 @@ internal class WorkTransaction(val h: WorkState,val actor: WorkExecutionInput,va
         val intended=a.intendedExecution
         workRequire(e.executionId==intended.executionId && e.nativeHostId==intended.nativeHostId && e.nativeSessionId==intended.nativeSessionId &&
             v.nativeHostId==e.nativeHostId && v.nativeSessionId==e.nativeSessionId && e.workspaceId==a.workspaceId && v.workspaceId==a.workspaceId,WorkProblem.INVALID_BINDING)
+        // H1-06 / EV-09: a reviewer sharing a reviewed native result producer's principalId on a
+        // fresh executionId (renamed session) is not independent. principalId exists on WExecution
+        // (not on pre-start WExecutionIntent), so enforce it at bind, report, acceptance and graph.
+        a.reviewSubjects.forEach { r ->
+            val subjectPayload=resolve(r,WorkFamily.RESULTS).payload
+            if(subjectPayload is WResultsPayload)
+                workRequire(subjectPayload.value.producer.principalId!=e.principalId,WorkProblem.INVALID_BINDING)
+        }
         val b=put(WorkKey.AssignmentBinding(project,v.assignmentId,a.executionGeneration),WAssignmentBindingsPayload(WAssignmentBindings(a.task,a.manifest,a.profile,e,a.workspaceId,a.requiredResources,a.intendedExecution,a.delegationId!!,a.reviewSubjects)))
         put(key(v.intentId),WNativeIntentsPayload(i.copy(generation=nextGeneration(i.generation),outcome="confirmed",observations=v.observations)),i.generation)
         return changeAssignment(v.assignmentId,a.copy(execution=e,binding=ref(b),state="bound",currentIntent=null))

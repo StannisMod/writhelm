@@ -62,7 +62,8 @@ internal fun WorkState.acceptanceChecks(v: WAcceptances,plan: WVerificationPlans
     val reports=v.reports.map { reference ->
         val report=(resolve(reference).payload as? WVerificationReportsPayload)?.value ?: throw WorkFault(WorkProblem.INVALID_REFERENCE)
         workRequire(v.result in report.subjects && report.reviewer.executionId!=producerExecution &&
-            (result !is WMechanicalResultsPayload || report.reviewer.principalId !in authors && report.task==v.task && report.plan==v.verificationPlan),WorkProblem.INVALID_SUBJECT)
+            report.reviewer.principalId !in authors &&
+            (result !is WMechanicalResultsPayload || report.task==v.task && report.plan==v.verificationPlan),WorkProblem.INVALID_SUBJECT)
         reference to report
     }
     val dispositions=v.dispositions.map { (resolve(it).payload as? WDispositionsPayload)?.value ?: throw WorkFault(WorkProblem.INVALID_REFERENCE) }

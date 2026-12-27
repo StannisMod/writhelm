@@ -445,6 +445,7 @@ internal class WorkState private constructor(
                     v.subjects.forEach { subject ->
                         val result=resolve(subject).payload
                         if(result is WMechanicalResultsPayload)graph(v.reviewer.executionId!=result.value.producer.executionId && v.reviewer.principalId !in result.value.authorship.authors)
+                        else if(result is WResultsPayload)graph(v.reviewer.executionId!=result.value.producer.executionId && v.reviewer.principalId!=result.value.producer.principalId)
                     }
                     val plan=(required(WorkFamily.VERIFICATION_PLANS,v.plan).payload as WVerificationPlansPayload).value
                     graph(v.gateIds.all { gate ->plan.gates.any { it.id==gate } }) }
