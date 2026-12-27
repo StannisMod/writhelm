@@ -1,5 +1,99 @@
 # Publication policy
 
+## P58 — Execution isolation and dispatch authority TS pins: EX-01/02/04–07, DP-04/07/08/10 (2026-12-27)
+
+Continuation of P48–P57 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths (and their `!`
+exceptions in `.gitignore`):
+
+- `adapters/opencode/tests/execution-isolation-pin.test.ts` — new AGPL-3.0-only `node:test` suite
+  (10 tests) with real custody/git/subprocess child checks:
+  (a) `EX-01`: `observePreparationProfile` reports honest `E-COOP-1`/`linux`/`unqualified` pilot profile
+      with exact six cooperative workspace permissions and session identity recheck; and
+      `executionDeploymentSelection` accepts only `E-COOP-1` bundle, refusing `E-SANDBOX-1` label with
+      zero filesystem effects;
+  (b) `EX-02`/`EX-04`: `LinuxNativeCustody.requireOutside`/`initialize` refuse both nesting directions,
+      symlinked roots and symlinked/0777 ancestors; retained originals are `0o600` owner-only,
+      idempotent on identical bytes, refuse changed bytes, chmod-writable (`mode & 0o077`) and
+      hardlinked (`nlink != 1`) reads with original identity unchanged;
+  (c) `EX-04`: `retainAndPublishReviewInputs` retains exact judgment original bytes before publishing
+      settled commands, returns `review-inputs-recorded` with `integrationAllowed:false`, refuses
+      changed judgment/tampered selection/non-applicable entries with zero sends;
+  (d) `EX-05`: retained R1 snapshot (commit/tree/ref/file bytes) stays immutable and exact while live
+      worktree advances to R2; `NativeCandidateReviewLifecycle` reconciles held start via the same
+      `startId` with byte-identical `selectionJSON` (exactly one native prompt — idempotent
+      reconciliation, never a fresh dispatch) and refuses R2-tree attribution/integration;
+  (e) `EX-06`: `restoreRetainedWorkerSessions` recovers healthy retained assignments and on lost
+      connection/changed binding holds attached sessions as `state:"held"` (never claimed stop/release);
+  (f) `EX-07`: `executionDeploymentSelection` refuses `platform:"win32"` bundle with zero filesystem
+      effects; in a spoofed-`win32` child process `openProtected` throws `UNSUPPORTED_PLATFORM` and
+      custody/passive prepare refuse with native-unavailable before any filesystem effect.
+- `adapters/opencode/tests/dispatch-authority-pin.test.ts` — new AGPL-3.0-only `node:test` suite
+  (12 tests) over real loopback service/custody/git where noted:
+  (a) `DP-04`/`EX-01`: `receiverCreatePermissions`/`nativeProfilePermissions` deny-all baseline first,
+      canonical vocabulary only, `external_directory`/`subagent` denied, four writhelm tools allowed
+      from creation, reviewer `edit`/`shell`/`execute` ending denied, non-Linux profile refused;
+      `deliverNativeAssignmentContext` installs only `^writhelm-[a-z0-9-]+$` packet entries via
+      `instructions.entry.put` (`executionGranted:false`, owner secret never leaks, no redundant
+      rewrite); `assignmentContext` transport closed frame refuses `pid`/`startTime`/
+      `executableDigest`/`ownerTokenSecret`; lost/refusing service contact (503 → read hold, 403 → no
+      channel, unreachable → sanitized hold) grants no new authority;
+  (b) `DP-10`: `NativeCredentialRegistry.bind` joins credential/service identity/exact session and
+      workspace before persisting session record; refused binding persists nothing;
+      non-vacuous single-factor negatives for `statusSession`, `executionGeneration`, SDK directory,
+      workspace inside custody root, `workRoot` containing custody root (`requireOutside`) and symlinked
+      `workRoot` both when SDK reports physical root and symlink path (each paired with a positive
+      control); host restart with new epoch rechecks session/authority without rewriting history;
+  (c) `DP-07`/`DP-10`: `NativeCandidateReviewLifecycle` keeps produced/review-pending/review-recorded/
+      review-blocked phases distinct with `integrationAllowed:false` and refuses R2 attribution;
+      `NativeAutomaticCandidateReview.prepare` refuses basis/candidate mismatch before any retain/send;
+  (d) `DP-08`/`EX-02`: `NativeRoleContinuation.recoveryStatus` exposes `dispatch-unknown` with exact
+      selector and preserve-claims/do-not-resend actions, `effectsAsserted:false`,
+      `permissionsGranted:false`, no prompt text leak; in-harness `servicePanel`/`workPanel` render
+      literal `STOPPING` and "not physical completion" without actions; `OrderOpenDelivery` shows token
+      once and never re-opens on poll until explicit new request; lost passive receiver
+      `session.create` ack reconciles exact retained receiver once with no model wake.
+- `.gitignore` — `!` exceptions for the two new test files above.
+- This `docs/publication.md` amendment.
+
+Measured parent verification before commit:
+- `tsc6` on `src/` and `tests/`: 0 errors.
+- Clean `env -i` run of both compiled suites (`--test-concurrency=1`): **22 pass, 0 fail, 0 skipped**.
+- Parent mutation probes (`mutation_probe.py`, isolated `/dev/shm` scratch copies, pristine baseline
+  verified green first, `baseFail=[]`): **11 single-module mutants `killed-assert`** — `EX-01`
+  assurance bypass, `EX-02/04` custody `mode & 0o077` bypass, `DP-04` reviewer write-deny bypass,
+  `EX-05/DP-07` candidate-tree binding bypass (killed by BOTH suites), `DP-08` `effectsAsserted:true`,
+  `nativeProfilePermissions` `platform !== "linux"` gate bypass, and five `DP-10` `bind` branch mutants
+  (`actual.location.directory !== physical`, `physical !== path.resolve(workRoot)`,
+  `identity.executionGeneration !== subject.executionGeneration`, `current.nativeSessionId !== sessionID`,
+  `this.#custody.requireOutside(physical)`).
+- Test-quality defect found and fixed by parent via mutation testing: the original `DP-10` refusal loop
+  called `bind("ses_pin_refused", ...)` while `knobs.statusSession` reset to `"ses_pin_worker"`, so every
+  iteration refused on `current.nativeSessionId !== sessionID` before reaching its target condition
+  (3 single-branch mutants survived). After pairing each negative with a positive control and matching
+  `statusSession`, all five `bind` branch mutants are `killed-assert` and baseline is 22/22 green.
+  Also note: `EX-07` `platform` gate has two independent checks on the `executionDeploymentSelection`
+  path (`nativeProfilePermissions` and `decodeNativeContextPolicy`); removing only one is redundant
+  defense-in-depth (survives), while removing BOTH simultaneously kills `EX-07` (`not ok` on EX-07
+  test) and the `nativeProfilePermissions` layer alone is killed by `dispatch-authority-pin`.
+
+Honest non-promotion / remaining partial subparts (NOT claimed closed by this commit alone):
+- `EX-04`: read-only `0o444` snapshot files on disk and separate writable report/scratch/build output
+  directories are not materialized by audited modules (custody `0o600` level pinned only).
+- `EX-05`: authorized integration changes from an accepted result — review side pinned `integrationAllowed:false`,
+  actual service integration command path outside these modules.
+- `EX-06`: quarantine/revocation as confirmed physical shutdown/resource isolation is not implemented;
+  only honest `state:"held"` blocking records pinned.
+- `EX-07`: positively qualified Windows/macOS native adapters do not exist; only fail-closed refusal
+  pinned (held cross-OS qualification gate).
+- `DP-04`: replaced-generation full resume/submit refusal through `initialContext`/packet stale-generation
+  path outside these modules (generation exactness pinned at binding and review-subject layers).
+- `DP-08`: exclusive resource-claim acquisition visibility (`DP-01` service surface) and full
+  pause/resume/rebind control flow outside these modules.
+
+All P48–P57 exclusions and held gates remain in force.
+
 ## P57 — K2 real-store/knowledge pins: PB-02, PB-03, K-APP-04/05/06, AU-09, WF-08, WF-09 (2026-12-27)
 
 Continuation of P48–P56 under the owner's instruction «Коммить и доводи покрытие контрактов до

@@ -360,3 +360,7 @@
 !/adapters/opencode/tests/project-preparation-pin.test.ts
 !/adapters/opencode/tests/h1-surface-and-packet-pin.test.ts
 !/adapters/opencode/tests/owner-order-custody-and-presenter-pin.test.ts
+
+# P58: EX/DP contract pins verified by parent (22/22 pass, killed mutants, local commit only).
+!/adapters/opencode/tests/execution-isolation-pin.test.ts
+!/adapters/opencode/tests/dispatch-authority-pin.test.ts
