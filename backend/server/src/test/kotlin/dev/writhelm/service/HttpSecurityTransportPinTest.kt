@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package dev.writhelm.service
+
+import dev.writhelm.core.app.AppFixture
+import dev.writhelm.core.app.plannerKey
+import dev.writhelm.core.app.plannerToken
+import dev.writhelm.core.app.project
+import dev.writhelm.core.app.readerToken
+import dev.writhelm.core.app.revision
+import dev.writhelm.core.app.storeId
+import dev.writhelm.core.auth.CredentialVerifier
+import dev.writhelm.core.codec.*
+import dev.writhelm.core.knowledge.*
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
+import java.net.InetAddress
+import java.net.Socket
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.util.UUID
+import kotlin.test.*
+
+/** Real-socket and real-HTTP transport pins for the security admission surface of HttpAdapter.
+ * Every negative case checks (1) the exact HTTP status, (2) that the authoritative store state
+ * (access basis plus revision/request/resolution/whole-record counts) is unchanged, and
+ * (3) that no response body discloses the bearer secret. Each test keeps a positive control
+ * with a valid token on the same server. Servers bind loopback port 0 only; the actual port is
+ * learned from the engine connectors and the adapter is installed into the started application. */
+@Timeout(60)
+class HttpSecurityTransportPinTest {
+    @Test fun authorizationVariantsRefuseUniformlyBeforeBodyParsing()=HttpPinServer().use { s ->
+        val secret=plannerToken.substringAfterLast('.')
+        val before=HttpPinState(s.f)
+        val ok=s.call("POST","/api/v1/reads",listProjectsBody)
+        assertEquals(200,ok.statusCode(),ok.body())
+        assertFalse(ok.body().contains(secret))
+        val missing=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=null)
+        assertEquals(401,statusOf(missing))
+        assertTrue(bodyOf(missing).contains("\"code\":\"UNAUTHENTICATED\""),bodyOf(missing))
+        val duplicate=s.raw("POST","/api/v1/reads",listOf("Authorization: Bearer $plannerToken","Authorization: Bearer $plannerToken"),listProjectsBody,token=null)
+        assertEquals(401,statusOf(duplicate))
+        val joined=s.raw("POST","/api/v1/reads",listOf("Authorization: Bearer $plannerToken, Bearer $plannerToken"),listProjectsBody,token=null)
+        assertEquals(401,statusOf(joined))
+        // Secret bytes stay case-sensitive: the first base64url letter is upper case, flip it.
+        val flippedToken=plannerToken.dropLast(secret.length)+"b"+secret.substring(1)
+        val flipped=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=flippedToken)
+        assertEquals(401,statusOf(flipped))
+        assertTrue(bodyOf(flipped).contains("\"code\":\"UNAUTHENTICATED\""),bodyOf(flipped))
+        val idOnly=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token="wh1.$storeId.$plannerKey")
+        assertEquals(401,statusOf(idOnly))
+        val unknownCredentialToken=CredentialVerifier.token(storeId,UUID.randomUUID(),ByteArray(32) { 7 })
+        val unknownCredential=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=unknownCredentialToken)
+        assertEquals(401,statusOf(unknownCredential))
+        val foreignStoreToken=CredentialVerifier.token(UUID(0,999L),plannerKey,ByteArray(32) { 6 })
+        val foreignStore=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=foreignStoreToken)
+        assertEquals(401,statusOf(foreignStore))
+        // Authentication admission wins over an unbounded declared body: 401, never 413 or 415.
+        val declared=s.raw("POST","/api/v1/reads",listOf("Content-Length: 99999999"),"",token=foreignStoreToken)
+        assertEquals(401,statusOf(declared))
+        val refusals=bodyOf(missing)+bodyOf(duplicate)+bodyOf(joined)+bodyOf(flipped)+bodyOf(idOnly)+bodyOf(unknownCredential)+bodyOf(foreignStore)+bodyOf(declared)
+        assertFalse(refusals.contains(secret))
+        assertFalse(refusals.contains(plannerToken))
+        assertFalse(refusals.contains(plannerKey.toString()))
+        before.assertUnchanged(HttpPinState(s.f))
+    }
+    @Test fun hostOriginAndCredentialRouteMisuseRefuseBeforeDispatch()=HttpPinServer().use { s ->
+        val secret=plannerToken.substringAfterLast('.')
+        val before=HttpPinState(s.f)
+        val foreignHost=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,host="evil.example.com")
+        assertEquals(403,statusOf(foreignHost))
+        val wrongPortHost=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,host="127.0.0.1:1")
+        assertEquals(403,statusOf(wrongPortHost))
+        val nullOrigin=s.call("POST","/api/v1/reads",listProjectsBody,headers=listOf("Origin" to "null"))
+        assertEquals(403,nullOrigin.statusCode())
+        val foreignOrigin=s.call("POST","/api/v1/reads",listProjectsBody,headers=listOf("Origin" to "http://evil.example.com"))
+        assertEquals(403,foreignOrigin.statusCode())
+        // A credential-bearing query alternative is refused even with a valid bearer header.
+        val queryToken=s.call("POST","/api/v1/reads?token=$secret",listProjectsBody)
+        assertEquals(403,queryToken.statusCode())
+        val cookieToken=s.call("POST","/api/v1/reads",listProjectsBody,headers=listOf("Cookie" to "token=$secret"))
+        assertEquals(403,cookieToken.statusCode())
+        val forwardedIdentity=s.call("POST","/api/v1/reads",listProjectsBody,headers=listOf("X-Forwarded-For" to "127.0.0.2","X-Forwarded-User" to "owner"))
+        assertEquals(403,forwardedIdentity.statusCode())
+        val forwarded=s.call("POST","/api/v1/reads",listProjectsBody,headers=listOf("Forwarded" to "for=192.0.2.60"))
+        assertEquals(403,forwarded.statusCode())
+        // Absent Origin is allowed for the same authenticated nonbrowser handling.
+        val plain=s.call("POST","/api/v1/reads",listProjectsBody)
+        assertEquals(200,plain.statusCode())
+        val refusals=bodyOf(foreignHost)+bodyOf(wrongPortHost)+nullOrigin.body()+foreignOrigin.body()+queryToken.body()+cookieToken.body()+forwardedIdentity.body()+forwarded.body()
+        assertTrue(refusals.contains("\"code\":\"FORBIDDEN\""))
+        assertFalse(refusals.contains(secret))
+        assertFalse(refusals.contains(plannerToken))
+        before.assertUnchanged(HttpPinState(s.f))
+    }
+    @Test fun routeMethodMediaAndProtocolSurfaceAreExact()=HttpPinServer().use { s ->
+        val secret=plannerToken.substringAfterLast('.')
+        val before=HttpPinState(s.f)
+        val getCommands=s.call("GET","/api/v1/commands")
+        assertEquals(405,getCommands.statusCode())
+        val getReads=s.call("GET","/api/v1/reads")
+        assertEquals(405,getReads.statusCode())
+        val getMcp=s.call("GET","/mcp")
+        assertEquals(405,getMcp.statusCode())
+        val putMcp=s.call("PUT","/mcp","{}")
+        assertEquals(405,putMcp.statusCode())
+        val deleteReads=s.call("DELETE","/api/v1/reads")
+        assertEquals(405,deleteReads.statusCode())
+        val unknownPath=s.call("POST","/api/v1/bogus","{}")
+        assertEquals(404,unknownPath.statusCode())
+        val wrongMedia=s.call("POST","/api/v1/reads",listProjectsBody,media="text/plain")
+        assertEquals(415,wrongMedia.statusCode())
+        val encodedBody=s.call("POST","/api/v1/reads",listProjectsBody,headers=listOf("Content-Encoding" to "gzip"))
+        assertEquals(415,encodedBody.statusCode())
+        val missingStreamAccept=s.call("POST","/mcp",httpMcpInitializeBody,headers=listOf("Accept" to "application/json"))
+        assertEquals(406,missingStreamAccept.statusCode())
+        val positive=s.call("POST","/api/v1/reads",listProjectsBody)
+        assertEquals(200,positive.statusCode())
+        val refusals=getCommands.body()+getReads.body()+getMcp.body()+putMcp.body()+deleteReads.body()+unknownPath.body()+wrongMedia.body()+encodedBody.body()+missingStreamAccept.body()
+        assertTrue(refusals.contains("\"code\":\"INVALID_INPUT\""))
+        assertTrue(refusals.contains("\"code\":\"NOT_FOUND\""))
+        assertFalse(refusals.contains(secret))
+        before.assertUnchanged(HttpPinState(s.f))
+    }
+    @Test fun ingressBudgetsRefuseBeforeBodyReading()=HttpPinServer().use { s ->
+        val secret=plannerToken.substringAfterLast('.')
+        val before=HttpPinState(s.f)
+        // Aggregate header bytes beyond 16384 with every line under the engine line limit.
+        val pads=(1..4).map { n -> "X-Pad-$n: "+"a".repeat(6000) }
+        val aggregate=s.raw("POST","/api/v1/reads",pads,listProjectsBody)
+        assertEquals(413,statusOf(aggregate))
+        assertTrue(bodyOf(aggregate).contains("\"code\":\"INGRESS_TOO_LARGE\""),bodyOf(aggregate))
+        // A single header line beyond 8192 is refused by the HTTP engine or the adapter boundary.
+        val oversizedLine=s.raw("POST","/api/v1/reads",listOf("X-Pad-Huge: "+"a".repeat(9000)),listProjectsBody)
+        val oversizedStatus=statusOf(oversizedLine)
+        assertTrue(oversizedStatus==400 || oversizedStatus==413,"engine/adapter layering: $oversizedStatus")
+        val readsLength=s.raw("POST","/api/v1/reads",listOf("Content-Type: application/json","Content-Length: 20000"),"")
+        assertEquals(413,statusOf(readsLength))
+        assertTrue(bodyOf(readsLength).contains("\"code\":\"INGRESS_TOO_LARGE\""),bodyOf(readsLength))
+        val commandsLength=s.raw("POST","/api/v1/commands",listOf("Content-Type: application/json","Content-Length: "+(9*1024*1024)),"")
+        assertEquals(413,statusOf(commandsLength))
+        // Media admission precedes the length budget: wrong type plus huge length is 415.
+        val mediaFirst=s.raw("POST","/api/v1/reads",listOf("Content-Type: text/plain","Content-Length: 20000"),"")
+        assertEquals(415,statusOf(mediaFirst))
+        val positive=s.call("POST","/api/v1/reads",listProjectsBody)
+        assertEquals(200,positive.statusCode())
+        val oversizedRefusals=bodyOf(aggregate)+bodyOf(readsLength)+bodyOf(commandsLength)+bodyOf(mediaFirst)
+        assertFalse(oversizedRefusals.contains(secret))
+        before.assertUnchanged(HttpPinState(s.f))
+    }
+    @Test fun absentExactReadsAre404AndDigestMismatchIs400()=HttpPinServer().use { s ->
+        val secret=plannerToken.substringAfterLast('.')
+        val first=revision(30)
+        val other=revision(31)
+        s.f.propose(first)
+        s.f.propose(other)
+        val before=HttpPinState(s.f)
+        val absentRequest=s.call("POST","/api/v1/reads",httpReadEnvelope("read_request",obj("id" to uuid(UUID.randomUUID()))))
+        assertEquals(404,absentRequest.statusCode())
+        assertTrue(absentRequest.body().contains("\"code\":\"NOT_FOUND\""),absentRequest.body())
+        val absentRevision=s.call("POST","/api/v1/reads",httpReadEnvelope("read_revision",
+            obj("revisionKey" to revisionKey(RevisionKey(DocumentKey(project,UUID.randomUUID()),UUID.randomUUID())),"revisionDigest" to digest(other.digest))))
+        assertEquals(404,absentRevision.statusCode())
+        assertTrue(absentRevision.body().contains("\"code\":\"NOT_FOUND\""),absentRevision.body())
+        val digestMismatch=s.call("POST","/api/v1/reads",httpReadEnvelope("read_revision",
+            obj("revisionKey" to revisionKey(first.key),"revisionDigest" to digest(other.digest))))
+        assertEquals(400,digestMismatch.statusCode())
+        assertTrue(digestMismatch.body().contains("\"code\":\"INVALID_INPUT\""),digestMismatch.body())
+        val exact=s.call("POST","/api/v1/reads",httpReadEnvelope("read_revision",
+            obj("revisionKey" to revisionKey(first.key),"revisionDigest" to digest(first.digest))))
+        assertEquals(200,exact.statusCode())
+        val data=StrictJson.decode(exact.body().toByteArray()).fields("formatVersion","kind","basis","operation","data").getValue("data")
+        assertEquals(first.content.text(),(data as JObject).entries.getValue("body").string())
+        val absentRefusals=absentRequest.body()+absentRevision.body()+digestMismatch.body()
+        assertFalse(absentRefusals.contains(secret))
+        before.assertUnchanged(HttpPinState(s.f))
+    }
+    @Test fun readOnlyCredentialCannotCommandOverTransport()=HttpPinServer().use { s ->
+        val command=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(30)))).decodeToString()
+        val before=HttpPinState(s.f)
+        val refused=s.call("POST","/api/v1/commands",command,token=readerToken)
+        assertEquals(403,refused.statusCode())
+        assertTrue(refused.body().contains("\"code\":\"FORBIDDEN\""),refused.body())
+        assertFalse(refused.body().contains(readerToken.substringAfterLast('.')))
+        // No revision and no rejection receipt were allocated by the refused command.
+        before.assertUnchanged(HttpPinState(s.f))
+        val accepted=s.call("POST","/api/v1/commands",command)
+        assertEquals(200,accepted.statusCode())
+        assertTrue(accepted.body().contains("\"commandReplayed\":false"),accepted.body())
+        val after=HttpPinState(s.f)
+        assertEquals(before.revisions+1,after.revisions)
+        assertEquals(before.requests,after.requests)
+        assertEquals(before.resolutions,after.resolutions)
+        val readerRead=s.call("POST","/api/v1/reads",listProjectsBody,token=readerToken)
+        assertEquals(200,readerRead.statusCode())
+    }
+}
+
+/** One real CIO engine bound to an ephemeral loopback port. The adapter profile needs the actual
+ * port, so routing is installed into the started application after the connectors resolve. */
+private class HttpPinServer: AutoCloseable {
+    val f=AppFixture()
+    val engine=embeddedServer(CIO,host="127.0.0.1",port=0) { }.start(wait=false)
+    val port:Int=runBlocking { engine.engine.resolvedConnectors().first().port }
+    val origin="http://127.0.0.1:$port"
+    val adapter=HttpAdapter(WrithelmService(f.app),HttpProfile(origin))
+    private val client=HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).connectTimeout(java.time.Duration.ofSeconds(5)).build()
+    init { adapter.install(engine.application) }
+    fun call(method: String,path: String,body: String="",token: String=plannerToken,media: String="application/json",
+        headers: List<Pair<String,String>> = emptyList()): HttpResponse<String> {
+        val builder=HttpRequest.newBuilder(URI(origin+path)).timeout(java.time.Duration.ofSeconds(20))
+            .header("Authorization","Bearer $token").header("Content-Type",media)
+        headers.forEach { (k,v) -> builder.header(k,v) }
+        val publisher=if(body.isEmpty())HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString(body)
+        return client.send(builder.method(method,publisher).build(),HttpResponse.BodyHandlers.ofString())
+    }
+    /** Hand-written HTTP/1.1 for cases the standard client cannot express (raw Host, duplicate
+     * headers, declared lengths). Always Connection: close and a bounded read timeout. */
+    fun raw(method: String,path: String,headers: List<String>,body: String="",token: String?=plannerToken,
+        host: String="127.0.0.1:$port"): String {
+        val head=buildString {
+            append(method);append(' ');append(path);append(" HTTP/1.1\r\n")
+            append("Host: ").append(host).append("\r\n")
+            token?.let { append("Authorization: Bearer ").append(it).append("\r\n") }
+            if(body.isNotEmpty())append("Content-Type: application/json\r\nContent-Length: ").append(body.toByteArray().size).append("\r\n")
+            headers.forEach { append(it);append("\r\n") }
+            append("Connection: close\r\n\r\n")
+        }
+        return Socket(InetAddress.getByName("127.0.0.1"),port).use { socket ->
+            socket.soTimeout=10_000
+            socket.getOutputStream().write((head+body).toByteArray())
+            socket.getOutputStream().flush()
+            // Half-close: the engine's request pipeline completes a body copy at EOF, so the
+            // server can finish the exchange and close even when the declared length was never sent.
+            socket.shutdownOutput()
+            socket.getInputStream().readBytes().decodeToString()
+        }
+    }
+    override fun close() {
+        runBlocking { adapter.mcp.close() }
+        engine.stop(0,5000)
+        client.close()
+        f.close()
+    }
+}
+
+private fun statusOf(response: String): Int {
+    val line=response.substringBefore("\r\n")
+    return line.split(" ").getOrNull(1)?.toIntOrNull() ?: fail("unparseable status line: $line")
+}
+private fun bodyOf(response: String)=response.substringAfter("\r\n\r\n","")
+
+/** Authoritative state snapshot: access basis plus core record cardinalities. */
+private class HttpPinState(f: AppFixture) {
+    private val view=f.app.captureRead(plannerToken)
+    val basis=view.access.basis
+    private val snapshot=view.workflow.snapshot()
+    val revisions=snapshot.revisions.size
+    val requests=snapshot.requests.size
+    val resolutions=snapshot.resolutions.size
+    val records=CoreRecordCodec.records(snapshot).toList().size
+    fun assertUnchanged(later: HttpPinState) {
+        assertEquals(basis,later.basis,"authoritative basis moved")
+        assertEquals(revisions,later.revisions,"revision records moved")
+        assertEquals(requests,later.requests,"request records moved")
+        assertEquals(resolutions,later.resolutions,"resolution records moved")
+        assertEquals(records,later.records,"core record count moved")
+    }
+}
+
+private val listProjectsBody=StrictJson.encode(obj("formatVersion" to num(1),"projectId" to JNull,
+    "operation" to str("list_projects"),"subject" to obj("cursor" to JNull,"pageSize" to num(8)))).decodeToString()
+private val httpMcpInitializeBody="""{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"k4-pin-client","version":"1"}}}"""
+private fun httpReadEnvelope(op: String,subject: JsonValue): String=
+    StrictJson.encode(obj("formatVersion" to num(1),"projectId" to uuid(project),"operation" to str(op),"subject" to subject)).decodeToString()

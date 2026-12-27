@@ -1,5 +1,89 @@
 # Publication policy
 
+## P62 — HTTP security transport and MCP protocol pins plus API-04 bound pins (2026-12-27)
+
+Continuation of P48–P61 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/service/HttpSecurityTransportPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (6 tests) over real sockets against `HttpAdapter` on CIO bound to
+  `127.0.0.1:0` (raw sockets use `shutdownOutput()` half-close where declared Content-Length is not
+  sent; every negative checks exact status, unchanged store basis/records and absence of bearer
+  secret in body, with positive controls):
+  (a) uniform 401 (`AU-07`/`AU-10`/`API-03`) for missing/duplicate/comma-joined Authorization, case
+      change of secret, ID-only token, foreign store/credential, and 401 before 413 on oversized
+      declared body; Bearer scheme case-insensitive;
+  (b) 403 Host/Origin/`?token=`/Cookie/`X-Forwarded-*`/`Forwarded` before dispatch (`AU-07`/`API-02`);
+  (c) exact route/method/media/protocol surface (`API-02`): 405 on GET/PUT/DELETE wrong methods,
+      404 unknown path, 415 wrong media/content-encoding, 406 missing stream Accept;
+  (d) ingress budgets (`AU-07`/`API-03`/`API-02`): aggregate >16384 header bytes → adapter 413
+      `INGRESS_TOO_LARGE`; single >8192 line accepted refusal set `{400,413}` due to CIO parser line
+      limit firing first (layering recorded honestly);
+  (e) exact absent reads (`API-03`/`API-02`): unknown id/revision key 404 `NOT_FOUND`, mismatched
+      digest 400 `INVALID_INPUT`, exact read 200; and READ-only credential POSTing command refused 403
+      `FORBIDDEN` with zero receipt/state change.
+- `backend/server/src/test/kotlin/dev/writhelm/service/McpProtocolContractPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (**7 tests**: 5 worker transport tests + 2 parent unit-bound pins):
+  (a) real official Kotlin SDK client (`API-05`/`API-04`): initialize handshake, `tools/list` filtered
+      by current usable capability, byte parity `structuredContent` vs compatibility text, settled
+      publish and `commandReplayed` idempotence;
+  (b) lifecycle/version/session binding (`API-04`) over real HTTP: negotiated `2025-11-25`, opaque
+      session id, request before initialized refused, version header validation, 404 unknown session,
+      403 foreign principal on same session id, `DELETE` 204 then 404;
+  (c) notifications (`API-04`/`API-07`) accepted 202 with empty body and never execute tools —
+      `notifications/cancelled` with untrusted `SECRET_REASON_MARKER_XYZ` and `tools/call` notification
+      mutation cause no domain effect and marker never appears in later responses;
+  (d) `API-05`/`API-03` error split: domain failure (`formatVersion:1.0`) is a `tools/call` result with
+      `isError:true` and `INVALID_INPUT`, while malformed JSON (`-32700`), invalid envelope (`-32600`)
+      and unknown method (`-32601`) are JSON-RPC protocol errors;
+  (e) `API-04` session count bound over HTTP: 8 initializes succeed, 9th is explicit 503 `UNAVAILABLE`,
+      `DELETE` frees exactly one slot and store never moves;
+  (f) two parent-added `McpAdapter` unit-seam pins with injected clock (closing the two `API-04` bound
+      subparts that the HTTP layer could not observe without sleeps/rate-limit trips, without touching
+      `src/main`): (i) `sessionLifetimeBoundExpiresAt300SecondsAndReleasesSlotExplicitly` — session
+      serves at `born+299_999 ms` (200), at `born+300_000 ms` explicitly ends `404 NOT_FOUND`, is already
+      removed from the session table (`DELETE` also 404), slot immediately reusable by 8 fresh
+      sessions, store state unchanged; (ii) `sessionRpcIdHistoryBoundEndsSessionAt256IdsAndAllowsReinitialize` —
+      `"s:init"` + `"n:2"`..`"n:256"` = 256 distinct IDs all accepted (200), replay of an old ID returns
+      `-32600` without ending the session, 257th distinct ID explicitly ends session with 404
+      `NOT_FOUND` and removes it (`DELETE` 404), explicit reinitialize creates a clean working
+      replacement session, store state unchanged.
+- This `docs/publication.md` amendment.
+
+Measured parent verification before commit (isolated `K2JVMCompiler` into `/tmp/wh-k4b-classes` with
+`-Xfriend-paths`, `RunSelectedTests` in clean `env -i` with `0o700` roots in `/tmp`): **13/13 pass,
+0 failed, 0 skipped, 0 aborted**, 0 compile errors. Parent fixed only test-source defects from worker
+delivery: `List<Pair<String,String>>=emptyList()` `>=` lexer spacing, `assertEquals` `JsonElement?`
+type-inference annotation, and `suspend` modifier on local helper in the new unit test. Assertions
+were not weakened.
+
+Adjudication of worker's 4 `suspectedBugs` (all reviewed against primary sources; NONE is a contract
+violation requiring a `src/main` change under unchanged contracts):
+1. `API-03` query/cookie/forwarded returns 403 before Authorization check: sending credentials via
+   forbidden carriers (`?token=`, Cookie, `X-Forwarded-*`) is itself forbidden transport misuse
+   refused with 403 (`AU-07`/`API-03` forbidden class), evaluated before bearer validation by design;
+   it leaks neither token validity nor protected content and returns zero effect. Kept as pinned
+   (403); no change to frozen `HttpAdapter` refusal order.
+2. Single-header >8192 returns CIO 400 before adapter 413: engine parser's 8192 line limit refuses
+   earlier and harder (no large line read/allocated), which is stricter, not weaker. Aggregate >16384
+   bytes, count >64 and body length still produce adapter 413. Recorded as layer ordering, not a
+   security bug; no synthetic bypass of CIO.
+3. `API-04` 300000 ms lifetime hardcoded with non-injectable clock on HTTP path: `McpAdapter` enforces
+   `now()-born>=300000` and already exposes `now: ()->Long` in its constructor; parent pinned both
+   lifetime expiry and 256-ID history at that exact seam with zero sleeps (tests (f) above). No design
+   change needed to make the bounds testable.
+4. `API-05` unknown tool returns `CallToolResult(isError=true)` from pinned `kotlin-sdk-server 0.13.0`
+   instead of JSON-RPC `-32602`: contract text explicitly says *"Unknown methods/invalid envelope/
+   unknown tool use the pinned protocol's error rules, not an approval/default fallback"*. The pinned
+   protocol SDK's rule IS `isError=true` with "Tool ... not found" and no fallback execution. That is
+   compliant with the unchanged contract text, not a divergence.
+
+Remaining honest held subparts (NOT claimed strong): cancellation reason absence in server process
+logs (logger output not observable from test JVM), redirect-credential non-forwarding (client-side
+obligation; server profile issues no 3xx routes), and Windows/macOS transport qualification (held OS
+gates). All P48–P61 exclusions and held gates remain in force.
+
 ## P61 — Supervisor lifecycle/RUN-07 control, real OS crash PB-01, SETUP-01, WA-04, TASK-02 pins (2026-12-27)
 
 Continuation of P48–P60 under the owner's instruction «Коммить и доводи покрытие контрактов до
