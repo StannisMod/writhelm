@@ -93,6 +93,43 @@ class HttpSecurityTransportPinTest {
         assertFalse(refusals.contains(plannerKey.toString()))
         before.assertUnchanged(HttpPinState(s.f))
     }
+    @Test fun nonBearerSevenCharPrefixesRefuseBeforeBodyParsingAndLeaveStateUnchanged()=HttpPinServer().use { s ->
+        val secret=plannerToken.substringAfterLast('.')
+        val exact401=StrictJson.encode(obj("formatVersion" to num(1),"kind" to str("error"),"code" to str("UNAUTHENTICATED"))).decodeToString()
+        // RFC 6750 / AU-10 row 9: case-insensitive "bearer" with one space is the only scheme;
+        // a 7-character non-Bearer prefix followed by the exact 121-char token must never be sliced into it.
+        assertEquals(200,statusOf(s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,scheme="bearer")))
+        assertEquals(200,s.call("POST","/api/v1/reads",listProjectsBody).statusCode())
+        val before=HttpPinState(s.f)
+        val prefixed=listOf(
+            s.raw("POST","/api/v1/reads",listOf("Authorization: 1234567$plannerToken"),listProjectsBody,token=null),
+            s.raw("POST","/api/v1/reads",listOf("Authorization: BasicX $plannerToken"),listProjectsBody,token=null),
+            s.raw("POST","/api/v1/reads",listOf("Authorization: BearerX$plannerToken"),listProjectsBody,token=null),
+            s.raw("POST","/api/v1/reads",listOf("Authorization: Digest $plannerToken"),listProjectsBody,token=null),
+            s.raw("POST","/api/v1/reads",listOf("Authorization: $plannerToken"),listProjectsBody,token=null),
+            s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,scheme="Basic")
+        )
+        for(r in prefixed) {
+            assertEquals(401,statusOf(r),r)
+            assertEquals(exact401,bodyOf(r),"byte-identical 401 envelope without credential-existence details")
+        }
+        val declared=s.raw("POST","/api/v1/reads",listOf("Authorization: 1234567$plannerToken","Content-Length: 99999999"),"",token=null)
+        assertEquals(401,statusOf(declared),declared)
+        assertEquals(exact401,bodyOf(declared))
+        val mcpInit="""{"jsonrpc":"2.0","id":"pin-bearer-init","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"bearer-scheme-pin","version":"1"}}}"""
+        val mcpAccept=listOf("Accept: application/json, text/event-stream")
+        assertEquals(200,statusOf(s.raw("POST","/mcp",mcpAccept,mcpInit,token=plannerToken,scheme="Bearer")))
+        val mcpBad=listOf("1234567$plannerToken","BasicX $plannerToken","Digest $plannerToken").map { hdr ->
+            s.raw("POST","/mcp",mcpAccept+listOf("Authorization: $hdr"),mcpInit,token=null)
+        }
+        for(r in mcpBad) {
+            assertEquals(401,statusOf(r),r)
+            assertEquals(exact401,bodyOf(r))
+        }
+        val all=bodyOf(declared)+prefixed.joinToString("") { bodyOf(it) }+mcpBad.joinToString("") { bodyOf(it) }
+        assertFalse(all.contains(secret));assertFalse(all.contains(plannerToken));assertFalse(all.contains(plannerKey.toString()))
+        before.assertUnchanged(HttpPinState(s.f))
+    }
     @Test fun hostOriginAndCredentialRouteMisuseRefuseBeforeDispatch()=HttpPinServer().use { s ->
         val secret=plannerToken.substringAfterLast('.')
         val before=HttpPinState(s.f)

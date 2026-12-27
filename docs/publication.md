@@ -1,5 +1,42 @@
 # Publication policy
 
+## P68 — Non-Bearer seven-character prefix refusal and bearer-scheme bypass mutant kill (2026-12-27)
+
+Continuation of P48–P67 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+Both files below are already tracked; no new paths and no `.gitignore` changes are needed.
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `docs/publication.md` — this P68 amendment record.
+- `backend/server/src/test/kotlin/dev/writhelm/service/HttpSecurityTransportPinTest.kt` — new real-socket
+  test `nonBearerSevenCharPrefixesRefuseBeforeBodyParsingAndLeaveStateUnchanged` in class
+  `HttpSecurityTransportPinTest` (now 12 tests). Positive controls: `Bearer` and case-insensitive
+  `bearer` on `/api/v1/reads` return 200, and `Bearer` `initialize` on `/mcp` with exact
+  `Accept: application/json, text/event-stream` returns 200. Negative cases on real CIO loopback
+  HTTP/1.1 sockets: seven-character non-Bearer prefixes immediately before the exact 121-character
+  token (`1234567<token>`, `BasicX <token>`, `BearerX<token>`, `Digest <token>`), bare token without
+  scheme, and `Basic <token>` all refuse with byte-identical
+  `{"code":"UNAUTHENTICATED","formatVersion":1,"kind":"error"}` HTTP 401; a declared
+  `Content-Length: 99999999` with `1234567<token>` refuses 401 before body reading (never 413/415);
+  `/mcp` with `1234567<token>`, `BasicX <token>` and `Digest <token>` refuses 401 before MCP Accept
+  negotiation (never 406). Response bodies never contain token secret, full token or credential key
+  and authoritative `HttpPinState` (access basis plus revision/request/resolution/core-record
+  counts) is unchanged. Measured motivation: previously surviving shadow mutant
+  `M-K4-AU10-bearer-shape-bypass` (removing the Bearer regex from `HttpAdapter.kt` line 53 while
+  keeping `v.substring(7)` and `v.length > 512`) was misclassified as redundant/equivalent; an
+  isolated shadow probe on real CIO sockets measured pristine 401 versus mutant 200 (returning the
+  project list) on all four seven-character prefixes, mutant 413 versus pristine 401 on the
+  declared-oversize case, and mutant 406 versus pristine 401 on `/mcp` (authentication bypassed).
+  After adding the pin (test-only; `src/main` unchanged), isolated shadow run against pristine main
+  classes gave `HttpSecurityTransportPinTest` 12/12 pass on pristine and killed
+  `M-K4-AU10-bearer-shape-bypass` `12/0 -> 11/1` with only the new test failing. On this updated
+  12-test class, four additional boundary-removal mutants were also killed behaviorally on clean
+  12/0 baselines: Host check off (`11/1`), `X-Forwarded-*`/`Forwarded` check off (`11/1`), query/cookie
+  check off (`10/2`) and duplicate `Authorization` allowed (`11/1`). Full local gates: Gradle
+  `bash ./gradlew test --offline --no-daemon --rerun-tasks` — 1940 tests, 1937 pass, 0 failures,
+  0 errors, 3 skipped (`rc=0`); canonical TS — 704 pass, 3 pre-existing environment failures,
+  3 skipped, comparison gate `GATE: PASS` (`removed=0, flips=0, new-failures=0`).
+
 ## P67 — API-05 schema/tool-surface/domain-parity pins and AU-07 trace secret substring pin (2026-12-27)
 
 Continuation of P48–P66 under the owner's instruction «Коммить и доводи покрытие контрактов до
