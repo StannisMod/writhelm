@@ -1,5 +1,66 @@
 # Publication policy
 
+## P57 — K2 real-store/knowledge pins: PB-02, PB-03, K-APP-04/05/06, AU-09, WF-08, WF-09 (2026-12-27)
+
+Continuation of P48–P56 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/core/store/CommandStoreContractPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (6 tests) on the real Git command store:
+  (a) three tests for `PB-02` (genesis `store.json` closed manifest identity/formatVersion/sha1/registry
+      of namespaces with zero receipts/business paths; wrong operator `storeId` or tampered
+      `gitObjectFormat`/deployment binding refuses `StoreProblem.INTEGRITY` without moving ref;
+      namespace registry drift refuses `StoreProblem.UNSUPPORTED`);
+  (b) three tests for `PB-03` (same `requestKey` for different operations settles two independent
+      command identities with separate receipts; changed payload under same identity conflicts with
+      `IdentityConflict` and zero published effect; unauthorized command returns `Denied` before
+      receipt lookup, unknown operation refuses without state change).
+- `backend/server/src/test/kotlin/dev/writhelm/core/app/KnowledgeRealStorePinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (7 tests) on real `MechanismApp` + Git store:
+  (a) `K-APP-04`: revision-bound `readClause` returns exact UTF-8/CRLF/no-final-newline bytes across
+      restart, and denial never falls back to latest;
+  (b) `AU-09`: whole-service export spans every namespace while core-only export stays core with
+      byte-identical shared entries;
+  (c) four tests for `K-APP-06`/`O7`: settled command publishes body+approval provenance+receipt as
+      one whole state (`validatedAt` == pre-H basis, publication == H'); failure before ref update
+      leaves old state fenced `Unknown` with publication-in-flight barrier; ambiguous reply after a
+      real update reconciles to original receipt without duplicate; lost response after real update
+      keeps new state durable but fenced (`Unknown`, reopen fenced).
+- `backend/server/src/test/kotlin/dev/writhelm/core/knowledge/KnowledgeWorkflowDispositionPinTest.kt` —
+  new AGPL-3.0-only JUnit 5 suite (7 tests):
+  (a) four tests for `WF-09`/`K-APP-05` (follow-up `removed` is a declared removal from the new proposal
+      and never revokes historical approval; `added` enumerates a new decision point without implicit
+      approval; broken correspondence/wrong digests/false `unchanged` refuse `INVALID_REFERENCE` with
+      zero state change; `split`/`merge` refuse at wire closed-set and disposition boundaries);
+  (b) three tests for `WF-08`/`K-APP-05` (planner `record_assessment` is a claim only and grants no
+      approval authority — `approvalTrace` stays `UNAPPROVED_INPUT`; continuity `Y` retains original
+      approval provenance and assessing identity; `blocked` consequence yields `BLOCKED_INPUT` scoped
+      to the declared reference only, sibling clause trace unchanged).
+- This `docs/publication.md` amendment.
+
+Measured parent verification before commit (isolated `K2JVMCompiler` into `/tmp` with `-Xfriend-paths`,
+`RunSelectedTests` JUnit launcher in clean `env -i` with `0o700` roots in `/tmp`): 20/20 pass,
+0 failed, 0 skipped, 0 aborted. Worker's `suspectedBugs` is empty (all four initial test failures were
+fixture/assert bugs — byte-array `assertContentEquals`, Kotlin `>=` lexer spacing, ambiguous
+`CommandIdentity` star-import, continuity byte-identity precondition — fixed by worker, re-verified
+independently by parent).
+
+Honest non-promotion / held gates explicitly NOT claimed `strong` here:
+- `K-APP-06`/`O7` real OS-process crash kill and operator-confirmed `reconcileReadOnlyStartup` remain
+  held (in-process `PublicationDriver` fault seams only).
+- `K-APP-04`/`O5` corrupt pinned-blob body surgery is not staged in these files (denial branch only).
+- `WF-09` split/merge positive explicit-lineage operation is unimplemented in the first slice; only
+  refusal is pinned (unimplemented positive subpart stays held, not claimed strong).
+- `WF-08` T1 approval-channel impersonation / code-test evidence re-qualification boundary is outside
+  the pure workflow unit (harness/auth boundary, held here).
+- `PB-02` real `gitObjectFormat=sha256` repository is unimplemented (refusal of non-sha1 format pinned
+  via manifest tampering).
+- `AU-09` full v2 operational journeys (`replace_grants`/`revoke_credential`/`rotate_credential`) and
+  journal-v2 credential-ID provenance rely on existing auth suites, not pinned here.
+
+All P48–P56 exclusions and held gates remain in force (`RecoveryDriver.kt` never committed).
+
 ## P56 — Local machine-rule pins: HTTP loopback profile, SYSTEM-GIT hold/stop, stream order, EX-09 (2026-12-27)
 
 Continuation of P48–P55 under the owner's instruction «Коммить и доводи покрытие контрактов до
