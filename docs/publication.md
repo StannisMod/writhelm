@@ -1,5 +1,47 @@
 # Publication policy
 
+## P55 — NativeInitialAdapter.controllerAdmission A4 ordinary-birth bug fix and unit pins (2026-12-27)
+
+Continuation of P48–P54 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `adapters/opencode/src/native-initial.ts` — confirmed code bug fix in `controllerAdmission` under
+  the unchanged owner-approved A4 goodwill rule (H1-PLANNER-REGISTRATION-001 owner decision 3, commit
+  `19f52b40`: automatic client/owner controller chats are born ordinary via plain client-side create
+  without pre-start permission set, and nobody mutates their session rights) and session permission
+  invariant. The pre-A4 check `before.permissions?.slice(-primaryPermissionRules.length)` unconditionally
+  required the legacy session `deny` tail, deterministically throwing `nativeUnavailable` for A4
+  ordinary-born controller chats (`before.permissions === undefined`) and cascading through
+  `safeAccess`/`nativeReady` into controller context/compaction admission failure. Fix accepts exactly
+  two birth shapes — A4 ordinary (`permissions` null/undefined or empty) and legacy pre-A4
+  (`primaryPermissionRules` tail) — and refuses any other session permission override (e.g. injected
+  `shell: allow` or `edit: allow`). Model/epoch/scope/bound/location/revert/NativeContextPolicy checks
+  unchanged.
+- `adapters/opencode/tests/native-initial.test.ts` — strengthened the existing tracked unit test
+  `controller admission checks current chat/profile without imposing historical native lifecycle or
+  metadata holds` to vary `sessionPermissions` explicitly: `undefined` and `[]` admitted via
+  `assert.doesNotReject`, legacy `primaryPermissionRules` admitted, appended `shell: allow` tail and
+  non-legacy `edit: allow` rules refused via `assert.rejects`; existing `mutations === 0` (zero native
+  state mutation) check still asserted.
+- This `docs/publication.md` amendment. (`native-initial.test.ts` is already tracked; no new `.gitignore`
+  exception needed.)
+
+Measured verification before commit:
+- `tsc6` on `src/` and `tests/`: 0 errors. `native-initial.test.js` run: 54 pass, 0 fail, 3 skipped (the 3
+  skips are pre-existing `WRITHELM_NATIVE_PERMISSION_REGISTRATION` / `WRITHELM_TEST_POLICY_NARROWING`
+  external-service opt-in gates, unchanged from pristine baseline).
+- TS mutation probe (`mutation_probe.py`, isolated `/dev/shm` scratch copies, whole 57-test file green on
+  pristine baseline first, `baseFail=[]`): mutant forcing `ordinaryBirth = false` → `killed-assert`
+  (`killedAssertBy=['native-initial']`); mutant dropping `(!ordinaryBirth && !legacyDenyBirth)` gate →
+  `killed-assert` (`survivedIn=[]`).
+- Model-free JVM journey `automaticControllerNoTaskContinuationPreservesProgressAcrossColdRestartWithoutPromptReplay`,
+  which deterministically failed solo before this fix with `nativeReady !== true` in `context-server`
+  (observed in native `opencode.log` `SessionModelRequest.prepare` and `SessionCompaction.compact`),
+  passed 1/1 against isolated candidate adapter build carrying this exact change.
+
+All P48–P54 exclusions and held gates remain in force.
+
 ## P54 — H1-06/EV-09 native reviewer principal-exclusion bug fix and K6 contract pins (2026-12-27)
 
 Continuation of P48–P53 under the owner's instruction «Коммить и доводи покрытие контрактов до

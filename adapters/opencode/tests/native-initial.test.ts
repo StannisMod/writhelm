@@ -1099,10 +1099,11 @@ test("controller admission checks current chat/profile without imposing historic
   const f=await fixture(),work=path.join(f.root,"work")
   const profileJSON=JSON.parse(f.admission("access")).profileJSON,epoch="b".repeat(64)
   let scope="controller",bound=true,policy=true,variant="default",mutations=0,gets=0,changed=false,explicit=true,defaultModel="no-call",metadataChurn=false
+  let sessionPermissions:unknown=primaryPermissionRules
   const agents:any[]=[{id:"build",mode:"primary"}]
   const messages:any[]=[]
   const info=()=>({id:"ses_controller",location:{directory:work},...(explicit?{model:{providerID:"MOCK",id:"no-call",variant}}:{}),
-    permissions:primaryPermissionRules,cost:metadataChurn?gets/1000:0.002,
+    ...(sessionPermissions!==undefined?{permissions:sessionPermissions}:{}),cost:metadataChurn?gets/1000:0.002,
     time:{updated:gets},...(changed?{revert:{}}:{})})
   let historyReads=0
   const native={session:{get:async()=>{gets++;return info()},context:async()=>{historyReads++;return messages}},
@@ -1122,6 +1123,15 @@ test("controller admission checks current chat/profile without imposing historic
   const raw=contextJSON({sessionID:"ses_controller",profileJSON,epoch})
   try{
     assert.deepEqual(await adapter.controllerAdmission(raw),{requestDigest:createHash("sha256").update(raw).digest("hex"),epoch})
+    // A4 goodwill vs legacy birth: session permission shape is verified without native mutation.
+    sessionPermissions=undefined;await assert.doesNotReject(adapter.controllerAdmission(raw),"A4 ordinary birth without session permissions is admitted")
+    sessionPermissions=[];await assert.doesNotReject(adapter.controllerAdmission(raw),"Empty session permission overrides are admitted")
+    sessionPermissions=[...primaryPermissionRules,{action:"shell",resource:"*",effect:"allow"}]
+    await assert.rejects(adapter.controllerAdmission(raw),"An appended session shell:allow rule is refused")
+    sessionPermissions=[{action:"edit",resource:"*",effect:"allow"}]
+    await assert.rejects(adapter.controllerAdmission(raw),"Non-legacy session allow rules are refused")
+    sessionPermissions=primaryPermissionRules
+    assert.ok(await adapter.controllerAdmission(raw),"Restoring the exact pre-A4 deny tail is admitted again")
     messages.push({type:"assistant",content:[{type:"tool",state:{status:"running"}}]})
     assert.ok(await adapter.controllerAdmission(raw),"Historical tool status is not service authority; source cuts retain pending inputs")
     messages[0].content[0].state.status="completed";assert.ok(await adapter.controllerAdmission(raw))

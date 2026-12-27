@@ -396,9 +396,15 @@ export class NativeInitialAdapter {
       return !!fallback&&sameModel({providerID:fallback.providerID,id:fallback.id},model.selected)
     }
     const before=await this.native.session.get({sessionID:r.sessionID})
+    // A4 goodwill (owner decision 3): owner controller chats are born ordinary with no session-level
+    // permission overrides; pre-A4 chats legitimately carry their pre-start primaryPermissionRules
+    // deny tail. Neither shape may be mutated after start, and any other session rule set holds.
+    const permissions=before.permissions
+    const ordinaryBirth=permissions==null||permissions.length===0
+    const legacyDenyBirth=Array.isArray(permissions)&&permissions.length>=primaryPermissionRules.length&&
+      same(permissions.slice(-primaryPermissionRules.length),primaryPermissionRules)
     if(before.id!==r.sessionID||before.parentID||before.fork||before.revert||before.location.directory!==receiver.workRoot||
-      !await selected(before)||
-      !same(before.permissions?.slice(-primaryPermissionRules.length),primaryPermissionRules))nativeUnavailable()
+      !await selected(before)||(!ordinaryBirth&&!legacyDenyBirth))nativeUnavailable()
     const config=this.native.config
     if(!config)nativeUnavailable()
     await new NativeContextPolicy({session:this.native.session,config},this.deployment).check(r.sessionID,receiver.workRoot,r.profileJSON)
