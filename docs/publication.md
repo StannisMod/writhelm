@@ -1,5 +1,46 @@
 # Publication policy
 
+## P56 — Local machine-rule pins: HTTP loopback profile, SYSTEM-GIT hold/stop, stream order, EX-09 (2026-12-27)
+
+Continuation of P48–P55 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/service/HttpAndStopBoundaryExtraPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (4 tests):
+  (a) two tests for `authentication-access.md:L298-L310`: `HttpProfile` refuses wildcard `0.0.0.0`/`[::]`,
+      non-loopback hosts, `localhost` and path/query/fragment before any bind on a reserved loopback
+      port; adapter opens no listener at construction; native engine binds only `127.0.0.1:<ephemeral>`
+      and closes via canonical `stop(0, 5000)`/`mcp.close()`;
+  (b) two tests for `launch-recovery.md:L71-L90` (`SYSTEM-GIT-COMPAT-001`): `GIT_INCOMPATIBLE`/`GIT_UNAVAILABLE`
+      hold with exact problem code and zero effect on owner bytes/inventory; owned stop under hold completes
+      <5s, reopens cleanly and preserves honest hold after restart; one-shot observation invalidation on
+      executable file identity change with re-observation and read-only repository reuse.
+- `backend/server/src/test/kotlin/dev/writhelm/core/codec/SnapshotAndWitnessExtraPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (5 tests):
+  (a) two tests for `state-codec.md:L68-82` closing the exact out-of-order gap: every adjacent transposition
+      of stream entries after header and header relocation refuse with `CodecProblem.INVALID_GRAPH`;
+      unsigned byte order verified on the real ASCII key alphabet (schema grammar admits only ASCII keys,
+      non-ASCII divergence is unreachable by construction); positive controls pass;
+  (b) three tests for `execution.md:L175-L181` (`EX-09 clarification`) closing the exact missing negative:
+      closed schemas of `bind_assignment`/`reserve_assignment`/witness records refuse six OS-process keys
+      (`pid` etc.) at payload, envelope and nested-observation levels with `INVALID_SHAPE`; admission bind
+      matches only trusted logical execution identity (`INVALID_BINDING` with zero effect, positive control).
+- This `docs/publication.md` amendment.
+
+Measured verification before commit (isolated `K2JVMCompiler` into `/tmp` with `-Xfriend-paths`,
+`RunSelectedTests` JUnit launcher in clean `env -i` with 0o700 roots in `/tmp`): 9/9 pass, 0 failed,
+0 skipped, 0 aborted.
+
+Honest non-promotion note: `state-codec.md:L68-82` additionally requires "capture the source Git commit H
+once ... read all core entries from H only" which belongs to the future Git adapter and is NOT implemented
+(recorded in CORE-003 status / `gapDescription`). It is therefore NOT claimed `strong` by these pins; its
+partial order/unsigned subparts are strengthened only. Store-side `NativeGit` executable is hardwired to
+the system default (`/usr/bin/git` on Linux) without an injection seam, so store-side git-incompatibility
+hold is not synthetically staged; store bare SHA-1/CAS/fsync subparts rely on existing green store suites.
+
+All P48–P55 exclusions and held gates remain in force.
+
 ## P55 — NativeInitialAdapter.controllerAdmission A4 ordinary-birth bug fix and unit pins (2026-12-27)
 
 Continuation of P48–P54 under the owner's instruction «Коммить и доводи покрытие контрактов до
