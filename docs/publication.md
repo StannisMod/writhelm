@@ -1,5 +1,84 @@
 # Publication policy
 
+## P60 — Candidate review identity, verification criteria/lineage, EV-10 compatibility hold pins (2026-12-27)
+
+Continuation of P48–P59 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/core/app/CandidateReviewIdentityPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (5 tests; also provides internal `K5CandidateReviewFixture` shared with
+  `ReviewCompatibilityHoldPinTest` in the same `test` compilation module):
+  (a) `EV-06`/`EV-10` identity domains: 4 domains v1–v4 × task/review = 8 pairwise distinct UUIDs
+      matching precomputed Python goldens; legacy subject bytes exclude `"selected"` while composed
+      include full selected set;
+  (b) conflicting producer inputs hold compatibility assessment; equal producers produce legacy v1
+      and lineage v4 plans on all producer basis (`derivedGateId != sourceGateId`, whole-candidate gate);
+  (c) `EV-10`: retained historical v1 review is not reinterpreted as lineage v4/v3; coverage profile
+      uses distinct v2 domain and adds `testAdequacy` criterion.
+- `backend/server/src/test/kotlin/dev/writhelm/core/work/VerificationCriteriaAndLineagePinTest.kt` —
+  new AGPL-3.0-only JUnit 5 suite (5 tests, synthetic reducer-driven model-4 graphs via
+  `ReviewProbeFixture`, zero model/network/env):
+  (a) `EV-06` grouped lineage report covers nothing unless complete selected set: partial `subjects`,
+      missing derived gate, missing whole-candidate gate, reviewer sharing producer's execution, or
+      wrong `readOnlySnapshotBasis` all yield `inheritedGateCovered == false` while full independent
+      report yields `true`; `validateReviewGateLineage` refuses `INVALID_SUBJECT`/`BLOCKED_INPUT` on
+      broken/cross-producer mappings; legacy plan encoding without `lineage` round-trips identically;
+  (b) `EV-03` marker (`contract-coverage-v1`) reviewer final report omitting a mandatory non-deferred
+      gate refuses `INCOMPLETE_HANDOFF` with unchanged state and zero recorded report (positive full
+      gate set control succeeds);
+  (c) `EV-03` acceptance evidence must match declared `caseId`, `testId` AND `boundary`: three separate
+      negatives (`eWrongCase`, `eWrongTest`, `eWrongBoundary` alongside valid native evidence) all
+      refuse `BLOCKED_INPUT` with `assertSame(before, state)`; exact `eCase + eNative` control accepts
+      and state restores cleanly;
+  (d) `EV-03`/`EV-06` self-exclusion: producer cannot self-accept via `CAcceptResult` (`BLOCKED_INPUT`
+      with unchanged state) and cannot reserve a reviewer session for its own result execution
+      (`reserve_assignment` public refusal code `INVALID_REFERENCE`, unchanged state; positive
+      planner acceptance control succeeds).
+- `backend/server/src/test/kotlin/dev/writhelm/service/ReviewCompatibilityHoldPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (2 tests on real `H1Application` + native endpoint over model-4 two
+  producer graph, synthetic `CandidateReviewTicketIssuer`):
+  (a) `EV-10` missing/conflicting input compatibility assessment holds preparation as
+      `ServiceFault("REVIEW_COMPATIBILITY_ASSESSMENT_REQUIRED", 409)` after assembly permit:
+      work records byte-identical (`assertEquals(before, after.records)`), no `reviewer-v1` assignment
+      created, no verification report recorded, `issue()` never called (`issueCalls == 0`);
+  (b) positive control: agreeing producers return HTTP 200 `candidate-review-preparation` with
+      `taskCommandJSON`/`manifestCommandJSON`, read-only state unchanged and `issueCalls == 0`.
+- This `docs/publication.md` amendment.
+
+Measured parent verification before commit (single `K2JVMCompiler` compilation of all three files
+together into `/tmp/wh-k5-classes` with `-Xfriend-paths` so `K5CandidateReviewFixture` resolves across
+the two packages; `RunSelectedTests` in clean `env -i` with `0o700` roots in `/tmp`): **12/12 pass,
+0 failed, 0 skipped, 0 aborted**, 0 compile errors.
+
+Parent fixes applied to worker delivery before verification (no contract weakened):
+1. Added missing `import java.util.UUID` to `VerificationCriteriaAndLineagePinTest.kt`.
+2. Added `clause` to `f.facts.knowledgeSources` in `MarkerFixture.init`: `criterion` declares
+   `clauseSource` (`WSourceVariant0Value`), and `WorkTransaction.source()` (`WorkReduction.kt:129`)
+   rightly refuses unadmitted knowledge sources with `BLOCKED_INPUT`. This is a fixture precondition
+   fix, not a relaxation of source admission.
+3. In `producerCannotSelfReviewOrSelfAcceptItsOwnResult`, changed expected public refusal code for
+   the reserve-self-review case from `INVALID_SUBJECT` to `INVALID_REFERENCE` (`state` immutability
+   check and positive control unchanged): `reserve()` (`WorkReduction.kt:295`) does raise
+   `INVALID_SUBJECT` when `result.producer.executionId == intendedExecution.executionId`, and the
+   frozen public refusal registry (`WorkRefusalRegistry.kt:17`, `WorkFailures.kt:26-29`) explicitly
+   maps `reserve_assignment` `INVALID_SUBJECT` → `INVALID_REFERENCE`. The test now pins the actual
+   contract-published refusal code instead of an internal un-published code.
+
+Honest non-promotion / held subparts (from `K5.json` `heldOrUnimplementedSubParts`):
+- `EV-03`: semantic oracle-adequacy judgment behind `testAdequacy` (whether a reviewer actually
+  assessed oracle provenance, boundary and negative scenarios) is semantic work, pinned here only
+  structurally (criterion presence, mandatory independent gate, exact case/test/boundary match).
+  Full negative matrix of `validateContractVerificationPlan` is covered by existing
+  `ContractVerificationCoverageTest`; live native/Node check journeys and live service ticket-journal
+  issuance remain held here.
+- `EV-06`/`EV-10`: published composed review composition (v3 domain) through retained independent-input
+  assessment (`composeCandidateReviewInputs` + `PublishedReviewComposition`) is only partially
+  pinned (v3 domain pinned pairwise, full composition flow not executed here); `EV-10` is NOT claimed
+  fully `strong` on that basis.
+
+All P48–P59 exclusions and held gates remain in force.
+
 ## P59 — NativeWorkerPreparationJourneyTest A4 ordinary-birth session permission assertion (2026-12-27)
 
 Continuation of P48–P58 under the owner's instruction «Коммить и доводи покрытие контрактов до
