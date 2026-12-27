@@ -1,5 +1,69 @@
 # Publication policy
 
+## P61 — Supervisor lifecycle/RUN-07 control, real OS crash PB-01, SETUP-01, WA-04, TASK-02 pins (2026-12-27)
+
+Continuation of P48–P60 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/service/SupervisorLifecyclePinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (4 tests):
+  (a) three tests for `RUN-08`: every phase transition retained before becoming visible and `READY`
+      only after application construction; startup failure kept inside future (`FAILED`, problem is
+      simple exception class name only — secret marker message never escapes) with restart via exact
+      `reconcile` of failed attempt; `STOPPING` stays observable while `application.close()` teardown
+      is blocked on a latch and stop-future is still incomplete;
+  (b) `RUN-07` (`@EnabledOnOs(LINUX)`, `@Timeout(120)`): real `LinuxSupervisedClient.run` in child JVM
+      (`PanelSurfaceChild`, `/bin/false` native port on loopback ephemeral port) with application
+      `FAILED`/`NATIVE_STOP_REFUSED`: management surface stays alive, 403 matrix (bad bearer, wrong
+      `X-Writhelm-Generation`, non-POST) and 404 unknown path refuse byte-neutrally (foreign pid in body
+      ignored), valid capability+generation POST succeeds and is audited, retry reaches attempt=2,
+      stop during `NATIVE_STOP_REFUSED` gives 503 without retiring retained metadata, heartbeat live.
+- `backend/server/src/test/kotlin/dev/writhelm/core/store/RealCrashRecoveryPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (2 tests for `PB-01`) with top-level `RealCrashChild` entry point (no
+  `@Test`, never committed `RecoveryDriver.kt` used): child JVM executes `Runtime.getRuntime().halt(137)`
+  inside the `PublicationDriver` seam either BEFORE or AFTER `update-ref`:
+  (a) before ref: independent `/usr/bin/git` observation proves `refs/heads/state` unmoved and zero new
+      commits, `publication-in-flight` marker present, subsequent `open` refuses
+      `StoreFault(RECOVERY_REQUIRED)` byte-neutrally (repeated), ordinary replay never re-applies;
+  (b) after ref: ref advanced by exactly one commit (`rev-list --parents` count=2, sole parent is
+      pre-crash head), exactly one receipt for exact command identity in tree, matching marker and
+      `open` → `RECOVERY_REQUIRED` byte-neutral, positive control after clean close.
+- `backend/server/src/test/kotlin/dev/writhelm/core/app/SetupAndOwnerOrderPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (6 tests):
+  (a) two tests for `SETUP-01`: real `LocalSetup` child JVM (`initialize-h1` exit 0 `initialized`, store
+      dir `rwx------`, `verify-h1` verified, byte-identical store across verify/re-init attempts,
+      re-init and wrong-storeId refused exit 2 `refused` without reset; incomplete/conflicting H1
+      stores refuse typed `StoreFault(RECOVERY_REQUIRED)`/`INTEGRITY` without auto-initializing `data.git`);
+  (b) three tests for `WA-04` (`Auth2Policy.authorizeWork` on real `Auth2` state): Controller-scope
+      planner with `{TASK_PLAN, TARGET_INTEGRATE}` admitted to `PREPARE_INTEGRATION`/`OBSERVE_INTEGRATION`;
+      `{RESULT_ACCEPT}` grants `ACCEPT_RESULT` only, never `PREPARE_INTEGRATION`/`OBSERVE_INTEGRATION`;
+      Assignment-scope reviewer/executor admitted to own role operation but refused integration,
+      `ACCEPT_RESULT` and unauthorized `CONFIRM_CONDITION`;
+  (c) one test for `TASK-02`: knowledge `Capability.PLAN` (`state.allows(planner, PLAN)` premise verified
+      true) does not silently expand into work `TASK_PLAN`/`TASK_DISPATCH`/`TARGET_INTEGRATE`.
+- This `docs/publication.md` amendment.
+
+Measured parent verification before commit (isolated `K2JVMCompiler` into `/tmp/wh-k7-classes` with
+`-Xfriend-paths`, `RunSelectedTests` in clean `env -i` with `0o700` roots in `/tmp` and
+`-Dwrithelm.test.childClasspath` including `/tmp/wh-k7-classes` so child JVMs resolve
+`RealCrashChild`/`PanelSurfaceChild`): **12/12 pass, 0 failed, 0 skipped, 0 aborted**, 0 compile
+errors. Parent fixed only mechanical test-source defects: non-existent 3-argument `File(a,b,c)`
+replaced with `Path.of(...)` (3 files), `CredentialScope` import corrected from `core.auth` to
+`core.auth2`, and `assertTrue(cond) { msg }` trailing-lambda misbinding changed to `assertTrue(cond, msg)`
+(2 places). No assertion weakened.
+
+Honest held / non-promoted subparts (from worker manifest `K7.json`, unchanged):
+- `PB-01`: OS power-loss/host-crash (as opposed to JVM `halt(137)`), operator-qualified recovery
+  replay/reconcile adapter workflow, and HA multi-writer failover remain held.
+- `SETUP-01`: OS power-loss injection and non-Linux store setup qualification remain held.
+- `TASK-02`: Node `NativeOwnerOrder` pre-launch checkpoint path outside Kotlin scope (not pinned here).
+- `WA-04`: end-to-end integration side-effect execution not claimed by these admission pins.
+- `RUN-07`: graceful native stop path (native stop here deliberately refused `/bin/false` port); `RUN-08`
+  multi-instance failover held.
+
+All P48–P60 exclusions and held gates remain in force (`RecoveryDriver.kt` never committed).
+
 ## P60 — Candidate review identity, verification criteria/lineage, EV-10 compatibility hold pins (2026-12-27)
 
 Continuation of P48–P59 under the owner's instruction «Коммить и доводи покрытие контрактов до
