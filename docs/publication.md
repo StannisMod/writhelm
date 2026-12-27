@@ -1,5 +1,37 @@
 # Publication policy
 
+## P52 — Retrospective (canonical and mechanical) and EX-03 diff-scope boundary pins (2026-12-27)
+
+Continuation of P48–P51 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/core/work/RetrospectiveContractPinTest.kt` and
+  `RetrospectiveMechanicalPinTest.kt` — new AGPL-3.0-only JUnit 5 suites (15 tests total) pinning
+  the mechanically implemented parts of RT-01, RT-02, RT-04, RT-06, RT-07, RT-08 and CT-04 on both
+  the canonical `record_retrospective` reducer/admission/handoff-hook path and the model3
+  `record_mechanical_retrospective` reducer path: closed field/outcome/observation coupling,
+  observation/evidence source membership, normative-decision membership in `approvedDecisions`,
+  task/assignment binding, duplicate identity refusal, immutability of existing records and
+  handoff gating. Semantic SOP-diagnosis categories (`RT-03`), SOP proposal body content and
+  counterexample evaluation (`RT-05`) and norm retirement/lifecycle content are explicitly
+  recorded in the manifest as NOT mechanically implemented and are NOT given fake tests.
+- `backend/server/src/test/kotlin/dev/writhelm/core/work/DiffReviewScopeBoundaryPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (5 tests) pinning the machine boundary of EX-03: `submit_result`
+  accepts a diff containing files outside declared plan filenames while preserving full lossless
+  artifact bytes; substituted tree-OID, `repositoryId` or diff digest refuse with exact
+  `INVALID_SUBJECT` and unchanged state; substituted attachment digest refuses with
+  `DIGEST_MISMATCH`; repo-editable reason text and unauthorized work grants give no authority;
+  unknown permission/role fields refuse at codec admission.
+- This `docs/publication.md` amendment.
+
+Measured verification before commit (isolated `K2JVMCompiler` into `/tmp` with `-Xfriend-paths`,
+repository `build/` untouched; `RunSelectedTests` JUnit launcher in clean `env -i`):
+- Retrospective suites: 15/15 pass, 0 failed, 0 skipped, 0 aborted.
+- Diff-scope boundary suite: 5/5 pass, 0 failed, 0 skipped, 0 aborted.
+
+All P48–P51 exclusions and held gates remain in force.
+
 ## P51 — Independent state/record/command codec and work-authority closed-set pins (2026-12-27)
 
 Continuation of P48–P50 under the owner's instruction «Коммить и доводи покрытие контрактов до
