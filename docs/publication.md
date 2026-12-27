@@ -1,5 +1,34 @@
 # Publication policy
 
+## P50 — Execution, credential and storage boundary pins killing all remaining surviving TS mutants (2026-12-27)
+
+Continuation of P48/P49 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `adapters/opencode/tests/project-check-runtime-pin.test.ts` — new AGPL-3.0-only suite (2 tests)
+  pinning PP-05 group-writable executable refusal before shell dispatch (with unchanged sha256
+  and 0755 positive control) and real `env -i` command construction / parent canary scrubbing.
+- `adapters/opencode/tests/credential-storage-pin.test.ts` — new AGPL-3.0-only suite (8 tests)
+  pinning AU-03 canonical base64url secret decode/re-encode equality (non-canonical pad bits,
+  padding, whitespace, length, cross-store) and positive verifier digest, SETUP-03 absence of
+  browser localStorage/sessionStorage and clean mode 0600/0700 storage outside project root,
+  and SETUP-06/PB-09 explicit `UNSUPPORTED_PLATFORM` refusal with zero file creation on stubbed
+  win32/darwin (fail-closed branch only; real Windows/macOS qualification remains held).
+- Matching `!` entries in `.gitignore` and this `docs/publication.md` amendment.
+
+Measured verification before commit:
+- `tsc6` compile of both files and `src/`: 0 errors; isolated `node --test` runs: 2/2 pass and 8/8
+  pass, 0 skipped.
+- Mutation probe (`mutation_probe.py`, isolated scratch copies, whole new suites verified green on
+  pristine baseline first): `AU-03` secret predicate mutant, `PP-05` pin `0o022` mutant and `PP-05`
+  missing `-i` mutant are all measured `killed-assert` (`survivedIn=[]`, `baseFail=[]`).
+- Together with P49, all six surviving/unconfirmed TS mutants from the contract-test audit are
+  now measured `killed-assert`. Redundant-neighbor mutants excluded by the audit remain unchanged.
+
+All P48 exclusions and held gates remain in force (`RecoveryDriver.kt`, `.private/**`, `build/**`,
+`dist/**` excluded; no push; contracts and held gates not weakened).
+
 ## P49 — Wave 1 of verified contract-coverage pins and journey fixture repairs (2026-12-27)
 
 Continuation of P48 under the owner's unchanged instruction «Коммить и доводи покрытие контрактов

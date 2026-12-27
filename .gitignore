@@ -355,3 +355,5 @@
 
 # P49: verified model-free journey driver fixture updates and CT-10/budget pin.
 !/adapters/opencode/tests/context-authority-and-budget-pin.test.ts
+!/adapters/opencode/tests/project-check-runtime-pin.test.ts
+!/adapters/opencode/tests/credential-storage-pin.test.ts
