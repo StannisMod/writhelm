@@ -1,5 +1,35 @@
 # Publication policy
 
+## P53 — Project-preparation, H1 surface/packet, TASK-02 custody and API-06 pins (2026-12-27)
+
+Continuation of P48–P52 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `adapters/opencode/tests/project-preparation-pin.test.ts` — new AGPL-3.0-only `node:test` suite
+  (5 tests) pinning PP-01 preparation profile observation, PP-03 executor/reviewer role restriction
+  separation on a shared canonical profile via last-match-wins effective permission evaluation
+  (self-tested helper) and create-time purity (input payload unmutated), and PP-08 Git/non-Git project
+  preparation refusals/controls.
+- `adapters/opencode/tests/h1-surface-and-packet-pin.test.ts` — new AGPL-3.0-only suite (4 tests)
+  pinning H1-11 (planner completion ends in explicit owner launch-order question; native hook surface
+  is prompt/context/tool/model, never Goal UI), H1-02 assignment-context delivery installs only exact
+  service packet entries and grants no execution, H1-03 complete fixed service packet (no summary or
+  partial install), H1-01 TS plugin entry with closed work catalogue and no owner-decision primitive.
+- `adapters/opencode/tests/owner-order-custody-and-presenter-pin.test.ts` — new AGPL-3.0-only suite
+  (6 tests) pinning TASK-02 owner-selected launch order on real `LinuxNativeCustody` (list order never
+  becomes dependency; invalid graphs leave no custody rows) and API-06 exact review bundle read /
+  `resolve_approval` changes-required nonblank comments / dismiss leaves pending.
+- Matching `!` entries in `.gitignore` and this `docs/publication.md` amendment.
+
+Measured verification before commit (parent independent re-run after worker closed-loop):
+- `tsc6` on `src/` and all 3 files: 0 errors.
+- Isolated `node --test` run (`env -i`, 0o700 roots in `/tmp`): 15 pass, 0 fail, 0 skipped.
+- `partialSubPartsRemaining` in `T4.json` records held parts honestly (Desktop presenter
+  OC-CHECK-UI-001, live LLM/native host non-use, H1-01 TS-only scope); none claimed by this commit.
+
+All P48–P52 exclusions and held gates remain in force.
+
 ## P52 — Retrospective (canonical and mechanical) and EX-03 diff-scope boundary pins (2026-12-27)
 
 Continuation of P48–P51 under the owner's instruction «Коммить и доводи покрытие контрактов до
