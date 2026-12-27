@@ -1,5 +1,34 @@
 # Publication policy
 
+## P51 — Independent state/record/command codec and work-authority closed-set pins (2026-12-27)
+
+Continuation of P48–P50 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/core/codec/StateCodecIndependentPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (10 tests) pinning CD-01 closed `kind` / extra-field refusal, CD-03
+  unsigned UTF-8 byte ordering (literal indices and byte positions, independent of signed compare),
+  CD-04 literal field sets of 12 record families and renamed-field refusal, CD-06 literal command
+  field sets, absence of actor/actorId/caller fields and independent SHA-256 fingerprint recomputation,
+  CD-07 all 8 `CodecProblem` categories on concrete negatives with no secret/body echo.
+- `backend/server/src/test/kotlin/dev/writhelm/core/auth2/WorkAuthorityClosedSetPinTest.kt` — new
+  AGPL-3.0-only JUnit 5 suite (4 tests) pinning WA-01 exact 4-permission closed set, closed wire
+  decoding of `permissions` and `work-grants`, and byte-identical state on refused
+  `replace_work_grants` carrying an unknown permission.
+- This `docs/publication.md` amendment.
+
+Measured verification before commit (isolated compilation into `/tmp` via `K2JVMCompiler` with
+`-Xfriend-paths`, repository `build/` untouched; `RunSelectedTests` JUnit launcher in clean `env -i`):
+- 14/14 tests pass, 0 failed, 0 skipped, 0 aborted.
+- 5 adversarial shadow-classpath mutants (`M-CD01-unknown-kind`, `M-CD03-signed-compare`,
+  `M-CD04-encoder-field-rename`, `M-CD06-symmetric-rename`, `M-WA01-permission-fallback`) compiled
+  cleanly, had green same-copy baselines, and were all measured `killed-behavioral` (5/5).
+- Held remainder explicitly recorded in `.private` manifest (not claimed strong by this pin alone):
+  CD-07 store-layer affected-write instrumentation and imported-namespace approval trace variant.
+
+All P48–P50 exclusions and held gates remain in force.
+
 ## P50 — Execution, credential and storage boundary pins killing all remaining surviving TS mutants (2026-12-27)
 
 Continuation of P48/P49 under the owner's instruction «Коммить и доводи покрытие контрактов до
