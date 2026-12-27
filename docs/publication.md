@@ -1,5 +1,36 @@
 # Publication policy
 
+## P63 — Non-redundant WF-09 previousItemId completeness negative from mutation survivor (2026-12-27)
+
+Continuation of P48–P62 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/core/knowledge/KnowledgeWorkflowDispositionPinTest.kt` —
+  in existing test `broken correspondence and wrong digests refuse without any state change` add one
+  `INVALID_REFERENCE` negative before the unchanged whole-snapshot equality block: a follow-up item
+  `ReviewFollowupItem(null, nextY.id, "added", ...)` that disguises prior item `oldY` as a fresh added
+  item (dropping `previousItemId` while keeping `itemId` unchanged). All `snapshot` equality checks
+  (`requests`, `resolutions`, `approvals`, `heads`, `continuity`, `assessments`) and the positive
+  `f.answer(request).approved` control are unchanged.
+- This `docs/publication.md` amendment.
+
+Motivation and measured verification (mutation testing caught a real redundancy-masking test gap):
+- First mutation round left `M-K2-WF09-correspondence-completeness-bypass` (`previousItemId` set check
+  in `ReviewPacket.kt:152` replaced by `false`) surviving 7/7. Root cause established by reading
+  `validReviewFollowup`: the existing "skip Y" negative was caught by the independent `itemId` set
+  check (since `nextY` remained in `packet.items`), and the existing `removed` negative with a random
+  `previousItemId` was caught later by `"removed" -> before != null`. Both masked the first check.
+- With the added disguised-`added` negative, pristine baseline passes 7/7 and the same mutant is now
+  **`killed-behavioral`** (`mutant ok=6 fail=1 rc=1`, `baselineStatus=ok`, `linkageFailure=false`).
+- Also measured for `AU-10` after explaining why bypassing the `HttpAdapter` Bearer pre-check regex
+  survived (`service.access` authoritatively parses token format and still returns `401` with zero
+  effect, satisfying `AU-10` "Cannot authenticate" at `authentication-access.md:280`): a mutant that
+  actually breaks token bytes by not stripping `Bearer ` (`v.substring(7)` → `v`) is
+  **`killed-behavioral`** (killed by 6/6 `HttpSecurityTransportPinTest` tests, baseline 6/6 green).
+
+All P48–P62 exclusions and held gates remain in force.
+
 ## P62 — HTTP security transport and MCP protocol pins plus API-04 bound pins (2026-12-27)
 
 Continuation of P48–P61 under the owner's instruction «Коммить и доводи покрытие контрактов до

@@ -108,6 +108,12 @@ class KnowledgeWorkflowDispositionPinTest {
         val before=f.state.snapshot()
         bad(WorkflowProblem.INVALID_REFERENCE,f.state.request(planner,project,nid(),
             linked(base,link(listOf(ReviewFollowupItem(oldX.id,nextX.id,"revised","Соответствие пункта Y пропущено."))))))
+        // Non-redundant previousItemId coverage pin: presenting prior item oldY as a fresh "added" item
+        // (previousItemId=null, same itemId) keeps the itemId set and target!=null checks intact and is
+        // refused ONLY by the previousItemId set completeness check (ReviewPacket.kt:152).
+        bad(WorkflowProblem.INVALID_REFERENCE,f.state.request(planner,project,nid(),
+            linked(base,link(listOf(ReviewFollowupItem(oldX.id,nextX.id,"revised","Изменено."),
+                ReviewFollowupItem(null,nextY.id,"added","Прежний пункт выдан за новый."))))))
         bad(WorkflowProblem.INVALID_REFERENCE,f.state.request(planner,project,nid(),
             linked(base,ReviewFollowup(old.id,Digest.of("wrong".toByteArray()),old.packet.digest,valid.items))))
         bad(WorkflowProblem.INVALID_REFERENCE,f.state.request(planner,project,nid(),linked(base,link(listOf(
