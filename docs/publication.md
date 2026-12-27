@@ -1,5 +1,24 @@
 # Publication policy
 
+## P66 — AU-07 byte-exact uniform 401 / bind-origin refusal and WF-09 canonical followup derivation pins (2026-12-27)
+
+Continuation of P48–P65 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+Both files below are already tracked; no new paths and no `.gitignore` changes are needed.
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `docs/publication.md` — this P66 amendment record.
+- `backend/server/src/test/kotlin/dev/writhelm/service/HttpSecurityTransportPinTest.kt` — strengthens
+  `authorizationVariantsRefuseUniformlyBeforeBodyParsing` with byte-exact equality of the HTTP 401
+  error envelope across missing/duplicate/joined/flipped/ID-only/unknown/foreign-store Bearer variants
+  plus `HttpProfile` `IllegalArgumentException` refusal of wildcard (`0.0.0.0`), non-loopback
+  (`192.0.2.10`) and non-plaintext (`https://`) origins; adds
+  `serviceDerivedFollowupProjectionComesFromCanonicalOldRecordsOverRealHttp` proving over the real
+  CIO loopback socket that `read_review_bundle` derives `followupJSON` (`link`, canonical prior
+  `request` and `resolution` including the prior `ChangesRequired` comment marker, and prior
+  `materials` rather than new packet materials) with unchanged authoritative state and exact HTTP 400
+  (`INVALID_INPUT` envelope, no token leak, unchanged state) on wrong `packetDigest`.
+
 ## P65 — API-03/04/05/07 transport pins and verification-plan canonical-set digest driver fix (2026-12-27)
 
 Continuation of P48–P64 under the owner's instruction «Коммить и доводи покрытие контрактов до

@@ -3,17 +3,27 @@ package dev.writhelm.service
 
 import dev.writhelm.core.app.AppFixture
 import dev.writhelm.core.app.AppOptions
+import dev.writhelm.core.app.ownerToken
+import dev.writhelm.core.app.packet
 import dev.writhelm.core.app.plannerKey
 import dev.writhelm.core.app.plannerToken
 import dev.writhelm.core.app.project
 import dev.writhelm.core.app.readerToken
 import dev.writhelm.core.app.revision
 import dev.writhelm.core.app.storeId
+import dev.writhelm.core.app.x
 import dev.writhelm.core.auth.CredentialVerifier
 import dev.writhelm.core.codec.*
 import dev.writhelm.core.knowledge.*
+import dev.writhelm.core.store.CommandResult
+import dev.writhelm.core.store.LogicalOutcome
 import dev.writhelm.core.store.StoreFault
 import dev.writhelm.core.store.StoreProblem
+import dev.writhelm.core.workflow.ReviewFollowup
+import dev.writhelm.core.workflow.ReviewFollowupItem
+import dev.writhelm.core.workflow.ReviewItem
+import dev.writhelm.core.workflow.ReviewPacket
+import dev.writhelm.core.workflow.StructuredAnswer
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
 import kotlinx.coroutines.runBlocking
@@ -63,6 +73,15 @@ class HttpSecurityTransportPinTest {
         val foreignStoreToken=CredentialVerifier.token(UUID(0,999L),plannerKey,ByteArray(32) { 6 })
         val foreignStore=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=foreignStoreToken)
         assertEquals(401,statusOf(foreignStore))
+        // Uniform failure is byte-identical across unknown/bad/foreign-store/malformed forms: no credential-existence signal.
+        val exact401=StrictJson.encode(obj("formatVersion" to num(1),"kind" to str("error"),"code" to str("UNAUTHENTICATED"))).decodeToString()
+        listOf(missing,duplicate,joined,flipped,idOnly,unknownCredential,foreignStore).forEach { r ->
+            assertEquals(401,statusOf(r));assertEquals(exact401,bodyOf(r),"byte-identical 401 envelope without credential-existence details")
+        }
+        // Server bind profile refuses wildcard and non-loopback origins (and non-http schemes for this plaintext loopback profile).
+        assertFailsWith<IllegalArgumentException> { HttpProfile("http://0.0.0.0:8080") }
+        assertFailsWith<IllegalArgumentException> { HttpProfile("http://192.0.2.10:8080") }
+        assertFailsWith<IllegalArgumentException> { HttpProfile("https://127.0.0.1:8080") }
         // Authentication admission wins over an unbounded declared body: 401, never 413 or 415.
         val declared=s.raw("POST","/api/v1/reads",listOf("Content-Length: 99999999"),"",token=foreignStoreToken)
         assertEquals(401,statusOf(declared))
@@ -305,6 +324,61 @@ class HttpSecurityTransportPinTest {
         assertEquals(afterReject.revisions+1,HttpPinState(s.f).revisions)
         assertEquals(afterReject.requests,HttpPinState(s.f).requests)
         listOf(rejected,replay,conflict,ok).forEach { assertFalse(it.body().contains(secret)) }
+    }
+    @Test fun serviceDerivedFollowupProjectionComesFromCanonicalOldRecordsOverRealHttp()=HttpPinServer().use { s ->
+        fun submitRequest(p: ReviewPacket): dev.writhelm.core.workflow.ApprovalRequest {
+            val rid=UUID.randomUUID()
+            val r=s.f.core(CommandPayload.Request(rid,p))
+            assertTrue(r is CommandResult.Settled && r.receipt.outcome is LogicalOutcome.Success,"request settles: $r")
+            return assertIs<dev.writhelm.core.workflow.WorkflowResult.Success<dev.writhelm.core.workflow.ApprovalRequest>>(
+                s.f.app.readRequest(ownerToken,project,rid)).value
+        }
+        val rOld=revision(60,"X0");s.f.propose(rOld)
+        val oldItemId=UUID.randomUUID()
+        val oldReq=submitRequest(packet(listOf(ReviewItem(oldItemId,rOld.x())),listOf(rOld.contextReference())))
+        val res=s.f.core(CommandPayload.Resolve(oldReq.id,oldReq.digest,oldReq.packet.digest,
+            StructuredAnswer.ChangesRequired(mapOf(oldItemId to "OLD-ITEM-COMMENT-EXACT-MARKER"))),ownerToken)
+        assertTrue(res is CommandResult.Settled && res.receipt.outcome is LogicalOutcome.Success,"prior ChangesRequired resolves cleanly: $res")
+
+        val rNew=revision(61,"X1");s.f.propose(rNew)
+        val nextItemId=UUID.randomUUID();val nextItem=ReviewItem(nextItemId,rNew.x())
+        val link=ReviewFollowup(oldReq.id,oldReq.digest,oldReq.packet.digest,listOf(
+            ReviewFollowupItem(oldItemId,nextItemId,"revised","Update exact X scope.")))
+        val fPacket=ReviewPacket(listOf(nextItem),"Follow-up exact scope?","Follow-up scope","Exact prior links",
+            listOf("Changes X"),listOf("Keep"),emptyList(),listOf(rNew.contextReference()),emptyList(),emptyList(),link)
+        val nextReq=submitRequest(fPacket)
+
+        fun bundleBody(id: UUID,rd: Digest,pd: Digest)=StrictJson.encode(obj("formatVersion" to num(1),"projectId" to uuid(project),
+            "operation" to str("read_review_bundle"),"subject" to obj("id" to uuid(id),"requestDigest" to digest(rd),"packetDigest" to digest(pd)))).decodeToString()
+
+        val before=HttpPinState(s.f)
+        val oldBundle=s.call("POST","/api/v1/reads",bundleBody(oldReq.id,oldReq.digest,oldReq.packet.digest))
+        assertEquals(200,oldBundle.statusCode(),oldBundle.body())
+        val newBundle=s.call("POST","/api/v1/reads",bundleBody(nextReq.id,nextReq.digest,nextReq.packet.digest))
+        assertEquals(200,newBundle.statusCode(),newBundle.body())
+
+        val oldData=StrictJson.decode(oldBundle.body().toByteArray()) as JObject
+        val oldMaterials=(oldData.entries.getValue("data") as JObject).entries.getValue("materials")
+        val newData=(StrictJson.decode(newBundle.body().toByteArray()) as JObject).entries.getValue("data") as JObject
+        val newMaterials=newData.entries.getValue("materials")
+        val fjRaw=newData.entries.getValue("followupJSON").string()
+        val fj=StrictJson.decode(fjRaw.toByteArray()) as JObject
+        assertEquals(setOf("link","request","resolution","materials"),fj.entries.keys)
+        // Re-review materials come from the OLD canonical request, never echoed from the NEW packet.
+        assertEquals(String(StrictJson.encode(oldMaterials)),String(StrictJson.encode(fj.entries.getValue("materials"))))
+        assertNotEquals(String(StrictJson.encode(newMaterials)),String(StrictJson.encode(fj.entries.getValue("materials"))))
+        // Old comments come from the canonical prior resolution record retained by the service.
+        assertTrue(fjRaw.contains("OLD-ITEM-COMMENT-EXACT-MARKER"),"old resolution comment retained in derived followupJSON: $fjRaw")
+        assertTrue(fj.entries.getValue("resolution") !is JNull)
+        val fjLink=fj.entries.getValue("link") as JObject
+        assertEquals(String(StrictJson.encode(uuid(oldReq.id))),String(StrictJson.encode(fjLink.entries.getValue("requestId"))))
+        before.assertUnchanged(HttpPinState(s.f))
+
+        // Negative: wrong packetDigest on exact follow-up read refuses with HTTP 400 and leaves authoritative state unchanged.
+        val badDigest=s.call("POST","/api/v1/reads",bundleBody(nextReq.id,nextReq.digest,Digest.of("wrong".toByteArray())))
+        assertEquals(400,badDigest.statusCode(),badDigest.body())
+        assertFalse(badDigest.body().contains(plannerToken.substringAfterLast('.')))
+        before.assertUnchanged(HttpPinState(s.f))
     }
     @Test fun readOnlyCredentialCannotCommandOverTransport()=HttpPinServer().use { s ->
         val command=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(30)))).decodeToString()
