@@ -2320,8 +2320,13 @@ class NativeWorkerPreparationJourneyTest {
                 for(session in allSessions) {
                     val info=request("GET","/api/session/$session")
                     assertEquals(200,info.statusCode())
-                    val permissions=(StrictJson.decode(info.body().toByteArray()).fields("data").getValue("data") as JObject).entries.getValue("permissions").list()
-                    assertTrue(permissions.any { val p=it as JObject;p.entries["action"]==str("edit") && p.entries["effect"]==str("deny") })
+                    val sessionData=(StrictJson.decode(info.body().toByteArray()).fields("data").getValue("data") as JObject).entries
+                    // A4 goodwill (H1-PLANNER-REGISTRATION-001 owner decision 3): these chats were created with only
+                    // {location} and ordinary birth; enrollment, compaction, cold restart and reopen must never inject
+                    // or mutate permission rules on owner chats. Any injected rule (e.g. edit:deny) fails here.
+                    val rawPermissions=sessionData["permissions"]
+                    assertTrue(rawPermissions==null || rawPermissions==JNull || (rawPermissions as? JArray)?.values.isNullOrEmpty(),
+                        "Owner chat permissions must remain uninjected after enrollment and reopen, got $rawPermissions")
                     val context=request("GET","/api/session/$session/context")
                     assertEquals(200,context.statusCode())
                     val messages=StrictJson.decode(context.body().toByteArray()).fields("data").getValue("data").list()

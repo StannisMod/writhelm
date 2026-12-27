@@ -1,5 +1,40 @@
 # Publication policy
 
+## P59 — NativeWorkerPreparationJourneyTest A4 ordinary-birth session permission assertion (2026-12-27)
+
+Continuation of P48–P58 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `backend/server/src/test/kotlin/dev/writhelm/core/app/NativeWorkerPreparationJourneyTest.kt` —
+  updates the pre-A4 session permission assertion in
+  `automaticClientRestartsExistingGitProjectWithoutDuplicateEnrollment` (around line 2323) to match
+  the owner-approved A4 goodwill rule (`H1-PLANNER-REGISTRATION-001` owner decision 3, commit
+  `19f52b40`, and the session permission invariant in `AGENTS.md`): owner chats created with only
+  `{location}` and ordinary birth must never receive injected/mutated session permission rules after
+  enrollment, compaction, cold restart or reopen. The obsolete assertion required an injected
+  `edit: deny` rule in `session.permissions`; the corrected assertion requires `permissions` to remain
+  `null`/`JNull`/empty and fails if any rule (such as injected `edit: deny`) was injected. This is a
+  contract-alignment fix (strengthening A4 non-mutation), not a relaxation.
+- This `docs/publication.md` amendment.
+
+Measured verification before commit:
+- Isolated shadow compilation of this test file (`/tmp/wh-nwp-shadow`) against `build/classes/kotlin/main`
+  carrying the P54 `H1-06` fix and repository `adapters/opencode/build` carrying the P55
+  `controllerAdmission` fix; `RunSelectedTests` in clean `env -i` with `0o700` roots in `/tmp`,
+  `-Xmx128m -XX:ActiveProcessorCount=2`, canonical native CLI/launcher env:
+  - `automaticClientActivatesTwoProjectsWithoutAnyModelRequest` → pass
+  - `automaticClientRestartsExistingGitProjectWithoutDuplicateEnrollment` → pass
+  - `automaticControllerNoTaskContinuationPreservesProgressAcrossColdRestartWithoutPromptReplay` → pass
+    (SUMMARY `successful=3 failed=0 skipped=0 aborted=0`).
+- Solo recheck of `NativeScriptedGroupedAcceptanceJourneyTest` (single failure in loaded NCT attempt 3,
+  `Native scripted preparation did not reach its actual tool result` after ~2985s, load-related):
+  **1/1 pass** (`successful=1 failed=0 skipped=0 aborted=0`). Its red set deviation in attempt 3 is
+  therefore fully accounted for (load flake), and the NCT attempt-3 red-set deviations against the
+  historical `forks7` baseline are all resolved.
+
+All P48–P58 exclusions and held gates remain in force (`RecoveryDriver.kt` never committed).
+
 ## P58 — Execution isolation and dispatch authority TS pins: EX-01/02/04–07, DP-04/07/08/10 (2026-12-27)
 
 Continuation of P48–P57 under the owner's instruction «Коммить и доводи покрытие контрактов до
