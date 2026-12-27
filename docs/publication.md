@@ -1,5 +1,39 @@
 # Publication policy
 
+## P67 — API-05 schema/tool-surface/domain-parity pins and AU-07 trace secret substring pin (2026-12-27)
+
+Continuation of P48–P66 under the owner's instruction «Коммить и доводи покрытие контрактов до
+полного» and scope rule «Реализованное — до strong, held не ослаблять» (local commits ONLY, NO push).
+All three files below are already tracked; no new paths and no `.gitignore` changes are needed.
+This amendment admits explicit staging and local commit of exactly these paths:
+
+- `docs/publication.md` — this P67 amendment record.
+- `backend/server/src/test/kotlin/dev/writhelm/service/McpProtocolContractPinTest.kt` — new real-socket
+  test `closedSchemasUnlistedToolRefusalAndStrictDomainFailuresMatchHttpOverRealSocket`:
+  `tools/list` `inputSchema`/`outputSchema` carry JSON Schema 2020-12 `$schema`, boolean
+  `additionalProperties:false` on inputs, exact `command`/`read` single property and `required`,
+  every `$ref` is a local `#/...` JSON pointer that resolves in its root schema, and no `urn:` refs;
+  READ-only `readerToken` calling unlisted `writhelm_command` gets `isError=true` `FORBIDDEN` error
+  `structuredContent` with unchanged state; `ownerToken` calling `resolve_approval` via MCP gets
+  `isError=true` `FORBIDDEN` with no resolution recorded, whereas the exact same command over human
+  `POST /api/v1/commands` settles with HTTP 200 (`commandReplayed=false`) and approves; literal
+  duplicate `requestKey`, escaped duplicate `"reques\u0074Key"`, overflowing `formatVersion` integer
+  and unknown `payload` field are all refused over HTTP (400 `INVALID_INPUT`, no `outcome`/secret) and
+  MCP (JSON-RPC error or `isError:true` error `structuredContent`, no `outcome`/secret) with unchanged
+  authoritative state, followed by HTTP publish-once + MCP replay (`commandReplayed=true`) positive
+  control. Shadow mutation checks (isolated temp dirs, clean baselines): single-layer mutants
+  `M-API05-agent-operation-surface-bypass` killed (22 pass / 1 fail, only the new test fails),
+  `M-CD01-duplicate-key-both-layers-disabled` killed (22/1, only the new test fails) and
+  `M-API05-both-closed-field-validators-bypassed` killed (22/1, only the new test fails); single-layer
+  removals on redundant pairs survived with refusal preserved.
+- `backend/server/src/test/kotlin/dev/writhelm/service/HttpSecurityTransportPinTest.kt` — new test
+  `authTokenAndCancellationReasonNeverAppearInTraceSurfaces`: asserts `HttpAdapter`/`McpAdapter`
+  declared fields and constructors hold no `ServiceTrace` reference; drives real HTTP 401/403 and
+  MCP 202 `notifications/cancelled` carrying canary token secrets and a canary cancellation reason;
+  writes production-shaped fixed-code `ServiceTrace` lifecycle records (debug enabled); reads all
+  `private/logs` files and asserts substring absence of full tokens, 43-char secret segments, canary
+  tokens, canary cancel reason, `Authorization`, `Bearer ` and request body text.
+
 ## P66 — AU-07 byte-exact uniform 401 / bind-origin refusal and WF-09 canonical followup derivation pins (2026-12-27)
 
 Continuation of P48–P65 under the owner's instruction «Коммить и доводи покрытие контрактов до

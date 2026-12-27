@@ -3,6 +3,8 @@ package dev.writhelm.service
 
 import dev.writhelm.core.app.AppFixture
 import dev.writhelm.core.app.ownerToken
+import dev.writhelm.core.app.packet
+import dev.writhelm.core.app.x
 import dev.writhelm.core.app.planner
 import dev.writhelm.core.app.plannerKey
 import dev.writhelm.core.app.plannerToken
@@ -15,6 +17,10 @@ import dev.writhelm.core.auth.CredentialVerifier
 import dev.writhelm.core.codec.*
 import dev.writhelm.core.store.CommandResult
 import dev.writhelm.core.store.LogicalOutcome
+import dev.writhelm.core.workflow.ApprovalRequest
+import dev.writhelm.core.workflow.ReviewItem
+import dev.writhelm.core.workflow.StructuredAnswer
+import dev.writhelm.core.workflow.WorkflowResult
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
@@ -396,6 +402,154 @@ class McpProtocolContractPinTest {
         assertEquals(200,called.statusCode(),called.body())
         assertTrue(called.body().contains("\"isError\":false"),called.body())
     }
+    @Test fun closedSchemasUnlistedToolRefusalAndStrictDomainFailuresMatchHttpOverRealSocket()=McpPinServer().use { s ->
+        fun openSession(token: String): String {
+            val init=s.mcp(initializeRequest(),token=token)
+            assertEquals(200,init.statusCode(),init.body())
+            val sid=init.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            assertEquals(202,s.mcp(initializedNotification(),token=token,sessionId=sid,version="2025-11-25").statusCode())
+            return sid
+        }
+        var rpcSeq=500
+        fun callTool(name: String,argsJson: String,sid: String,token: String=plannerToken): Pair<Boolean,JsonObject> {
+            val id=rpcSeq++
+            val r=s.mcp("""{"jsonrpc":"2.0","id":$id,"method":"tools/call","params":{"name":"$name","arguments":$argsJson}}""",
+                token=token,sessionId=sid,version="2025-11-25")
+            assertEquals(200,r.statusCode(),r.body())
+            val result=WireJson.json.parseToJsonElement(r.body()).jsonObject.getValue("result").jsonObject
+            val isErr=result.getValue("isError").jsonPrimitive.boolean
+            val sc=result.getValue("structuredContent").jsonObject
+            assertFalse(r.body().contains(plannerToken.substringAfterLast('.')))
+            assertFalse(r.body().contains(token.substringAfterLast('.')))
+            return isErr to sc
+        }
+
+        // 1) Closed, self-contained JSON Schema 2020-12 with only resolvable local pointers.
+        val sid=openSession(plannerToken)
+        val listResp=s.mcp("""{"jsonrpc":"2.0","id":${rpcSeq++},"method":"tools/list"}""",sessionId=sid,version="2025-11-25")
+        assertEquals(200,listResp.statusCode(),listResp.body())
+        val tools=WireJson.json.parseToJsonElement(listResp.body()).jsonObject.getValue("result").jsonObject
+        val toolArr=tools.getValue("tools").jsonArray.map { it.jsonObject }
+        assertEquals(setOf("writhelm_command","writhelm_read"),toolArr.map { it.getValue("name").jsonPrimitive.content }.toSet())
+
+        fun verifyLocalRefs(node: kotlinx.serialization.json.JsonElement,root: JsonObject) {
+            when(node) {
+                is JsonObject -> {
+                    node["\$ref"]?.let { rv ->
+                        val ref=rv.jsonPrimitive.content
+                        assertTrue(ref.startsWith("#/"),"schema \$ref must be a local JSON pointer, got $ref")
+                        var cur: kotlinx.serialization.json.JsonElement=root
+                        for(segRaw in ref.removePrefix("#/").split("/")) {
+                            val seg=segRaw.replace("~1","/").replace("~0","~")
+                            cur=(cur as? JsonObject)?.get(seg) ?: fail("unresolved local \$ref $ref at segment $seg")
+                        }
+                    }
+                    node.values.forEach { verifyLocalRefs(it,root) }
+                }
+                is JsonArray -> node.forEach { verifyLocalRefs(it,root) }
+                else -> Unit
+            }
+        }
+        for(t in toolArr) {
+            val name=t.getValue("name").jsonPrimitive.content;val field=if(name=="writhelm_read")"read" else "command"
+            val input=t.getValue("inputSchema").jsonObject
+            assertEquals("https://json-schema.org/draft/2020-12/schema",input.getValue("\$schema").jsonPrimitive.content)
+            assertFalse(input.getValue("additionalProperties").jsonPrimitive.boolean,"inputSchema additionalProperties=false")
+            assertEquals(setOf(field),input.getValue("properties").jsonObject.keys)
+            assertEquals(listOf(field),input.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+            val output=t.getValue("outputSchema").jsonObject
+            assertEquals("https://json-schema.org/draft/2020-12/schema",output.getValue("\$schema").jsonPrimitive.content)
+            verifyLocalRefs(input,input);verifyLocalRefs(output,output)
+            assertFalse(input.toString().contains("urn:"));assertFalse(output.toString().contains("urn:"))
+        }
+
+        // 2) A filtered/unlisted tool grants no authority: READ-only reader cannot call writhelm_command.
+        val rSid=openSession(readerToken)
+        val rList=s.mcp("""{"jsonrpc":"2.0","id":${rpcSeq++},"method":"tools/list"}""",token=readerToken,sessionId=rSid,version="2025-11-25")
+        val rTools=WireJson.json.parseToJsonElement(rList.body()).jsonObject.getValue("result").jsonObject.getValue("tools").jsonArray
+        assertEquals(setOf("writhelm_read"),rTools.map { it.jsonObject.getValue("name").jsonPrimitive.content }.toSet())
+        val beforeReader=McpPinState(s.f)
+        val readerProp=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(82,"READER")))).decodeToString()
+        val rCall=callTool("writhelm_command","""{"command":$readerProp}""",rSid,readerToken)
+        assertTrue(rCall.first);assertEquals("error",rCall.second.getValue("kind").jsonPrimitive.content)
+        assertEquals("FORBIDDEN",rCall.second.getValue("code").jsonPrimitive.content)
+        beforeReader.assertUnchanged(McpPinState(s.f))
+
+        // 3) Owner resolution is human HTTP only, never a model MCP tool, even for the owner key itself.
+        val rOld=revision(80,"X0");s.f.propose(rOld)
+        val rid=UUID.randomUUID()
+        val pkt=packet(listOf(ReviewItem(UUID.randomUUID(),rOld.x()),ReviewItem(UUID.randomUUID(),rOld.contextReference())),listOf(rOld.contextReference()))
+        val reqSettle=s.f.core(CommandPayload.Request(rid,pkt))
+        assertTrue(reqSettle is CommandResult.Settled && reqSettle.receipt.outcome is LogicalOutcome.Success,"pending request created: $reqSettle")
+        val pending=assertIs<WorkflowResult.Success<ApprovalRequest>>(s.f.app.readRequest(ownerToken,project,rid)).value
+        val resolveCmd=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,
+            CommandPayload.Resolve(pending.id,pending.digest,pending.packet.digest,StructuredAnswer.Approve))).decodeToString()
+        val oSid=openSession(ownerToken)
+        val beforeOwner=McpPinState(s.f)
+        val mcpResolve=callTool("writhelm_command","""{"command":$resolveCmd}""",oSid,ownerToken)
+        assertTrue(mcpResolve.first);assertEquals("error",mcpResolve.second.getValue("kind").jsonPrimitive.content)
+        assertEquals("FORBIDDEN",mcpResolve.second.getValue("code").jsonPrimitive.content)
+        beforeOwner.assertUnchanged(McpPinState(s.f))
+        // Human HTTP command route with the exact same command and owner credential succeeds once.
+        val httpResolve=s.httpCommand(resolveCmd,token=ownerToken)
+        assertEquals(200,httpResolve.statusCode(),httpResolve.body())
+        assertTrue(httpResolve.body().contains("\"commandReplayed\":false"),httpResolve.body())
+        assertEquals(beforeOwner.resolutions+1,McpPinState(s.f).resolutions)
+
+        // 4) Strict domain parsing parity in BOTH transports: literal duplicate key, escaped duplicate
+        //    decoded name, integer overflow and unknown payload field all refuse with zero state effect.
+        val freshRev=revision(83,"Z")
+        val validCmd=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(freshRev))).decodeToString()
+        assertEquals(1,validCmd.split("\"requestKey\":\"").size-1)
+        assertTrue(validCmd.contains("\"formatVersion\":1"));assertTrue(validCmd.contains("\"payload\":{"))
+        val secret=plannerToken.substringAfterLast('.')
+        val variants=listOf(
+            "literal-duplicate-key" to validCmd.replace("\"requestKey\":\"","\"requestKey\":\"${UUID.randomUUID()}\",\"requestKey\":\""),
+            "escaped-duplicate-key" to validCmd.replace("\"requestKey\":\"","\"reques\\u0074Key\":\"${UUID.randomUUID()}\",\"requestKey\":\""),
+            "integer-overflow" to validCmd.replace("\"formatVersion\":1","\"formatVersion\":999999999999999999999999"),
+            "unknown-payload-field" to validCmd.replace("\"payload\":{","\"payload\":{\"unknownDomainField\":true,"),
+        )
+        assertEquals(4,variants.map { it.second }.distinct().size)
+        val beforeVariants=McpPinState(s.f)
+        for((label,bad) in variants) {
+            val h=s.httpCommand(bad)
+            assertEquals(400,h.statusCode(),"$label HTTP status: ${h.body()}")
+            assertTrue(h.body().contains("\"kind\":\"error\""),"$label HTTP envelope: ${h.body()}")
+            assertFalse(h.body().contains("\"outcome\""),label)
+            assertFalse(h.body().contains(secret),label)
+            val mcpBody="""{"jsonrpc":"2.0","id":${rpcSeq++},"method":"tools/call","params":{"name":"writhelm_command","arguments":{"command":$bad}}}"""
+            val mr=s.mcp(mcpBody,sessionId=sid,version="2025-11-25")
+            assertEquals(200,mr.statusCode(),mr.body())
+            assertFalse(mr.body().contains(secret),"$label MCP leaked secret")
+            val rootObj=WireJson.json.parseToJsonElement(mr.body()).jsonObject
+            if(rootObj.containsKey("error")) {
+                // Strict token/number/duplicate-name refusal at the bounded token-preserving ingress.
+                val errObj=rootObj.getValue("error").jsonObject
+                assertTrue(errObj.getValue("code").jsonPrimitive.int in listOf(-32700,-32600,-32602),"$label MCP rpc error: ${mr.body()}")
+                assertFalse(rootObj.containsKey("result"),"$label must not also return result")
+            } else {
+                val result=rootObj.getValue("result").jsonObject
+                assertTrue(result.getValue("isError").jsonPrimitive.boolean,"$label MCP isError must be true: ${mr.body()}")
+                val sc=result.getValue("structuredContent").jsonObject
+                assertEquals("error",sc.getValue("kind").jsonPrimitive.content,"$label MCP structuredContent: $sc")
+                assertFalse(sc.keys.contains("outcome"),label)
+                if(label=="unknown-payload-field") {
+                    assertEquals("INVALID_INPUT",sc.getValue("code").jsonPrimitive.content)
+                    assertEquals("error",sc.getValue("kind").jsonPrimitive.content)
+                }
+            }
+            beforeVariants.assertUnchanged(McpPinState(s.f))
+        }
+        // Positive control: the exact valid envelope publishes once over HTTP and replays once over MCP.
+        val okHttp=s.httpCommand(validCmd)
+        assertEquals(200,okHttp.statusCode(),okHttp.body())
+        assertTrue(okHttp.body().contains("\"commandReplayed\":false"))
+        val (okErr,okSc)=callTool("writhelm_command","""{"command":$validCmd}""",sid)
+        assertFalse(okErr);assertEquals("settled",okSc.getValue("kind").jsonPrimitive.content)
+        assertTrue(okSc.getValue("commandReplayed").jsonPrimitive.boolean)
+        assertEquals(beforeVariants.revisions+1,McpPinState(s.f).revisions)
+    }
+
     @Test fun crossTransportSharedKeyProducesSingleEffectAndConsistentReplayOverRealHttp()=McpPinServer().use { s ->
         val init=s.mcp(initializeRequest());assertEquals(200,init.statusCode(),init.body())
         val session=init.headers().firstValue("Mcp-Session-Id").orElseThrow()

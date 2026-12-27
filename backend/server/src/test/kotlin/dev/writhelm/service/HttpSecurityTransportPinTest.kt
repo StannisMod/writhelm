@@ -35,6 +35,8 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.*
@@ -380,6 +382,57 @@ class HttpSecurityTransportPinTest {
         assertFalse(badDigest.body().contains(plannerToken.substringAfterLast('.')))
         before.assertUnchanged(HttpPinState(s.f))
     }
+    @Test fun authTokenAndCancellationReasonNeverAppearInTraceSurfaces() {
+        fun initializeBodyStr()="""{"jsonrpc":"2.0","id":"init-trace","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"trace-pin","version":"1"}}}"""
+        // Transport and MCP adapters hold no reference to the lifecycle trace sink at all.
+        listOf(HttpAdapter::class.java,McpAdapter::class.java).forEach { cls ->
+            assertTrue(cls.declaredFields.none { ServiceTrace::class.java.isAssignableFrom(it.type) },
+                "${cls.simpleName} must not reference ServiceTrace")
+            cls.declaredConstructors.forEach { c -> assertTrue(c.parameterTypes.none { ServiceTrace::class.java.isAssignableFrom(it) }) }
+        }
+        val traceRoot=Files.createTempDirectory("au07-trace-pin-")
+        try {
+            val trace=ServiceTrace.open(traceRoot,debug=true,maxBytes=65536,rotations=1)
+            HttpPinServer().use { s ->
+                val secret=plannerToken.substringAfterLast('.')
+                val canarySecret="C".repeat(43)
+                val canaryToken="wh1.$storeId.${UUID(0L,4242L)}.$canarySecret"
+                // Real HTTP 401 with valid-shaped unknown secret and malformed bearer canary.
+                val listProjectsBody=StrictJson.encode(obj("formatVersion" to num(1),"projectId" to uuid(project),
+                    "operation" to str("list_projects"),"subject" to obj("cursor" to JNull,"pageSize" to num(8)))).decodeToString()
+                val r1=s.raw("POST","/api/v1/reads",emptyList(),listProjectsBody,token=canaryToken)
+                assertEquals(401,statusOf(r1))
+                val r2=s.raw("POST","/api/v1/reads",listOf("Origin: http://evil.example"),listProjectsBody,token=plannerToken)
+                assertEquals(403,statusOf(r2))
+                // Real MCP notifications/cancelled with a secret canary reason string.
+                val acceptHdr=listOf("Accept" to "application/json, text/event-stream")
+                val init=s.call("POST","/mcp",initializeBodyStr(),token=plannerToken,headers=acceptHdr)
+                assertEquals(200,init.statusCode(),init.body())
+                val sid=init.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                val hdrs=acceptHdr+listOf("Mcp-Session-Id" to sid,"MCP-Protocol-Version" to "2025-11-25")
+                assertEquals(202,s.call("POST","/mcp","""{"jsonrpc":"2.0","method":"notifications/initialized"}""",headers=hdrs).statusCode())
+                val cancelMarker="CANCEL_SECRET_CANARY_MARKER_991_XYZ"
+                val cancel=s.call("POST","/mcp","""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4,"reason":"$cancelMarker"}}""",headers=hdrs)
+                assertEquals(202,cancel.statusCode(),cancel.body())
+                assertFalse(cancel.body().contains(cancelMarker))
+                assertFalse(bodyOf(r1).contains(canarySecret));assertFalse(bodyOf(r1).contains(plannerToken))
+                // Feed only production-shaped supervisor/panel lifecycle facts (fixed codes, no payloads/URIs with secrets).
+                trace.transition(SupervisorStatus(SupervisorPhase.FAILED,1,"native-start","NATIVE_STOP_REFUSED",true))
+                trace.defect("panel","PANEL_REFUSED");trace.defect("control","CONTROL_REFUSED")
+                trace.info("service","stop control-stop requested")
+                val logsDir=traceRoot.resolve("private/logs")
+                val files=Files.list(logsDir).use { st -> st.toList() }
+                assertTrue(files.isNotEmpty())
+                val allText=buildString { files.forEach { append(Files.readString(it)).append('\n') } }
+                listOf(plannerToken,secret,canaryToken,canarySecret,cancelMarker,"Authorization","Bearer ","list_projects").forEach { needle ->
+                    assertFalse(allText.contains(needle),"trace must not contain '$needle': $allText")
+                }
+            }
+        } finally {
+            Files.walk(traceRoot).use { st -> st.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+        }
+    }
+
     @Test fun readOnlyCredentialCannotCommandOverTransport()=HttpPinServer().use { s ->
         val command=CommandCodec().encode(CoreCommand(UUID.randomUUID(),project,CommandPayload.Propose(revision(30)))).decodeToString()
         val before=HttpPinState(s.f)
