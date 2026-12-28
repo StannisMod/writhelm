@@ -26,20 +26,21 @@ export async function provisionHarnessExecutionDeployment(config:Readonly<{
 }>,native:Pick<OpenCodeClient,"session"|"model"|"config">){
   const before=await native.session.get({sessionID:config.sessionID})
   if(before.id!==config.sessionID||before.revert||before.location.directory!==config.workRoot)nativeUnavailable()
+  // Canonical profile identity is authoritative for the target worker model: a task may select
+  // a different model from the controller chat's current model. Native inventory supplies only
+  // the materialized settings/limits/baseURL for that exact canonical model and variant.
+  const p=exactJSON(config.profileRecordJSON,nativeUnavailable).payload
+  if(typeof p?.model?.providerId!=="string"||!p.model.providerId||typeof p.model.modelId!=="string"||!p.model.modelId||
+    p.model.variant!==null&&(typeof p.model.variant!=="string"||!p.model.variant.length))nativeUnavailable()
   const inventory=await native.model.list({location:{directory:config.workRoot}})
-  const selected:{providerID:string;id:string;variant?:string}|undefined=before.model??await native.model.default({location:{directory:config.workRoot}}).then(r=>
-    r.data?{providerID:r.data.providerID,id:r.data.id}:undefined)
-  if(!selected)throw new Error("OpenCode has no selected available execution model")
+  const selected={providerID:p.model.providerId,id:p.model.modelId}
   const model=inventory.data.find(m=>m.enabled&&m.providerID===selected.providerID&&m.id===selected.id)
   if(!model)nativeUnavailable()
-  const variant=selected.variant??"default",override=model.variants.find(v=>v.id===variant)
+  const variant=p.model.variant??"default",override=model.variants.find(v=>v.id===variant)
   if(variant!=="default"&&!override)nativeUnavailable()
   // Model.Info is materialized by OpenCode after provider/model transforms. Never retain its
   // headers/body/settings wholesale: they can contain credentials and private provider metadata.
   const settings={...model.settings,...override?.settings}
-  const p=exactJSON(config.profileRecordJSON,nativeUnavailable).payload
-  const expected={providerID:p?.model?.providerId,id:p?.model?.modelId,variant:p?.model?.variant??"default"}
-  if(contextJSON({...selected,variant})!==contextJSON(expected))nativeUnavailable()
   const effortKeys=["reasoningEffort","effort"].filter(key=>typeof settings[key]==="string")
   if(p.effort!=="native-default"&&(effortKeys.length!==1||settings[effortKeys[0]!]!==p.effort))
     throw new Error("canonical effort does not match an observable OpenCode effort setting")
@@ -60,7 +61,9 @@ export async function provisionHarnessExecutionDeployment(config:Readonly<{
     auto:true,background:false,keepTokens:keepTokens??null,bufferTokens:bufferTokens??null})
   assertNativeContextPolicy(entries,config.profileRecordJSON,contextPolicyJSON)
   const after=await native.session.get({sessionID:config.sessionID})
-  if(after.revert||after.location.directory!==config.workRoot||contextJSON(before.model??null)!==contextJSON(after.model??null))nativeUnavailable()
+  // The session model need not equal WProfile.model, but it must not change mid-provision.
+  if(after.id!==config.sessionID||after.revert||after.location.directory!==config.workRoot||
+    contextJSON(before.model??null)!==contextJSON(after.model??null))nativeUnavailable()
   return provisionExecutionDeployment({...config,contextPolicyJSON,executionJSON:contextJSON({
     formatVersion:1,profileKeyJSON,model:{providerID:selected.providerID,id:selected.id,...(p.model.variant===null?{}:{variant:p.model.variant})},
     baseURL:settings.baseURL??null,routeID:p.route,effortOptionKey,

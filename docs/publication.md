@@ -1,5 +1,119 @@
 # Publication policy
 
+## P70 — Owner model selection on the launch-order panel (2026-12-28)
+
+Continuation of P48–P69 under the owner-approved owner-order model-selection design (global model,
+per-task override, `requireVision`; canonical `WProfile.model` authority; fail-closed validation;
+local commits ONLY, NO push). `RecoveryDriver.kt`, `.private/**`, `docs/tasks/**`, `build/**` and
+`dist/**` are never staged or committed. This amendment admits explicit staging and local commit of
+exactly these paths:
+
+- `docs/publication.md` — this P70 amendment record.
+- `.gitignore` — whitelist of the two new adapter paths below (no other ignore changes).
+- `adapters/opencode/src/owner-model-selection.ts` — new owner-model selection domain: custody
+  (`owner-model-selection`, CAS `apply`/`updatePreference`/`markApplied`, cold-reopen persistence),
+  `OWNER_MODEL_MESSAGES` Russian owner-facing texts, inventory fail-closed validation
+  (`MODEL_INVENTORY_UNAVAILABLE`, `MODEL_TOOLS_UNSUPPORTED`, `MODEL_CAPABILITY_MISMATCH`,
+  unknown/disabled/variant/baseURL refusals; zero model calls), panel state build (pure read),
+  and `applyOwnerModelPreference`: preflight deployment provisioning + authoritative
+  verification/manifest reconstruction BEFORE the first canonical command, then immutable derived
+  profiles/tasks/manifests/task-heads and a derived dispatch plan + derived owner-order proposal
+  preserving `after` edges, retry-idempotent by deterministic seeds. The derived
+  `record_dispatch_plan` always carries `futureDependencies` on every entry for `formatVersion`
+  2/3 (deleted only for v1) — the Kotlin `DispatchPlanCandidateCodec` requires that field — and the
+  plan seed domain is `owner-model-dispatch-plan-v2` so a retained v1-domain command can never pin
+  superseded bytes under the same `requestKey` (derived profile/task/manifest keys are unchanged
+  and therefore reused, not duplicated).
+- `adapters/opencode/src/contracts.ts` — `OwnerModelChoice` closed schema and the
+  `owner-order.selectModel` bridge method (global/task scope, optional `requireVision`).
+- `adapters/opencode/src/automatic-approval.ts` — native-main-only `ownerModelContext`: revalidates
+  the chat binding and protected controller profile, resolves `deploymentRoot`/`service` from
+  `automatic-worker-runtime` or the registered-controller locator, and reads the controller-scoped
+  token from `<deploymentRoot>/native` custody (never the assignment/agent token; the token never
+  crosses to a renderer and is never used for model calls).
+- `adapters/opencode/src/presentation-core.ts` — bridge wiring: `view` enriches the owner-order view
+  with optional read-only model state, `selectModel` persists the preference to custody with
+  hold-reply semantics, `select` keeps the exact historical path when no model preference was ever
+  saved and otherwise derives+selects the derived proposal, rewrites task preferences to derived
+  taskIds and records `markApplied` only when the model path actually ran.
+- `adapters/opencode/src/primary-bootstrap.ts` — `provisionHarnessExecutionDeployment` takes the
+  worker model from canonical `WProfile.model` (provider/model/variant) instead of
+  `session.model`/model.default; `session.model` is only required to be stable across provisioning.
+- `adapters/opencode/src/project-preparation.ts` — extracts the shared exact approved-packet loader
+  (`approvedKnowledgePackets`) and the pure prepared-verification builder
+  (`buildPreparedVerification`) so owner-model task derivation reproduces identical
+  criteria/gate/verification identities; behavior of the existing preparation flow is unchanged.
+- `adapters/opencode/src/owner-order-panel.ts` — launch-order panel model UI: global default model
+  select, per-task model select with «Общая модель панели» inherit option, per-task vision
+  requirement checkbox, capability badges (vision/tools, «без tools»), Russian hold notices from
+  `OWNER_MODEL_MESSAGES`, model-dirty button labels («Выбрать этот порядок запуска» /
+  «Применить модели и порядок» / «Порядок уже выбран») and rollback to custody state on refusal.
+- `adapters/opencode/tests/owner-model-selection.test.ts` — new suite (10 tests + panel/integration
+  cases): custody CAS/cold-reopen, fail-closed inventory validation without model calls or
+  canonical writes, derived canonical publication with gate/edge preservation and retry
+  idempotency, `futureDependencies` producer remapping, the v3-entries regression below, panel DOM
+  rendering and single-bridge `createPresentationCore` integration for both the
+  automatic-worker-runtime and registered-controller paths.
+- `adapters/opencode/tests/native-primary.test.ts` — provisioning test updated for canonical
+  `WProfile.model` authority (session model intentionally different, mid-provision flip refused,
+  retained deployment records model/baseURL, no credential retention).
+
+Measured gates on this exact tree (final build compiled from these sources; logs retained under
+`.private/contract-test-audit-001/env-runs`):
+- TypeScript `tsc6 -p tsconfig.json` — exit 0; `vite build` — exit 0.
+- Targeted `node --conditions=browser --test build/tests/owner-model-selection.test.js
+  build/tests/native-primary.test.js` (clean env) — 56/56 pass.
+- Canonical TS (`node --conditions=browser --test --test-concurrency=1 --test-reporter=spec
+  build/tests/*.test.js`, clean `env -i`) — 721 tests, 715 pass, 3 pre-existing environment
+  failures (`link-route.test.js`, `native.test.js`, `retention-regression.test.js`), 3 skipped
+  (`TS_RC=1` from those baseline failures); comparator reports `GATE: PASS`
+  (`removed=0`, `flips=0`, `new-failures=0`).
+- Gradle `bash ./gradlew installDist test --offline` (canonical env, workers.max=7) — 1940 tests,
+  1937 pass, 0 failures, 0 errors, 3 skipped (`rc=0`; XML totals recorded in
+  `.private/contract-test-audit-001/env-runs/gradle-test-p70-model-results.json`).
+
+Regression measurement (red/green) for the v3-entries fix: the new test
+«record_dispatch_plan formatVersion 3 with candidateChecks and empty futureDependencies keeps
+futureDependencies: [] on every entry» was run against the pre-fix build (conditional field
+emission restored) and failed exactly at `record_dispatch_plan` with
+`OwnerModelHold MODEL_CANONICAL_REJECTED` / `detailCode INVALID_INPUT`; after the fix it passes.
+
+Live measurement on stand `<SN2>` (recipe
+`8e481402e429e6f0d6969b6b9057f44aa74f4cebfa6331ba7b3719868a44f681`; Java service on 127.0.0.1:44005,
+registered native serve on 127.0.0.1:46145, patched Desktop 2.4.2 with CDP, desktop sidecar on
+127.0.0.1:55431, `localstub` OpenAI-compatible stub on 127.0.0.1:55791; evidence retained in
+`.private/contract-test-audit-001/env-runs/p70-live-sn2-evidence.json`; the shared recipe-keyed
+installation plugin cache was NOT modified — the fixed plugin ran from the stand-local copy
+`<stand>/p70-plugin-fix`):
+- The planner chat (registered controller `d3a9309b…`, project `dac7411e…`, clean git project)
+  had an approved contract, prepared execution deployment, two executable tasks and a pending
+  owner-order proposal, all prepared without model calls; planner model GLM-5.3
+  (`excepto/appfactory-glm-glm-5.3`) was the only external LLM used anywhere.
+- Panel DOM checks on the real GUI: initial defaults (global = GLM-5.3, tasks inherit, vision
+  off, 16 model options, «без tools» badge, no UUID/hex leaks in visible text); picking the
+  no-tools model shows the exact `MODEL_TOOLS_UNSUPPORTED` Russian text and reverts the select;
+  picking a non-vision model for a vision-required task shows the exact `MODEL_CAPABILITY_MISMATCH`
+  text and reverts; successful `selectModel` persists custody with zero canonical writes and zero
+  model calls; unknown/disabled/variant models are refused fail-closed.
+- The first live `select` exposed the v3-entries defect measured above on the real service (8
+  create/head commands settled; the retained `record_dispatch_plan` bytes replay returns HTTP 400
+  `INVALID_INPUT`; the panel held with the `MODEL_COMMAND_HELD` owner text and preserved the
+  original identifiers). After the fix, the same GUI flow completed in ~2.0 s: derived proposal
+  `139d1c56-1667-51ee-82d0-54ccdd421596` on derived plan `3e41e749-7f13-5aff-bd87-fa6459173195`
+  (`formatVersion 3`, 1 candidate check, `futureDependencies: []` on both entries), derived
+  profiles/manifests reused (no duplicates; task count 4→5 only because the vision-requiring task
+  got a fresh deterministic task key), task preferences rewritten to the derived taskIds,
+  `markApplied` decision digest equal to the selected order's decision digest, and the panel shows
+  «Порядок уже выбран» (disabled).
+- Worker start with the selected models actually happened on `localstub`:
+  `<stand>/local-stub/requests.jsonl` records `"model":"stub-vision"` (task 1, vision+tools,
+  maxTokens 8192) and, ~26 s later following the `after` edge, `"model":"stub-text"` (task 2);
+  `dispatch-context` for the derived plan returns 200 with both entries, 2 active assignments and
+  2 dispatch attempts; `decodeNativeExecutionDeployment` over the retained
+  `<deploymentRoot>/bootstrap` execution-profile records yields exactly
+  `localstub/stub-vision`+`high` and `localstub/stub-text` with the stub baseURL and routes
+  `native:localstub:stub-vision` / `native:localstub:stub-text`.
+
 ## P69 — Item-2 NCT journey fixture alignment, durable evidence and documented held defects (2026-12-28)
 
 Continuation of P48–P68 under the owner's explicit scope instruction «Делаем только пункт 2, потом

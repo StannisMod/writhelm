@@ -6,7 +6,8 @@ import { exactJSON } from "./strict-json.js"
 
 /** Owner-facing launch-order surface: a topological flowchart and human task summaries.
  * No task UUIDs, proposal ids/digests, clause codes or canonical record fields are rendered.
- * No mutation at mount/poll; the sole select RPC is the explicit enabled owner button. */
+ * No mutation at mount/poll: select runs only on the explicit owner order button, and selectModel
+ * runs only on an explicit owner dropdown/checkbox change (persisting model preference in custody). */
 
 const SVG_NS = "http://www.w3.org/2000/svg"
 let graphInstanceCounter = 0
@@ -78,6 +79,134 @@ function humanSelectError(code: string): string {
   if (code === "UNAVAILABLE" || code === "BUSY" || code === "RATE_LIMIT")
     return "Сервис сейчас занят или временно не ответил. Ваш выбор не записан — нажмите кнопку ещё раз."
   return "Сервис временно не подтвердил выбор. Порядок задач не изменён — повторите попытку позже."
+}
+
+type PanelModelChoice = { providerID: string; id: string; variant: string | null }
+type PanelModelOption = { choice: PanelModelChoice; label: string; vision: boolean; tools: boolean; contextTokens: number }
+type PanelTaskModelState = {
+  model: PanelModelChoice | null; effective: PanelModelChoice; requireVision: boolean
+  vision: boolean | null; available: boolean; profileModel: PanelModelChoice | null
+}
+type PanelModelState = {
+  available: boolean; plannerModel: PanelModelChoice | null; global: PanelModelChoice; globalAvailable: boolean
+  options: PanelModelOption[]; digest: string; tasks: Record<string, PanelTaskModelState>; appliedToCurrentSelection: boolean
+}
+
+function panelModelChoice(value: unknown): PanelModelChoice | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const v = value as Record<string, unknown>
+  if (typeof v.providerID !== "string" || !v.providerID || v.providerID.length > 256 ||
+    typeof v.id !== "string" || !v.id || v.id.length > 256) return null
+  if (v.variant !== null && typeof v.variant !== "string") return null
+  const variant = v.variant === "default" ? null : (v.variant as string | null)
+  if (variant !== null && (!variant.length || variant.length > 128)) return null
+  return { providerID: v.providerID, id: v.id, variant }
+}
+
+function samePanelChoice(a: PanelModelChoice | null | undefined, b: PanelModelChoice | null | undefined): boolean {
+  return Boolean(a && b && a.providerID === b.providerID && a.id === b.id && (a.variant ?? null) === (b.variant ?? null))
+}
+
+/** Strip internal codes/UUIDs/digests from model display labels without altering meaning. */
+function cleanModelLabel(value: unknown): string {
+  return cleanOrderText(value)
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "")
+    .replace(/\b[a-f0-9]{64}\b/gi, "")
+    .replace(/\b(STALE_VIEW|UNAVAILABLE|DOMAIN_REJECTED)\b/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .slice(0, 140)
+}
+
+function parsePanelModelState(raw: unknown): PanelModelState | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const r = raw as Record<string, unknown>
+  if (r.available !== true) return undefined
+  const global = panelModelChoice(r.global)
+  if (!global || !Array.isArray(r.options)) return undefined
+  const options: PanelModelOption[] = []
+  for (const item of r.options) {
+    if (!item || typeof item !== "object") continue
+    const o = item as Record<string, unknown>
+    const choice = panelModelChoice(o.choice)
+    const label = cleanModelLabel(o.label)
+    if (!choice || !label) continue
+    options.push({
+      choice, label, vision: o.vision === true, tools: o.tools !== false,
+      contextTokens: typeof o.contextTokens === "number" && Number.isSafeInteger(o.contextTokens) ? o.contextTokens : 0,
+    })
+  }
+  const tasks: Record<string, PanelTaskModelState> = {}
+  if (r.tasks && typeof r.tasks === "object" && !Array.isArray(r.tasks)) {
+    for (const [taskId, rawTask] of Object.entries(r.tasks)) {
+      const t = rawTask as Record<string, unknown> | null
+      if (!t || typeof t !== "object") continue
+      const effective = panelModelChoice(t.effective)
+      if (!effective) continue
+      tasks[taskId] = {
+        model: t.model === null ? null : panelModelChoice(t.model),
+        effective, requireVision: t.requireVision === true,
+        vision: typeof t.vision === "boolean" ? t.vision : null,
+        available: t.available !== false,
+        profileModel: t.profileModel ? panelModelChoice(t.profileModel) : null,
+      }
+    }
+  }
+  return {
+    available: true, plannerModel: r.plannerModel ? panelModelChoice(r.plannerModel) : null,
+    global, globalAvailable: r.globalAvailable !== false, options,
+    digest: typeof r.digest === "string" && /^[a-f0-9]{64}$/.test(r.digest) ? r.digest : "",
+    tasks, appliedToCurrentSelection: r.appliedToCurrentSelection !== false,
+  }
+}
+
+function formatContextTokens(value: number): string {
+  if (!Number.isSafeInteger(value) || value <= 0) return ""
+  return value >= 1000 ? `${Math.round(value / 1000)}k` : String(value)
+}
+
+function selectedOptionValue(select: HTMLSelectElement): string {
+  for (let i = 0; i < select.options.length; i++) {
+    const option = select.options[i]!
+    if (option.selected) return option.getAttribute("value") ?? ""
+  }
+  return ""
+}
+
+function setSelectValue(select: HTMLSelectElement, value: string): void {
+  // Clear non-matches first and set the match LAST: setting option.selected=false must never clear
+  // an already-selected option (linkedom's select setter does that; browsers tolerate either order).
+  for (let i = 0; i < select.options.length; i++) {
+    if (select.options[i]!.getAttribute("value") !== value) select.options[i]!.selected = false
+  }
+  for (let i = 0; i < select.options.length; i++) {
+    if (select.options[i]!.getAttribute("value") === value) { select.options[i]!.selected = true; break }
+  }
+  try { (select as HTMLSelectElement & { value?: string }).value = value } catch { /* linkedom uses option.selected */ }
+}
+
+/** Sanitize a main-process model message without truncating static sentences (labels cap at 140). */
+function cleanModelMessage(value: unknown): string {
+  return cleanOrderText(value)
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "")
+    .replace(/\b[a-f0-9]{64}\b/gi, "")
+    .replace(/\b(STALE_VIEW|UNAVAILABLE|DOMAIN_REJECTED|MODEL_[A-Z_]+|OWNER_[A-Z_]+)\b/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .slice(0, 400)
+}
+
+function selectFailureText(result: { code: string; resultJSON?: string }): string {
+  if (result.resultJSON) {
+    try {
+      const parsed = JSON.parse(result.resultJSON)
+      if (typeof parsed?.message === "string") {
+        const clean = cleanModelMessage(parsed.message)
+        if (clean) return clean
+      }
+    } catch { /* fall back to code mapping */ }
+  }
+  return humanSelectError(result.code)
 }
 
 export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof OwnerOrderPresentation.spec>,
@@ -205,7 +334,7 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
   createEffect(() => {
     currentSessionKey()
     const bound = untrack(session), mine = ++epoch
-    let closed = false, busy = false
+    let closed = false, busy = false, modelBusy = false
     let actionNotice = ""
     let lastProposalDigest = ""
     let activeFrame: { proposalId: string; proposalDigest: string; expectedDecision: string } | null = null
@@ -247,13 +376,14 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
         }
 
         const payloads: Array<Record<string, unknown> | undefined> = []
-        const titles: string[] = [], summaries: string[] = []
+        const titles: string[] = [], summaries: string[] = [], taskIdsByIndex: string[] = []
         const indexByTaskId = new Map<string, number>()
         for (let i = 0; i < tasks.length; i++) {
           const ref = parse(tasks[i].taskJSON)
           const record = parse(records[i])
           const payload = record?.data?.payload
           const taskId = typeof ref?.key?.taskId === "string" ? ref.key.taskId : ""
+          taskIdsByIndex.push(taskId)
           if (taskId && !indexByTaskId.has(taskId)) indexByTaskId.set(taskId, i)
           payloads.push(payload)
           titles.push(orderTaskTitle(payload, i))
@@ -305,6 +435,54 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
         note.textContent = "Стрелка означает: задача запускается после старта указанной задачи (не обязательно после её завершения). Задачи на одном уровне без связей друг с другом можно выполнять параллельно. Утверждённые контракты и проверки допуска остаются обязательными."
         body.appendChild(note)
 
+        const modelState = parsePanelModelState(view.modelState)
+        const choiceDisplayLabel = (choice: PanelModelChoice): string => {
+          const match = modelState?.options.find(o => samePanelChoice(o.choice, choice))
+          if (match) return cleanModelLabel(match.label)
+          return cleanModelLabel(`${choice.id} (${choice.providerID})`)
+        }
+        const optionIndexFor = (choice: PanelModelChoice | null | undefined): number =>
+          modelState && choice ? modelState.options.findIndex(o => samePanelChoice(o.choice, choice)) : -1
+
+        let globalModelSelect: HTMLSelectElement | undefined
+        if (modelState) {
+          const box = document.createElement("section")
+          box.setAttribute("data-order-model-global", "true")
+          box.style.cssText = "border:1px solid var(--border-base, rgba(127,127,127,.32));border-radius:10px;padding:10px 12px;margin:0 0 12px;box-sizing:border-box;max-width:100%"
+          const label = document.createElement("label")
+          label.style.cssText = "display:block;font-size:13px;font-weight:600;margin-bottom:6px"
+          label.textContent = "Модель для воркеров по умолчанию (по умолчанию — текущая модель планировщика)"
+          globalModelSelect = document.createElement("select")
+          globalModelSelect.setAttribute("data-action", "select-global-model")
+          globalModelSelect.style.cssText = "width:100%;max-width:100%;box-sizing:border-box;padding:6px 8px;border-radius:7px;border:1px solid var(--border-base, rgba(127,127,127,.4));background:var(--background-surface, #262a33);color:inherit;font:inherit;font-size:13px"
+          modelState.options.forEach((opt, index) => {
+            const option = document.createElement("option")
+            option.setAttribute("value", `m${index}`)
+            const caps = [opt.vision ? "vision" : null, opt.tools ? "tools" : "без tools", formatContextTokens(opt.contextTokens)].filter(Boolean).join(" · ")
+            option.textContent = cleanModelLabel(`${opt.label} — ${caps}`)
+            globalModelSelect!.appendChild(option)
+          })
+          const globalIdx = optionIndexFor(modelState.global)
+          if (globalIdx >= 0) setSelectValue(globalModelSelect, `m${globalIdx}`)
+          else {
+            const missing = document.createElement("option")
+            missing.setAttribute("value", "__unavailable__")
+            missing.textContent = "Выбранная модель сейчас недоступна"
+            globalModelSelect.appendChild(missing)
+            setSelectValue(globalModelSelect, "__unavailable__")
+          }
+          box.append(label, globalModelSelect)
+          const hint = document.createElement("div")
+          hint.style.cssText = "margin-top:6px;font-size:12px;opacity:.82;line-height:1.4"
+          const plannerLabel = modelState.plannerModel ? choiceDisplayLabel(modelState.plannerModel) : ""
+          hint.textContent = (modelState.globalAvailable ? "" : "Выбранная модель временно недоступна в списке — перед запуском потребуется выбрать доступную. ") +
+            (plannerLabel && !samePanelChoice(modelState.global, modelState.plannerModel)
+              ? `Текущая модель планировщика: ${plannerLabel}. ` : "") +
+            "Для каждой задачи ниже можно выбрать свою модель или оставить общую."
+          box.appendChild(hint)
+          body.appendChild(box)
+        }
+
         const graphWrap = document.createElement("div")
         graphWrap.style.cssText = "max-width:100%;overflow-x:auto"
         const svg = renderGraph(order, levels, titles, summaries, preds)
@@ -312,19 +490,23 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
         body.appendChild(graphWrap)
 
         // Choose button: the first and primary action directly under the graph.
+        const modelsDirty = Boolean(view.selected && modelState && modelState.appliedToCurrentSelection === false)
+        const alreadySelected = Boolean(view.selected) && !modelsDirty
+        const idleButtonLabel = alreadySelected ? "Порядок уже выбран" : modelsDirty ? "Применить модели и порядок" : "Выбрать этот порядок запуска"
         const choose = document.createElement("button")
         choose.type = "button"
         choose.setAttribute("data-action", "select-order")
-        choose.textContent = view.selected ? "Порядок уже выбран" : "Выбрать этот порядок запуска"
-        choose.disabled = !!view.selected
+        choose.textContent = idleButtonLabel
+        choose.disabled = alreadySelected
         choose.style.cssText = "display:block;max-width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere;margin:10px 0 6px;padding:9px 18px;border-radius:8px;border:1px solid #6ea8fe88;font:inherit;font-weight:650;cursor:pointer;background:rgba(110,168,254,.16);color:inherit"
-        choose.style.opacity = view.selected ? "0.6" : "1"
-        if (view.selected) choose.style.cursor = "default"
+        choose.style.opacity = alreadySelected ? "0.6" : "1"
+        if (alreadySelected) choose.style.cursor = "default"
         const actionStatus = document.createElement("p")
         actionStatus.setAttribute("data-order-action-status", "true")
         actionStatus.setAttribute("aria-live", "polite")
         actionStatus.style.cssText = "margin:0 0 16px;font-size:13px;font-weight:600;line-height:1.4;color:inherit;overflow-wrap:anywhere"
-        const idleNotice = actionNotice || (view.selected ? "Выбор уже записан. Дополнительных действий на этой панели нет — её можно закрыть." : "")
+        const idleNotice = actionNotice || (alreadySelected ? "Выбор уже записан. Дополнительных действий на этой панели нет — её можно закрыть."
+          : modelsDirty ? "Модели на панели изменены — нажмите кнопку выше, чтобы применить их к выбранному порядку запуска." : "")
         actionStatus.textContent = idleNotice
         actionStatus.style.display = idleNotice ? "block" : "none"
         const showNotice = (text: string) => {
@@ -363,9 +545,9 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
                 if (closed) return
               }
             } else {
-              showNotice(humanSelectError(answer.code))
+              showNotice(selectFailureText(answer))
               choose.disabled = false
-              choose.textContent = "Выбрать этот порядок запуска"
+              choose.textContent = idleButtonLabel === "Порядок уже выбран" ? "Выбрать этот порядок запуска" : idleButtonLabel
               choose.style.opacity = "1"
               choose.style.cursor = "pointer"
               status.textContent = actionNotice
@@ -377,7 +559,7 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
             if (closed) return
             showNotice("Не удалось подтвердить выбор. Проверьте состояние порядка и при необходимости нажмите кнопку ещё раз.")
             choose.disabled = false
-            choose.textContent = "Выбрать этот порядок запуска"
+            choose.textContent = idleButtonLabel === "Порядок уже выбран" ? "Выбрать этот порядок запуска" : idleButtonLabel
             choose.style.opacity = "1"
             choose.style.cursor = "pointer"
             status.textContent = actionNotice
@@ -389,6 +571,46 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
         }
         body.appendChild(choose)
         body.appendChild(actionStatus)
+
+        const runSelectModel = async (
+          payload: { scope: "global"; model: PanelModelChoice } | { scope: "task"; taskId: string; model: PanelModelChoice | null; requireVision: boolean },
+          controls: Array<{ disabled: boolean }>,
+        ) => {
+          if (modelBusy || closed || untrack(currentSessionKey) !== bound.key || activeFrame !== myFrame) return
+          modelBusy = true
+          for (const c of controls) c.disabled = true
+          showNotice("Сохраняем выбор модели…")
+          try {
+            const common = { session: bound, proposalDigest: myFrame.proposalDigest, expectedModelDigest: modelState?.digest ?? "" }
+            const result = await bridge.selectModel(payload.scope === "global"
+              ? { ...common, scope: "global", model: payload.model }
+              : { ...common, scope: "task", taskId: payload.taskId, model: payload.model, requireVision: payload.requireVision })
+            if (closed) return
+            if (!result.ok) showNotice(selectFailureText(result))
+            else showNotice("Модель сохранена. Она будет применена при подтверждении порядка запуска.")
+            forceRender = true
+            await refresh()
+          } catch {
+            if (closed) return
+            showNotice("Не удалось сохранить выбор модели. Проверьте соединение и повторите попытку.")
+            forceRender = true
+            await refresh()
+          } finally {
+            modelBusy = false
+            for (const c of controls) c.disabled = false
+          }
+        }
+
+        if (globalModelSelect && modelState) {
+          const select = globalModelSelect
+          select.onchange = () => {
+            const value = selectedOptionValue(select)
+            if (!value.startsWith("m") || value === "__unavailable__") return
+            const index = Number(value.slice(1))
+            const option = Number.isInteger(index) ? modelState.options[index] : undefined
+            if (option) void runSelectModel({ scope: "global", model: option.choice }, [select])
+          }
+        }
 
         const cards = document.createElement("section")
         cards.style.cssText = "display:flex;flex-direction:column;gap:12px"
@@ -410,6 +632,86 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
             ? "Стартует после запуска: " + predTitles.join("; ")
             : "Стартует сразу (без ограничений по порядку запуска)"
           card.appendChild(edge)
+
+          if (modelState) {
+            const taskId = taskIdsByIndex[taskIndex] ?? ""
+            const tm = modelState.tasks[taskId] ?? {
+              model: null, effective: modelState.global, requireVision: false,
+              vision: null, available: true, profileModel: null,
+            }
+            const modelBox = document.createElement("div")
+            modelBox.setAttribute("data-order-task-model", "true")
+            modelBox.style.cssText = "margin:0 0 10px;padding:8px 10px;border-radius:8px;background:rgba(127,127,127,.08);box-sizing:border-box"
+
+            const taskLabel = document.createElement("label")
+            taskLabel.style.cssText = "display:block;font-size:12px;font-weight:600;margin-bottom:4px;opacity:.92"
+            taskLabel.textContent = "Модель воркера для этой задачи"
+
+            const taskSelect = document.createElement("select")
+            taskSelect.setAttribute("data-action", "select-task-model")
+            taskSelect.style.cssText = "width:100%;max-width:100%;box-sizing:border-box;padding:5px 7px;border-radius:7px;border:1px solid var(--border-base, rgba(127,127,127,.4));background:var(--background-surface, #262a33);color:inherit;font:inherit;font-size:13px"
+            const inheritOption = document.createElement("option")
+            inheritOption.setAttribute("value", "__inherit__")
+            inheritOption.textContent = cleanModelLabel("Общая модель панели: " + choiceDisplayLabel(modelState.global))
+            taskSelect.appendChild(inheritOption)
+            modelState.options.forEach((opt, index) => {
+              const option = document.createElement("option")
+              option.setAttribute("value", `m${index}`)
+              const caps = [opt.vision ? "vision" : null, opt.tools ? "tools" : "без tools", formatContextTokens(opt.contextTokens)].filter(Boolean).join(" · ")
+              option.textContent = cleanModelLabel(`${opt.label} — ${caps}`)
+              taskSelect.appendChild(option)
+            })
+            if (tm.model === null) setSelectValue(taskSelect, "__inherit__")
+            else {
+              const idx = optionIndexFor(tm.model)
+              if (idx >= 0) setSelectValue(taskSelect, `m${idx}`)
+              else {
+                const missing = document.createElement("option")
+                missing.setAttribute("value", "__task_unavailable__")
+                missing.textContent = "Выбранная для задачи модель сейчас недоступна"
+                taskSelect.appendChild(missing)
+                setSelectValue(taskSelect, "__task_unavailable__")
+              }
+            }
+
+            const effectiveDiv = document.createElement("div")
+            effectiveDiv.style.cssText = "margin-top:5px;font-size:12px;line-height:1.4;opacity:.88"
+            const effectiveLabel = choiceDisplayLabel(tm.model ?? modelState.global)
+            const capText = tm.vision === true ? "vision: да" : tm.vision === false ? "vision: нет" : ""
+            effectiveDiv.textContent = cleanModelLabel("Модель для этой задачи: " + effectiveLabel) +
+              (capText ? ` · ${capText}` : "") + (!tm.available ? " · недоступна" : "") +
+              (tm.profileModel && !samePanelChoice(tm.profileModel, tm.effective)
+                ? cleanModelLabel(" · сейчас в профиле задачи: " + choiceDisplayLabel(tm.profileModel)) : "")
+
+            const visionLabel = document.createElement("label")
+            visionLabel.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;cursor:pointer;flex-wrap:wrap"
+            const visionCheckbox = document.createElement("input")
+            visionCheckbox.type = "checkbox"
+            visionCheckbox.setAttribute("data-action", "toggle-task-vision")
+            visionCheckbox.checked = tm.requireVision
+            if (tm.requireVision) visionCheckbox.setAttribute("checked", "")
+            const visionText = document.createElement("span")
+            visionText.textContent = "Требуется vision (обработка изображений)"
+            visionLabel.append(visionCheckbox, visionText)
+
+            taskSelect.onchange = () => {
+              const value = selectedOptionValue(taskSelect)
+              if (value === "__inherit__") {
+                void runSelectModel({ scope: "task", taskId, model: null, requireVision: tm.requireVision }, [taskSelect, visionCheckbox])
+                return
+              }
+              if (!value.startsWith("m")) return
+              const index = Number(value.slice(1))
+              const option = Number.isInteger(index) ? modelState.options[index] : undefined
+              if (option) void runSelectModel({ scope: "task", taskId, model: option.choice, requireVision: tm.requireVision }, [taskSelect, visionCheckbox])
+            }
+            visionCheckbox.onchange = () => {
+              void runSelectModel({ scope: "task", taskId, model: tm.model, requireVision: visionCheckbox.checked === true }, [taskSelect, visionCheckbox])
+            }
+
+            modelBox.append(taskLabel, taskSelect, effectiveDiv, visionLabel)
+            card.appendChild(modelBox)
+          }
 
           const summary = summaries[taskIndex]!
           if (summary && summary !== titles[taskIndex]) {
@@ -480,9 +782,11 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
           })
         })
 
-        status.textContent = view.selected
+        status.textContent = alreadySelected
           ? "Этот порядок запуска уже выбран вами."
-          : "Выберите порядок запуска, чтобы планировщик мог его использовать. Это не запуск задач."
+          : modelsDirty
+            ? "Выбранные модели сохранены в панели — подтвердите применение к порядку запуска."
+            : "Выберите порядок запуска, чтобы планировщик мог его использовать. Это не запуск задач."
         rendered = result.pageJSON; activeFrame = myFrame; forceRender = false
       } catch {
         if (closed || mine !== epoch) return

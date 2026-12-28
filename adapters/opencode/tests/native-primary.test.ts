@@ -446,13 +446,17 @@ test("trusted execution provisioning installs runtime-consumed records idempoten
 })
 test("harness provisioning reads current session and materialized native model settings without credential access",async()=>{
   const f=await executionInstallation(),calls:string[]=[]
-  const info={id:"ses_harness",model:{providerID:"test-provider",id:"test-model"},location:{directory:f.work}}
-  let effort="bounded",changed=false
+  const sessionModel={providerID:"session-prov",id:"session-model"} // intentionally != WProfile.model
+  const info={id:"ses_harness",model:sessionModel,location:{directory:f.work}}
+  let effort="bounded",getCount=0,flipMidProvision=false
   const native={
-    session:{get:async()=>{calls.push("session.get");return changed?{...info,model:{providerID:"other",id:"test-model"}}:info}},
+    session:{get:async()=>{
+      calls.push("session.get");getCount++
+      return flipMidProvision&&getCount%2===0?{...info,model:{providerID:"session-prov",id:"changed-mid"}}:info
+    }},
     model:{list:async()=>{calls.push("model.list");return {data:[{providerID:"test-provider",id:"test-model",enabled:true,
-      variants:[],limit:{context:8192,output:512},settings:{effort,apiKey:"DO-NOT-RETAIN",headers:{authorization:"DO-NOT-RETAIN"}}}]}},
-      default:async()=>{throw Error("Selected session must not fall back to default")}},
+      variants:[],limit:{context:8192,output:512},settings:{effort,baseURL:"http://127.0.0.1:19199/v1",apiKey:"DO-NOT-RETAIN",headers:{authorization:"DO-NOT-RETAIN"}}}]}},
+      default:async()=>{throw Error("Canonical profile model must not fall back to session/default")}},
     config:{get:async()=>{calls.push("config.get");return [{type:"document",info:{experimental:{background_compaction:false},
       compaction:{auto:true,keep:{tokens:2048},buffer:1024}}}]}},
     integration:{connection:{resolve:()=>{throw Error("Never read native credentials")}}}
@@ -462,12 +466,25 @@ test("harness provisioning reads current session and materialized native model s
   assert.deepEqual(calls,["session.get","model.list","config.get","session.get"])
   const custody=new LinuxNativeCustody(path.join(f.config.root,"bootstrap"),[f.work]);await custody.initialize()
   const raw=await custody.read("execution-profile",contextJSON(f.key));assert.ok(raw)
+  assert.deepEqual(JSON.parse(raw).model,{providerID:"test-provider",id:"test-model"})
+  assert.equal(JSON.parse(raw).baseURL,"http://127.0.0.1:19199/v1")
   assert.equal(JSON.parse(raw).nativeOptions.effort,"bounded")
   assert.equal(raw.includes("DO-NOT-RETAIN"),false)
+  assert.equal(raw.includes("session-model"),false)
+
+  // Effort mismatch still refuses and never overwrites retained custody.
   effort="other"
   await assert.rejects(provisionHarnessExecutionDeployment(config,native as never))
-  effort="bounded";changed=true
+  effort="bounded";assert.equal(await custody.read("execution-profile",contextJSON(f.key)),raw)
+
+  // Mid-provision session model change refuses (before.model !== after.model guard preserved).
+  flipMidProvision=true
   await assert.rejects(provisionHarnessExecutionDeployment(config,native as never))
+  assert.equal(await custody.read("execution-profile",contextJSON(f.key)),raw)
+
+  // Unknown canonical profile model refuses rather than falling back to session model.
+  const unknownProfile=contextJSON({...f.profile,payload:{...f.profile.payload,model:{providerId:"missing",modelId:"missing",variant:null}}})
+  await assert.rejects(provisionHarnessExecutionDeployment({...config,profileRecordJSON:unknownProfile},native as never))
   assert.equal(await custody.read("execution-profile",contextJSON(f.key)),raw)
 })
 test("native-default effort inherits OpenCode without an effort override and survives context extraction validation",async()=>{

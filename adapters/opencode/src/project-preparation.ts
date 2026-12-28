@@ -35,7 +35,7 @@ export function requireInheritedDecision(read:any,reference:any){
     throw new ProjectPreparationHold("IMPORTED_DECISION_UNAVAILABLE")
   return reference
 }
-export function preparationIdentity(scope:PreparationScope,intentId:string,purpose:string){
+export function preparationIdentity(scope:Pick<PreparationScope,"storeId"|"projectId"|"controllerId"|"sessionID">,intentId:string,purpose:string){
   if(typeof intentId!=="string"||!intentId.length||intentId.length>128)nativeUnavailable()
   return knowledgeIntentIdentity(contextJSON([scope.storeId,scope.projectId,scope.controllerId,scope.sessionID,"project-preparation-v1"]),intentId,purpose)
 }
@@ -64,6 +64,50 @@ export async function observePreparationProfile(native:Native,scope:PreparationS
     executionAssurance:"E-COOP-1",permissions:["read","glob","grep","edit","shell","question"]
       .map(tool=>({tool,scope:"workspace",action:"allow"})),
     platform:"linux",qualification:"unqualified"}
+}
+
+/** Shared exact packet loader for ProjectPreparation and owner-model task derivation. */
+export async function approvedKnowledgePackets(
+  read:(operation:string,subject:unknown)=>Promise<any>,projectId:string,ids:readonly string[],
+){
+  if(!Array.isArray(ids)||ids.length>32||new Set(ids).size!==ids.length||ids.some(id=>!uuidPattern.test(id)))nativeUnavailable()
+  const refs:any[]=[],packets=new Map<string,readonly any[]>()
+  for(const id of ids){
+    const readOne=async(operation:string)=>read(operation,{id})
+    const resolution=(await readOne("read_resolution")).data?.record,request=(await readOne("read_request")).data?.record
+    if(resolution?.family!=="resolutions"||resolution.key!==id||resolution.payload?.answer?.kind!=="approve"||
+      request?.family!=="requests"||request.key!==id||
+      request.payload?.projectId!==projectId)throw new ProjectPreparationHold("REQUIRED_APPROVAL_UNAVAILABLE")
+    if(!Array.isArray(resolution.payload.approved)||!resolution.payload.approved.length)nativeUnavailable()
+    const packet=request.payload.packet
+    if(!Array.isArray(packet?.items)||!Array.isArray(packet.contexts)||!Array.isArray(packet.dependencies)||
+      contextJSON(packet.items.map((i:any)=>i.target).sort((a:any,b:any)=>contextJSON(a).localeCompare(contextJSON(b))))!==
+        contextJSON([...resolution.payload.approved].sort((a:any,b:any)=>contextJSON(a).localeCompare(contextJSON(b)))))nativeUnavailable()
+    const selected=[...resolution.payload.approved,...packet.contexts,...packet.dependencies]
+    packets.set(id,selected)
+    refs.push(...selected)
+  }
+  return {references:[...new Map(refs.map(ref=>[contextJSON(ref),ref])).values()],packets}
+}
+
+/** Pure exact task terms derived from retained task input and its approved packets. Keeping one
+ * builder for ProjectPreparation and owner-model recovery guarantees identical criteria/gate IDs. */
+export function buildPreparedVerification(scope:Pick<PreparationScope,"storeId"|"projectId"|"controllerId"|"sessionID">,input:any,selection:{references:any[];packets:Map<string,readonly any[]>},
+  inherited:readonly any[],taskKey:unknown){
+  const id=(purpose:string)=>preparationIdentity(scope,input.intentId,purpose)
+  const approved=[...new Map([...selection.references,...inherited].map(reference=>[contextJSON(reference),reference])).values()]
+  const sources=approved.map(reference=>({kind:"knowledge",reference}))
+  const materialized=input?.verificationProfile===undefined?undefined:materializeVerification(input,selection.packets,sources,
+    purpose=>id(purpose),code=>{throw new ProjectPreparationHold(code)})
+  const criteria=materialized?.criteria??input.criteria.map((statement:string,i:number)=>({id:id(`criterion:${i}`),statement,clauses:sources}))
+  const verificationKey={projectId:scope.projectId,id:id("verification"),revision:0}
+  const verification={task:taskKey,previous:null,criteria,gates:materialized?.gates??[
+      {id:id("tests-gate"),criterionIds:criteria.map((c:any)=>c.id),boundary:"native",independent:false,stage:"acceptance",groupId:null,deferred:false,
+        reason:"Required actual project checks on the exact assembled candidate; missing or failed checks block acceptance, not passive preparation"},
+      {id:id("review-gate"),criterionIds:criteria.map((c:any)=>c.id),boundary:"native",independent:true,stage:"acceptance",groupId:null,deferred:false,
+        reason:"Fresh-context non-author whole-candidate review against complete selected contracts"}],
+    reason:materialized?.reason??input.assessmentRationale,authorizedChanges:[]}
+  return {approved,sources,criteria,verificationKey,verification}
 }
 
 export type PreparedProject=Readonly<{formatVersion:1;intentId:string;snapshot:GitSnapshot;profileRecord:Record<string,any>}>
@@ -202,24 +246,9 @@ export class ProjectPreparation {
   /** Full selected approval packets, not a convenience subset of their clauses. Additional norms
    * may be included by their separately approved request IDs. Current pin_consumer checks closure. */
   private async approved(channel:BoundWorkChannel,ids:readonly string[],signal:AbortSignal){
-    if(!Array.isArray(ids)||ids.length>32||new Set(ids).size!==ids.length||ids.some(id=>!uuidPattern.test(id)))nativeUnavailable()
-    const refs:any[]=[],packets=new Map<string,readonly any[]>()
-    for(const id of ids){
-      const read=async(operation:string)=>parse(await channel.send("reads",contextJSON({formatVersion:1,projectId:this.scope.projectId,operation,subject:{id}}),signal))
-      const resolution=(await read("read_resolution")).data?.record,request=(await read("read_request")).data?.record
-      if(resolution?.family!=="resolutions"||resolution.key!==id||resolution.payload?.answer?.kind!=="approve"||
-        request?.family!=="requests"||request.key!==id||
-        request.payload?.projectId!==this.scope.projectId)throw new ProjectPreparationHold("REQUIRED_APPROVAL_UNAVAILABLE")
-      if(!Array.isArray(resolution.payload.approved)||!resolution.payload.approved.length)nativeUnavailable()
-      const packet=request.payload.packet
-      if(!Array.isArray(packet?.items)||!Array.isArray(packet.contexts)||!Array.isArray(packet.dependencies)||
-        contextJSON(packet.items.map((i:any)=>i.target).sort((a:any,b:any)=>contextJSON(a).localeCompare(contextJSON(b))))!==
-          contextJSON([...resolution.payload.approved].sort((a:any,b:any)=>contextJSON(a).localeCompare(contextJSON(b)))))nativeUnavailable()
-      const selected=[...resolution.payload.approved,...packet.contexts,...packet.dependencies]
-      packets.set(id,selected)
-      refs.push(...selected)
-    }
-    return {references:[...new Map(refs.map(ref=>[contextJSON(ref),ref])).values()],packets}
+    return approvedKnowledgePackets(async(operation,subject)=>
+      parse(await channel.send("reads",contextJSON({formatVersion:1,projectId:this.scope.projectId,operation,subject}),signal)),
+      this.scope.projectId,ids)
   }
   async resumeTask(intentId:string,work:BoundWorkChannel,knowledge:BoundWorkChannel,signal:AbortSignal){
     await this.custody.initialize()
@@ -262,11 +291,9 @@ export class ProjectPreparation {
         operation:"read_approval_trace",subject:reference}),signal))
       inherited.push(requireInheritedDecision(read,reference))
     }
-    const approved=[...new Map([...selection.references,...inherited].map(reference=>[contextJSON(reference),reference])).values()]
-    const sources=approved.map(reference=>({kind:"knowledge",reference}))
     // Validate the full criterion/disposition plan before any canonical task-side effect.
-    const materialized=legacy?undefined:materializeVerification(input,selection.packets,sources,
-      purpose=>this.id(intent,purpose),code=>{throw new ProjectPreparationHold(code)})
+    const built=buildPreparedVerification(this.scope,input,selection,inherited,key)
+    const {approved,sources}=built
     // Retain authored terms only after validation passes and before the first canonical task command.
     // A validation hold (e.g. CLAUSE_DISPOSITION_REQUIRED) must never poison intentId in custody, so
     // the model can correct the mapping under the same intentId without conflicting retained bytes.
@@ -287,19 +314,13 @@ export class ProjectPreparation {
     await this.command(work,intent,"applicability",3,"revise_applicability",{key:applicability,data:applicabilityData,bodies:[]},signal)
     const applicabilityReference={family:"applicability",key:applicability,
       digest:hash(contextJSON({formatVersion:1,family:"applicability",key:applicability,payload:applicabilityData}))}
-    const criteria=materialized?.criteria??input.criteria.map((statement:string,i:number)=>({id:this.id(intent,`criterion:${i}`),statement,clauses:sources}))
-    const verificationKey={projectId:this.scope.projectId,id:this.id(intent,"verification"),revision:0}
+    const {criteria,verificationKey,verification}=built
     const data={kind:"implementation",state:"executable",objective:input.objective,base,scope:input.scope,
        constraints:legacy?input.constraints:[...new Set([...input.constraints,verificationProfileConstraint])],
        dependencies:input.dependencies.map((d:any)=>({...d,producer:{...d.producer,revision:BigInt(d.producer.revision)}})),
       criteria,escalation:input.escalation,expectedOutput:input.expectedOutput,
       executionProfile:prepared.profileRecord.key,verificationPlan:verificationKey,approvedDesign:approved,unresolved:[],
       ...(input.stages?{stages:input.stages}:{})}
-    const verification={task:key,previous:null,criteria,gates:materialized?.gates??[      {id:this.id(intent,"tests-gate"),criterionIds:criteria.map((c:any)=>c.id),boundary:"native",independent:false,stage:"acceptance",groupId:null,deferred:false,
-        reason:"Required actual project checks on the exact assembled candidate; missing or failed checks block acceptance, not passive preparation"},
-      {id:this.id(intent,"review-gate"),criterionIds:criteria.map((c:any)=>c.id),boundary:"native",independent:true,stage:"acceptance",groupId:null,deferred:false,
-        reason:"Fresh-context non-author whole-candidate review against complete selected contracts"}],
-       reason:materialized?.reason??input.assessmentRationale,authorizedChanges:[]}
     await this.command(work,intent,"create-task",3,"create_task_revision",{key,data,newVerificationPlan:{key:verificationKey,data:verification},bodies:[]},signal)
     const inputKey={projectId:this.scope.projectId,id:this.id(intent,"inputs")}
     const stageSources=(input.stages??[]).flatMap((stage:any)=>stage.inputs)

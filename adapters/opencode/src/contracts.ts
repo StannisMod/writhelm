@@ -101,14 +101,25 @@ export const DraftInputs={
 export const ReviewDrafts=defineIpc({id:"writhelm-opencode.review-drafts",methods:{
   load:{input:DraftInputs.load,output:Reply},save:{input:DraftInputs.save,output:Reply},
 }})
+export const OwnerModelChoice=closed(Schema.Struct({
+  providerID:text(256),
+  id:text(256),
+  variant:Schema.NullOr(text(128)),
+}))
 export const OwnerOrderInputs={
   view:Inputs.status,
   select:closed(Schema.Struct({session:Session,proposalId:uuid,proposalDigest:digest,expectedDecision:text(64)})),
+  selectModel:closed(Schema.Struct({
+    session:Session,proposalDigest:digest,expectedModelDigest:text(64),
+    scope:Schema.Literals(["global","task"]),taskId:Schema.optional(uuid),
+    model:Schema.NullOr(OwnerModelChoice),requireVision:Schema.optional(Schema.Boolean),
+  })),
 }
 export const OwnerOrderOpenShown=closed(Schema.Struct({session:Session,token:uuid}))
 export const OwnerOrderPresentation=defineIpc({id:"writhelm-opencode.owner-order",methods:{
   view:{input:OwnerOrderInputs.view,output:Reply},
   select:{input:OwnerOrderInputs.select,output:Reply},
+  selectModel:{input:OwnerOrderInputs.selectModel,output:Reply},
   requested:{input:OwnerOrderInputs.view,output:Reply},
   shown:{input:OwnerOrderOpenShown,output:Reply},
 }})
@@ -191,6 +202,7 @@ export const BridgeMethods:Readonly<Record<string,BridgeInputCodec>>={
   "planner-incident.report":PlannerIncidentInput,
   "review-drafts.load":DraftInputs.load,"review-drafts.save":DraftInputs.save,
   "owner-order.view":OwnerOrderInputs.view,"owner-order.select":OwnerOrderInputs.select,
+  "owner-order.selectModel":OwnerOrderInputs.selectModel,
   "owner-order.requested":OwnerOrderInputs.view,"owner-order.shown":OwnerOrderOpenShown,
   "planner-registration.register":PlannerRegistrationInput,
   "planner-registration.availability":PlannerRegistrationAvailability,

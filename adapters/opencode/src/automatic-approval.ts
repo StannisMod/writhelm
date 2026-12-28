@@ -11,6 +11,7 @@ import {LinuxNativeCustody} from "./native-runtime-custody.js"
 import {AutomaticEnrollmentClient} from "./primary-bootstrap.js"
 import {NativeRuntimeClient,nativeUnavailable} from "./native-runtime-client.js"
 import {NativeImportOwner} from "./native-import-owner.js"
+import {registeredControllerLocator} from "./registered-controllers.js"
 import {httpImport} from "./wire.js"
 import {exactJSON} from "./strict-json.js"
 
@@ -118,6 +119,78 @@ export class AutomaticApprovalClients {
           if(result.kind!=="native-result")nativeUnavailable()
           return result.result
         },selected.hostId)
+    }finally{await files.close()}
+  }
+  /** Native-main-only execution-model context for the exact enrolled chat. Revalidates window,
+   * chat binding and protected controller profile; the controller token and service proof never
+   * cross to a window/renderer and are never used for model calls. */
+  async ownerModelContext(session:Session,window:number){
+    const client=await this.get(session,window)
+    const forbidden=await this.forbidden(session)
+    const files=await LinuxProtectedFiles.open(approvalClientDirectory(this.root,session.id),forbidden)
+    try{
+      const profile=await files.read()
+      const b=closedObject(await files.readBinding(),["formatVersion","storeId","projectId","sessionId","directory","projectRoot","controllerId"])
+      requireThat(b.storeId===client.storeId&&b.projectId===client.projectId&&b.controllerId===client.controllerId&&
+        b.sessionId===session.id,"STALE_VIEW")
+      const origin=(profile as {origin?:unknown}).origin
+      requireThat(typeof origin==="string","FORBIDDEN")
+      const bootstrap=new LinuxNativeCustody(path.join(this.root,"bootstrap"),forbidden)
+      await bootstrap.initialize()
+      const rawBootstrap=await bootstrap.read("automatic-bootstrap","current")
+      if(rawBootstrap===undefined)nativeUnavailable()
+      const cfg=closedObject(exactJSON(rawBootstrap,nativeUnavailable),["formatVersion","storeId","serviceOrigin","nativeOrigin",
+        "nativeRegistrationFile","enrollmentProof","clientPolicyFile","schemas"])
+      requireThat(cfg.storeId===client.storeId&&typeof cfg.serviceOrigin==="string"&&cfg.serviceOrigin===origin,"FORBIDDEN")
+
+      let deploymentRoot:string,service:NativeRuntimeClient
+      const runtimeRaw=await bootstrap.read("automatic-worker-runtime",client.controllerId)
+      if(runtimeRaw!==undefined){
+        const c=closedObject(exactJSON(runtimeRaw,nativeUnavailable),["formatVersion","storeId","projectId","controllerId","hostId",
+          "root","controllerSessionID","sourceRoot","nativeOrigin","serviceOrigin","serviceProof","ownerOrderRoot"])
+        if(c.storeId!==client.storeId||c.projectId!==client.projectId||c.controllerId!==client.controllerId||
+          c.controllerSessionID!==session.id||c.ownerOrderRoot!==this.root||typeof c.hostId!=="string"||!uuidPattern.test(c.hostId)||
+          c.serviceOrigin!==cfg.serviceOrigin||typeof c.serviceProof!=="string"||!/^[A-Za-z0-9_-]{43}$/.test(c.serviceProof))nativeUnavailable()
+        const relative=path.relative(this.root,c.root)
+        if(!relative||relative.startsWith(".."+path.sep)||relative===".."||path.isAbsolute(relative))nativeUnavailable()
+        deploymentRoot=c.root
+        service=new NativeRuntimeClient(c.serviceOrigin,c.serviceProof,client.storeId,client.projectId,client.controllerId,c.hostId,this.fetcher)
+      }else{
+        // Registered satellite planner (H1-PLANNER-REGISTRATION-001 B2): the service retains
+        // registered-controller under the shared primary bootstrap, and the controller's unified
+        // runtime root is <primaryRoot>/controllers/controller-<controllerId> (controllerRootDir).
+        const locator=await registeredControllerLocator(this.root,{storeId:client.storeId,projectId:client.projectId,
+          controllerId:client.controllerId,origin:origin as string} as unknown as Parameters<typeof registeredControllerLocator>[1])
+        if(locator===undefined)nativeUnavailable()
+        deploymentRoot=path.join(this.root,"controllers","controller-"+client.controllerId)
+        const relative=path.relative(this.root,deploymentRoot)
+        if(!relative||relative.startsWith(".."+path.sep)||relative===".."||path.isAbsolute(relative))nativeUnavailable()
+        service=new NativeRuntimeClient(locator.serviceOrigin,locator.serviceProof,client.storeId,client.projectId,client.controllerId,locator.hostId,this.fetcher)
+      }
+
+      // Controller-scoped token from the protected native custody of THIS exact chat (never the
+      // assignment/agent token: record_dispatch_plan and native dispatch-context require scope
+      // Controller bound to this controllerId with TASK_PLAN and TASK_DISPATCH).
+      const nativeCustody=new LinuxNativeCustody(path.join(deploymentRoot,"native"),forbidden)
+      await nativeCustody.initialize()
+      const sessionRaw=await nativeCustody.read("session",session.id)
+      if(sessionRaw===undefined)nativeUnavailable()
+      const s=closedObject(exactJSON(sessionRaw,nativeUnavailable),["formatVersion","kind","sessionID","hostId","epoch","workRoot",
+        "principalId","credentialId","scope","delegationId","assignmentId","executionGeneration","bindingJSON"])
+      if(s.kind!=="native-session-v1"||s.sessionID!==session.id||s.scope!=="controller"||s.hostId!==service.hostId||
+        s.delegationId!==null||s.assignmentId!==null||s.executionGeneration!==null||s.bindingJSON!==null||
+        typeof s.principalId!=="string"||!uuidPattern.test(s.principalId)||typeof s.credentialId!=="string"||!uuidPattern.test(s.credentialId))nativeUnavailable()
+      const credRaw=await nativeCustody.read("credential",s.credentialId)
+      if(credRaw===undefined)nativeUnavailable()
+      const cred=closedObject(exactJSON(credRaw,nativeUnavailable),["formatVersion","kind","storeId","projectId","principalId","credentialId","token"])
+      const credId=s.credentialId as string
+      if(cred.kind!=="native-scoped-key-v1"||cred.storeId!==client.storeId||cred.projectId!==client.projectId||
+        cred.principalId!==s.principalId||cred.credentialId!==credId||typeof cred.token!=="string"||
+        !new RegExp(`^wh1\\.${client.storeId}\\.${credId}\\.[A-Za-z0-9_-]{43}$`).test(cred.token))nativeUnavailable()
+      const token=cred.token
+      const identity=await service.identity(token)
+      if(identity.scope!=="controller"||identity.credentialId!==credId||identity.principalId!==s.principalId)nativeUnavailable()
+      return Object.freeze({origin,token,deploymentRoot,service,forbidden})
     }finally{await files.close()}
   }
   closeWindow(window:number){for(const client of this.clients.values())void client.then(x=>x.controller.closeWindow(window),()=>{})}

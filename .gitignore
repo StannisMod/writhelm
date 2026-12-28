@@ -129,6 +129,10 @@
 !/adapters/opencode/tsconfig.json
 !/adapters/opencode/vite.config.mjs
 
+# P70: owner model selection on the launch-order panel (local commit only, no push)
+!/adapters/opencode/src/owner-model-selection.ts
+!/adapters/opencode/tests/owner-model-selection.test.ts
+
 # P18 synthetic codec/shape prerequisites, not private readiness reports or runtime fixtures.
 
 # P19: owner-authorized local commit of the checked native bridge candidate; no push.

@@ -14,6 +14,8 @@ import { AutomaticApprovalClients } from "./automatic-approval.js"
 import { ApprovalDelivery } from "./approval-delivery.js"
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { NativeOwnerOrder, OwnerOrderHold } from "./native-owner-order.js"
+import { NativeOwnerModelSelection, OwnerModelHold, buildOwnerModelPanelState, applyOwnerModelPreference,
+  selectOwnerModelPreference, type OwnerModelPorts } from "./owner-model-selection.js"
 import { exactJSON } from "./strict-json.js"
 import { contextJSON } from "./native-context-codec.js"
 import { ReviewDraftStore } from "./review-drafts.js"
@@ -703,8 +705,21 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
       requireThat(!!result.bundleJSON,"STALE_VIEW")
       records.push(result.bundleJSON)
     }
-    return {order,pending,records}
+    return {order,pending,records,client}
   }
+  const ownerModelSelectionStore=async(session:Session,client:{storeId:string;projectId:string;controllerId:string})=>{
+    const custody=new LinuxNativeCustody(path.join(automaticRoot!,"owner-model-selection"),await projects(session))
+    await custody.initialize()
+    return new NativeOwnerModelSelection(custody,{storeId:client.storeId,projectId:client.projectId,
+      controllerId:client.controllerId,sessionID:session.id})
+  }
+  const ownerModelCommandStore=async(session:Session)=>{
+    const custody=new LinuxNativeCustody(path.join(automaticRoot!,"owner-model-commands"),await projects(session))
+    await custody.initialize()
+    return custody
+  }
+  const modelHoldReply=(e:OwnerModelHold)=>reply(e.stale?"STALE_VIEW":"DOMAIN_REJECTED",
+    e.stale?{}:{resultJSON:contextJSON({reasonCode:e.code,message:e.message,...(e.detailCode?{detailCode:e.detailCode}:{})})})
   const orderViewTails=new Map<string,Promise<unknown>>()
   provideBridge(OwnerOrderPresentation,{
     view:(i,c)=>safe(async()=>{
@@ -718,12 +733,49 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
       const prev=orderViewTails.get(key)??Promise.resolve()
       const run=prev.catch(()=>{}).then(async()=>{
         const view=await orderView(i.session,c)
-        return view.pending?contextJSON({...view.pending,records:view.records}):""
+        if(!view.pending)return ""
+        // Model enrichment is read-only and strictly optional: environments without native model
+        // inventory still render the exact owner-order view.
+        let modelState:unknown
+        try{
+          const selectionStore=await ownerModelSelectionStore(i.session,view.client)
+          let modelContext:Promise<{origin:string;token:string}>|undefined
+          modelState=await buildOwnerModelPanelState({
+            native:getClient(),selectionStore,workRoot:i.session.directory,sessionID:i.session.id,
+            projectId:view.client.projectId,
+            contextProvider:()=>modelContext??=(async()=>{
+              const info=await automatic!.ownerModelContext(i.session,c.window)
+              return {origin:info.origin,token:info.token}
+            })(),
+          },view.order,view.pending,view.records)
+        }catch{modelState=undefined}
+        return contextJSON({...view.pending,records:view.records,...(modelState!==undefined?{modelState}:{})})
       })
       const tail=run.then(()=>{},()=>{})
       orderViewTails.set(key,tail)
       try{return reply("OK",{pageJSON:await run})}
       finally{if(orderViewTails.get(key)===tail)orderViewTails.delete(key)}
+    }),
+    selectModel:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(OwnerOrderInputs.selectModel)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      try{
+        const client=await automatic.get(i.session,c.window)
+        const selectionStore=await ownerModelSelectionStore(i.session,client)
+        const orderCustody=new LinuxNativeCustody(path.join(automaticRoot!,"owner-orders"),await projects(i.session))
+        await orderCustody.initialize()
+        const order=new NativeOwnerOrder(orderCustody,
+          {storeId:client.storeId,projectId:client.projectId,controllerId:client.controllerId,sessionID:i.session.id})
+        const pending=await order.pending()
+        await selectOwnerModelPreference({native:getClient(),selectionStore,workRoot:i.session.directory,sessionID:i.session.id},
+          pending,{proposalDigest:i.proposalDigest,expectedModelDigest:i.expectedModelDigest,scope:i.scope,
+            ...(i.taskId!==undefined?{taskId:i.taskId}:{}),model:i.model,...(i.requireVision!==undefined?{requireVision:i.requireVision}:{})})
+        return reply()
+      }catch(e){
+        if(e instanceof OwnerModelHold)return modelHoldReply(e)
+        if(e instanceof Fault)throw e
+        throw new Fault("UNAVAILABLE")
+      }
     }),
     select:(i,c)=>safe(async()=>{
       Schema.decodeUnknownSync(OwnerOrderInputs.select)(i)
@@ -732,13 +784,44 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
       const view=await orderView(i.session,c),pending=view.pending
       requireThat(pending&&pending.selection.proposalId===i.proposalId&&pending.proposalDigest===i.proposalDigest&&
         (pending.expectedDecision??"")===i.expectedDecision,"STALE_VIEW")
+      const modelStore=await ownerModelSelectionStore(i.session,view.client)
+      let result:{decisionDigest:string}
+      let derived:Extract<Awaited<ReturnType<typeof applyOwnerModelPreference>>,{mode:"derived"}>|undefined
+      let modelUsed=false
       try{
-        await view.order.select(i.proposalId,i.proposalDigest,i.expectedDecision||null)
+        // Only owner-saved model preferences engage model derivation. Chats that never touched
+        // model selectors keep the exact historical owner-order select path with zero new writes.
+        if(await modelStore.read()===undefined){
+          result=await view.order.select(i.proposalId,i.proposalDigest,i.expectedDecision||null)
+        }else{
+          modelUsed=true
+          let info:Awaited<ReturnType<NonNullable<typeof automatic>["ownerModelContext"]>>
+          try{info=await automatic!.ownerModelContext(i.session,c.window)}
+          catch{throw new OwnerModelHold("MODEL_RUNTIME_UNAVAILABLE")}
+          const modelPorts:OwnerModelPorts={
+            native:getClient(),selectionStore:modelStore,commandStore:await ownerModelCommandStore(i.session),
+            storeId:view.client.storeId,projectId:view.client.projectId,controllerId:view.client.controllerId,
+            sessionID:i.session.id,workRoot:i.session.directory,origin:info.origin,token:info.token,
+            deploymentRoot:info.deploymentRoot,service:info.service,forbidden:info.forbidden,
+          }
+          const plan=await applyOwnerModelPreference(modelPorts,view.order,pending,view.records,c.signal)
+          if(plan.mode==="direct")result=await view.order.select(i.proposalId,i.proposalDigest,i.expectedDecision||null)
+          else{
+            result=await view.order.select(plan.proposalId,plan.proposalDigest,plan.expectedDecision)
+            derived=plan
+          }
+        }
       }catch(e){
-        if(e instanceof OwnerOrderHold&&(e.code==="OWNER_ORDER_PROPOSAL_CHANGED"||e.code==="OWNER_ORDER_SELECTION_STALE"))
+        if(e instanceof OwnerModelHold)return modelHoldReply(e)
+        if(e instanceof OwnerOrderHold&&(e.code==="OWNER_ORDER_PROPOSAL_CHANGED"||e.code==="OWNER_ORDER_SELECTION_STALE"||e.code==="OWNER_ORDER_PLAN_CHANGED"))
           throw new Fault("STALE_VIEW")
         throw e
       }
+      if(derived)try{
+        const next=derived
+        await modelStore.updatePreference(current=>({global:current?.global??next.global,tasks:next.taskPreferences}))
+      }catch{/* derived task profiles already match the applied choice */}
+      if(modelUsed)try{await modelStore.markApplied(result.decisionDigest)}catch{/* owner-order decision is already durable */}
       return reply()
     }),
     requested:(i,c)=>safe(async()=>{
