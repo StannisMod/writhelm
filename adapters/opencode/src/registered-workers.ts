@@ -1047,6 +1047,13 @@ async function createRegisteredWorkerContext(ctx: Plugin.Context, root: string, 
       try {
         await resolvePreparationView()
         requirePreparations()
+        // P72 owner dispatch hold: while the owner holds dispatch, this loop stops activating
+        // the plan (already running workers are untouched); release re-nudges via the
+        // owner-order wake. A hold read failure never blocks activation (open degradation).
+        try {
+          const holdRaw = await custody.read("dispatch-hold", contextJSON({ sessionID: binding.sessionId }))
+          if (typeof holdRaw === "string" && parse(holdRaw)?.held === true) { cycleBox.orderStatus = "owner-dispatch-held"; return }
+        } catch { /* an unavailable hold read never gates the loop */ }
         const current = await launchAdmission.order.current()
         if (cycleBox.orderClosed) return
         const plan = parse(current.selection.planRefJSON)

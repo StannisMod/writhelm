@@ -5,7 +5,7 @@ import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { Schema } from "effect"
 import type { Caller, Ipc, IpcImpl, IpcSpec } from "@opencode/plugin/gui"
-import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, OwnerOrderOpenShown, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, PlannerServiceIpc, PlannerServiceStatusInput, PlannerServiceActionInput, Inputs, reply, Fault, requireThat, BridgeEnvelope, BridgeMethods, RegistrationState, type Session, type Reply, type Input, type RegistrationStateValue } from "./contracts.js"
+import { Review, ReviewDrafts, DraftInputs, ApprovalPresentation, PresentationRequest, PresentationShown, OwnerOrderPresentation, OwnerOrderInputs, OwnerOrderOpenShown, PlannerRegistrationIpc, PlannerRegistrationInput, PlannerRegistrationAvailability, PlannerProjectInput, PlannerServiceIpc, PlannerServiceStatusInput, PlannerServiceActionInput, Inputs, reply, Fault, requireThat, BridgeEnvelope, BridgeMethods, RegistrationState, type Session, type Reply, type Input, type RegistrationStateValue, type Code } from "./contracts.js"
 import { OrderOpenDelivery } from "./order-open-delivery.js"
 import { Controller } from "./controller.js"
 import { openProtected } from "./protected.js"
@@ -720,6 +720,15 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
   }
   const modelHoldReply=(e:OwnerModelHold)=>reply(e.stale?"STALE_VIEW":"DOMAIN_REJECTED",
     e.stale?{}:{resultJSON:contextJSON({reasonCode:e.code,message:e.message,...(e.detailCode?{detailCode:e.detailCode}:{})})})
+  /** P72 control refusals map onto the existing closed code set: a serve INVALID_TRANSITION
+   * means the rendered task state is no longer current, which is exactly STALE_VIEW; unknown
+   * or transient serve codes stay UNAVAILABLE and never claim a wrong reason. */
+  const controlFailureCode=(code:unknown):Code=>{
+    if(code==="FORBIDDEN")return "FORBIDDEN"
+    if(code==="INVALID_INPUT")return "INVALID_INPUT"
+    if(code==="STALE_SESSION"||code==="STALE_VIEW"||code==="EXPIRED_VIEW"||code==="INVALID_TRANSITION")return "STALE_VIEW"
+    return "UNAVAILABLE"
+  }
   const orderViewTails=new Map<string,Promise<unknown>>()
   provideBridge(OwnerOrderPresentation,{
     view:(i,c)=>safe(async()=>{
@@ -847,6 +856,56 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
           result.code==="STALE_SESSION"||result.code==="STALE_VIEW"||result.code==="EXPIRED_VIEW"?"STALE_VIEW":"UNAVAILABLE"
         return reply(code)
       }
+      return reply()
+    }),
+    /** P72 implementation status: the window's read-only poll of the same serve-side owner-order
+     * RPC. No authority crosses — the projection is counts, identities and event times the
+     * service already recorded, and an unenrolled chat degrades to an empty status exactly like
+     * the read-only requested projection. */
+    status:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(OwnerOrderInputs.status)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      if(!await automatic.ifEnrolled(i.session,c.window))return reply("OK",{resultJSON:""})
+      const result=closedObject(await getClient().rpc(OwnerOrderRpc).status({sessionID:i.session.id},
+        {location:{directory:i.session.directory},signal:AbortSignal.timeout(30000)}),["ok","code","statusJSON"])
+      if(result.ok!==true||typeof result.statusJSON!=="string"){
+        const code=result.code==="FORBIDDEN"?"FORBIDDEN":result.code==="INVALID_INPUT"?"INVALID_INPUT":
+          result.code==="STALE_SESSION"||result.code==="STALE_VIEW"||result.code==="EXPIRED_VIEW"?"STALE_VIEW":"UNAVAILABLE"
+        return reply(code)
+      }
+      return reply("OK",{resultJSON:result.statusJSON})
+    }),
+    /** P72 dispatch hold/release and assignment control share the launch discipline: the window
+     * pins only its rendered decision digest (and, for control, the task); this boundary
+     * verifies enrollment, and the serve-side owner-order RPC re-validates the binding, the CAS
+     * and — for control — the canonical prior-state machine before anything is issued. A
+     * refusal never changes the recorded order, the hold state or any assignment. */
+    hold:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(OwnerOrderInputs.hold)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      requireThat(await automatic.ifEnrolled(i.session,c.window),"FORBIDDEN")
+      const result=closedObject(await getClient().rpc(OwnerOrderRpc).hold({sessionID:i.session.id,expectedDecision:i.expectedDecision},
+        {location:{directory:i.session.directory},signal:AbortSignal.timeout(30000)}),["ok","code"])
+      if(result.ok!==true)return reply(controlFailureCode(result.code))
+      return reply()
+    }),
+    release:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(OwnerOrderInputs.release)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      requireThat(await automatic.ifEnrolled(i.session,c.window),"FORBIDDEN")
+      const result=closedObject(await getClient().rpc(OwnerOrderRpc).release({sessionID:i.session.id,expectedDecision:i.expectedDecision},
+        {location:{directory:i.session.directory},signal:AbortSignal.timeout(30000)}),["ok","code"])
+      if(result.ok!==true)return reply(controlFailureCode(result.code))
+      return reply()
+    }),
+    control:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(OwnerOrderInputs.control)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      requireThat(await automatic.ifEnrolled(i.session,c.window),"FORBIDDEN")
+      const result=closedObject(await getClient().rpc(OwnerOrderRpc).control({sessionID:i.session.id,
+        expectedDecision:i.expectedDecision,taskId:i.taskId,transition:i.transition},
+        {location:{directory:i.session.directory},signal:AbortSignal.timeout(30000)}),["ok","code"])
+      if(result.ok!==true)return reply(controlFailureCode(result.code))
       return reply()
     }),
     requested:(i,c)=>safe(async()=>{

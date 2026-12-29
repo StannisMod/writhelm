@@ -105,6 +105,32 @@ test("activation/recovery and legacy frontier cannot bypass absent owner selecti
   assert.equal(f.admissions(),3);assert.equal(f.effects(),0)
   await frontier.close();await activation.close()
 })
+test("owner dispatch hold stops frontier scans before the service frame and release resumes them (P72)",async()=>{
+  const f=await fixture();let dispatchCalls=0
+  const channel={scope:"controller",projectID:project,send:async()=>{throw Error("must not dispatch")}}
+  const registry={sourceIdentity:async()=>({}),resolve:async()=>channel,contextChannel:async()=>channel,
+    dispatchContext:async()=>{dispatchCalls++;return {planJSON:plan,entries:[]}}} as unknown as NativeCredentialRegistry
+  const frontier=new NativeDispatchFrontier(registry,{} as never,{} as never,f.custody,sessionID,id(3),4,1000,f.gate)
+  // Unheld: the scan reaches the service frame and then holds at launch admission, as before.
+  await assert.rejects((frontier as any).scan(),OwnerOrderHold)
+  assert.equal(dispatchCalls,1,"an unheld dispatch reaches the service frame")
+  // The exact custody record the owner-order hold RPC writes: scan stops before ANY frame read.
+  const key=contextJSON({sessionID}),heldBody=contextJSON({formatVersion:1,kind:"dispatch-hold-v1",sessionID,proposalId:id(40),held:true})
+  await f.custody.retain("dispatch-hold",key,heldBody)
+  await (frontier as any).scan()
+  assert.equal(dispatchCalls,1,"a held dispatch stops the scan before any service frame read")
+  // Release (the same replace discipline the RPC uses) lets the next poll proceed again.
+  const releasedBody=contextJSON({formatVersion:1,kind:"dispatch-hold-v1",sessionID,proposalId:id(40),held:false})
+  await f.custody.replace("dispatch-hold",key,createHash("sha256").update(heldBody).digest("hex"),releasedBody)
+  await assert.rejects((frontier as any).scan(),OwnerOrderHold)
+  assert.equal(dispatchCalls,2,"release lets the next scan reach the service frame again")
+  // A malformed hold record never gates the scan (open degradation, never a silent full stop).
+  const malformedBody=contextJSON({formatVersion:1,kind:"dispatch-hold-v1",sessionID,held:"yes"})
+  await f.custody.replace("dispatch-hold",key,createHash("sha256").update(releasedBody).digest("hex"),malformedBody)
+  await assert.rejects((frontier as any).scan(),OwnerOrderHold)
+  assert.equal(dispatchCalls,3,"a malformed hold record never gates the scan")
+  await frontier.close()
+})
 test("shared service-bound gate rejects changed exact plan/task after owner selection and after restore",async()=>{
   const f=await fixture(),order=new NativeOwnerOrder(f.custody,{storeId:id(50),projectId:project,controllerId:id(2),sessionID})
   let planJSON=plan

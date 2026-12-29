@@ -873,6 +873,310 @@ test("OwnerOrderRpc view/select/wake verify digests, agent key and CAS without m
   } finally { server.close() }
 })
 
+test("OwnerOrderRpc status projects per-task implementation state from canonical assignments (P72)", async () => {
+  const controllerId = randomUUID()
+  const projectId = id(2), planId = id(872)
+  const taskA = id(873), taskB = id(874), taskC = id(875), taskD = id(876)
+  const workerSession = "ses_layer_status_worker_a"
+  const record = (taskId: string) => ({ family: "task-revisions", key: { projectId, taskId, revision: 0 },
+    payload: { objective: "Objective for task " + taskId } })
+  const records = [record(taskA), record(taskB), record(taskC), record(taskD)]
+  const digests = records.map(r => sha256(contextJSON(r)))
+  const assignment = (taskId: string, suffix: number, payload: Record<string, unknown>) =>
+    ({ family: "assignments", key: { projectId, id: id(suffix) }, payload: { currentIntent: null, ...payload } })
+  const assignments: Record<string, ReturnType<typeof assignment> | undefined> = {
+    [taskA]: assignment(taskA, 501, { state: "active", task: { projectId, taskId: taskA, revision: 0 },
+      execution: { nativeSessionId: workerSession } }),
+    [taskB]: assignment(taskB, 502, { state: "paused", task: { projectId, taskId: taskB, revision: 0 }, execution: null }),
+    [taskC]: assignment(taskC, 503, { state: "bound", currentIntent: "intent-key-c", task: { projectId, taskId: taskC, revision: 0 }, execution: null }),
+  }
+  const allAssignments = Object.values(assignments).filter((r): r is ReturnType<typeof assignment> => r !== undefined)
+  const { server, origin, seen } = await startService(call => {
+    if (call.url === "/api/v1/commands") return { status: 200, body: settledForCommand(call.raw) }
+    const body = JSON.parse(call.raw)
+    const read = (operation: string, data: unknown) => ({ status: 200, body: contextJSON({ formatVersion: 2, kind: "read",
+      operation, basis: { algorithm: "sha1", hex: "a".repeat(40) }, data }) })
+    if (body.operation === "read_task_revisions") {
+      const data = records.find((r, i) => digests[i] === body.subject.digest)
+      assert.ok(data, "task revision reads address a digest this fixture issued")
+      return read("read_task_revisions", data)
+    }
+    if (body.operation === "list_work_records" && body.subject?.family === "assignments") {
+      const found = assignments[String(body.subject.taskId)]
+      const rows = found !== undefined ? [found] : []
+      return read("list_work_records", { items: rows.map(r => ({ family: "assignments", key: r.key, generation: 3 })),
+        complete: true, nextCursor: null })
+    }
+    if (body.operation === "read_assignments") {
+      const row = allAssignments.find(r => contextJSON(r.key) === contextJSON(body.subject.key))
+      assert.ok(row, "assignment reads address a key this fixture listed")
+      return read("read_assignments", row)
+    }
+    return read(String(body.operation ?? "unknown"), { items: [], complete: true, nextCursor: null })
+  })
+  try {
+    const fixture = await prepare("layer-owner-order-status", origin, true, controllerId)
+    const planRecord = { family: "dispatch-plans", key: { projectId: fixture.projectId, id: planId },
+      payload: { controllerId: fixture.controllerId } }
+    const selectionFor = (r: { key: { projectId: string; taskId: string; revision: number } }) =>
+      ({ task: r.key, manifest: { ref: "m" }, profile: { ref: "p" }, resources: [], reviewSubjects: [] })
+    const orderCustody = await initOrderCustody(fixture.root, fixture.directory)
+    const fake = await makeCycleFakeContext(fixture, fixture.sessionId, fixture.controllerId, orderCustody)
+    fake.setPlan(contextJSON(planRecord), records.map(r => ({ taskJSON: contextJSON(r), selectionJSON: contextJSON(selectionFor(r)) })))
+    fake.setRpcChannel(boundedWorkChannel(fixture.projectId, "controller", origin, fixture.agentToken, 4 * 1024 * 1024,
+      new LinuxWorkRequestCustody(path.join(fixture.root, "test-rpc-requests-status"), [fixture.directory]), "rpc-status-channel"))
+    const double = await harness("layer-serve-owner-order-status")
+    double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+    double.sessions.set(workerSession, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false,
+      time: { updated: 1769000000000 } } as never)
+    const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root, {
+      ensureWorkerContext: async () => fake.context,
+    })
+    try {
+      const toolReply = await double.tools.get("writhelm_request_launch_order")!.execute(
+        { planId, edges: [{ taskId: taskA, after: [] }, { taskId: taskB, after: [] },
+          { taskId: taskC, after: [] }, { taskId: taskD, after: [] }] },
+        actualFor(fixture.sessionId, "request-order-status"))
+      assert.match(String(toolReply.content), /awaits explicit native owner selection\. No launch authorized\./)
+      const pending = await fake.order.pending()
+      assert.ok(pending)
+      const proposalId = pending.selection.proposalId, proposalDigest = pending.proposalDigest
+      const rpc = double.rpcRegistrations.find(r => r.spec === OwnerOrderRpc)
+      assert.ok(rpc, "OwnerOrderRpc handlers registered once on ctx.rpc")
+      const asStatus = async (input: unknown) =>
+        await rpc.handlers.status!(input) as { ok: boolean; code: string; statusJSON: string }
+
+      // Before the owner decision: a closed empty projection, never an error and never tasks.
+      const before = await asStatus({ sessionID: fixture.sessionId })
+      assert.equal(before.ok, true)
+      assert.equal(before.code, "OK")
+      const st0 = JSON.parse(before.statusJSON)
+      assert.equal(st0.selected, false)
+      assert.deepEqual(st0.tasks, [])
+      assert.deepEqual(st0.summary, { total: 0, started: 0, paused: 0, stopped: 0, unknown: 0, notStarted: 0 })
+
+      const selected = await rpc.handlers.select!({ sessionID: fixture.sessionId, proposalId,
+        proposalDigest, expectedDecision: "" })
+      assert.equal((selected as { ok: boolean }).ok, true)
+
+      // After the owner decision: per-task canonical states in selection order, worker identity
+      // and its session event time, plus hold counts — the D10 projection the panel renders.
+      const after = await asStatus({ sessionID: fixture.sessionId })
+      assert.equal(after.ok, true)
+      assert.equal(after.code, "OK")
+      const st = JSON.parse(after.statusJSON)
+      assert.equal(st.selected, true)
+      assert.equal(st.proposalId, proposalId)
+      assert.equal(st.dispatchHeld, false)
+      assert.equal(st.recoveryHolds, 0)
+      assert.equal(st.transportListening, true)
+      assert.deepEqual(st.tasks.map((t: { state: string }) => t.state), ["started", "paused", "unknown", "not-started"])
+      assert.deepEqual(st.tasks[0].workers, [workerSession])
+      assert.equal(st.tasks[0].lastEventAt, 1769000000000)
+      assert.deepEqual(st.tasks[1].workers, [])
+      assert.equal(st.tasks[1].lastEventAt, null)
+      assert.deepEqual(st.tasks[3].workers, [])
+      assert.deepEqual(st.summary, { total: 3, started: 1, paused: 1, stopped: 0, unknown: 1, notStarted: 1 })
+
+      // D10: counts, identities and times only — no tokens, paths or transcripts cross.
+      assert.ok(!after.statusJSON.includes(fixture.agentToken))
+      assert.ok(!after.statusJSON.includes(fixture.ownerToken))
+      assert.ok(!after.statusJSON.includes(fixture.directory))
+      assert.ok(!after.statusJSON.includes("wh1."))
+      // All status reads used the scoped agent bearer token, never the owner token.
+      const readCalls = seen.filter(c => c.url === "/api/v1/reads")
+      assert.ok(readCalls.length >= 8, "status and select reads reached the service")
+      for (const call of readCalls) assert.equal(call.authorization, "Bearer " + fixture.agentToken)
+
+      // Strict closed input shapes and refusal mapping.
+      assert.deepEqual(await asStatus({ sessionID: fixture.sessionId, extra: 1 }),
+        { ok: false, code: "INVALID_INPUT", statusJSON: "" })
+      assert.deepEqual(await asStatus({ sessionID: "not-a-session" }),
+        { ok: false, code: "INVALID_INPUT", statusJSON: "" })
+
+      // The projection stays UI-only: no session mutation and no owner-order model tool.
+      assert.equal(double.sessionUpdates.count, 0, "status never mutates session.permission or session.update")
+      assert.ok(![...double.tools.keys()].some(n => n.includes("owner_order") || n.includes("owner-order")))
+    } finally { await runtime.dispose() }
+  } finally { server.close() }
+})
+
+test("OwnerOrderRpc hold/release and per-task control gate on CAS, canonical priors and one transition per assignment (P72)", async () => {
+  const controllerId = randomUUID()
+  const projectId = id(2), planId = id(882)
+  const taskA = id(883), taskB = id(884), taskC = id(885), taskD = id(886)
+  const workerSession = "ses_layer_control_worker_a"
+  const record = (taskId: string) => ({ family: "task-revisions", key: { projectId, taskId, revision: 0 },
+    payload: { objective: "Control objective for task " + taskId } })
+  const records = [record(taskA), record(taskB), record(taskC), record(taskD)]
+  const digests = records.map(r => sha256(contextJSON(r)))
+  const assignment = (taskId: string, suffix: number, payload: Record<string, unknown>) =>
+    ({ family: "assignments", key: { projectId, id: id(suffix) },
+      payload: { currentIntent: null, generation: 7, ...payload } })
+  const assignmentA = assignment(taskA, 601, { state: "active", task: { projectId, taskId: taskA, revision: 0 },
+    execution: { nativeSessionId: workerSession } })
+  const assignmentB = assignment(taskB, 602, { state: "paused", task: { projectId, taskId: taskB, revision: 0 }, execution: null })
+  const assignmentC = assignment(taskC, 603, { state: "bound", currentIntent: "intent-key-c",
+    task: { projectId, taskId: taskC, revision: 0 }, execution: null })
+  const allAssignments = [assignmentA, assignmentB, assignmentC]
+  const byTask = new Map([[taskA, assignmentA], [taskB, assignmentB], [taskC, assignmentC]] as const)
+  const { server, origin, seen } = await startService(call => {
+    if (call.url === "/api/v1/commands") return { status: 200, body: settledForCommand(call.raw) }
+    const body = JSON.parse(call.raw)
+    const read = (operation: string, data: unknown) => ({ status: 200, body: contextJSON({ formatVersion: 2, kind: "read",
+      operation, basis: { algorithm: "sha1", hex: "a".repeat(40) }, data }) })
+    if (body.operation === "read_task_revisions") {
+      const data = records.find((r, i) => digests[i] === body.subject.digest)
+      assert.ok(data, "task revision reads address a digest this fixture issued")
+      return read("read_task_revisions", data)
+    }
+    if (body.operation === "list_work_records" && body.subject?.family === "assignments") {
+      const found = byTask.get(String(body.subject.taskId))
+      return read("list_work_records", { items: found ? [{ family: "assignments", key: found.key, generation: 3 }] : [],
+        complete: true, nextCursor: null })
+    }
+    if (body.operation === "read_assignments") {
+      const row = allAssignments.find(r => contextJSON(r.key) === contextJSON(body.subject.key))
+      assert.ok(row, "assignment reads address a key this fixture listed")
+      return read("read_assignments", row)
+    }
+    return read(String(body.operation ?? "unknown"), { items: [], complete: true, nextCursor: null })
+  })
+  try {
+    const fixture = await prepare("layer-owner-order-control", origin, true, controllerId)
+    const planRecord = { family: "dispatch-plans", key: { projectId: fixture.projectId, id: planId },
+      payload: { controllerId: fixture.controllerId } }
+    const selectionFor = (r: { key: { projectId: string; taskId: string; revision: number } }) =>
+      ({ task: r.key, manifest: { ref: "m" }, profile: { ref: "p" }, resources: [], reviewSubjects: [] })
+    const orderCustody = await initOrderCustody(fixture.root, fixture.directory)
+    const fake = await makeCycleFakeContext(fixture, fixture.sessionId, fixture.controllerId, orderCustody)
+    fake.setPlan(contextJSON(planRecord), records.map(r => ({ taskJSON: contextJSON(r), selectionJSON: contextJSON(selectionFor(r)) })))
+    fake.setRpcChannel(boundedWorkChannel(fixture.projectId, "controller", origin, fixture.agentToken, 4 * 1024 * 1024,
+      new LinuxWorkRequestCustody(path.join(fixture.root, "test-rpc-requests-control"), [fixture.directory]), "rpc-control-channel"))
+    const double = await harness("layer-serve-owner-order-control")
+    double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+    double.sessions.set(workerSession, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false,
+      time: { updated: 1769000000000 } } as never)
+    const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root, {
+      ensureWorkerContext: async () => fake.context,
+    })
+    try {
+      const toolReply = await double.tools.get("writhelm_request_launch_order")!.execute(
+        { planId, edges: [{ taskId: taskA, after: [] }, { taskId: taskB, after: [] },
+          { taskId: taskC, after: [] }, { taskId: taskD, after: [] }] },
+        actualFor(fixture.sessionId, "request-order-control"))
+      assert.match(String(toolReply.content), /awaits explicit native owner selection\. No launch authorized\./)
+      const pending = await fake.order.pending()
+      assert.ok(pending)
+      const proposalId = pending.selection.proposalId, proposalDigest = pending.proposalDigest
+      const rpc = double.rpcRegistrations.find(r => r.spec === OwnerOrderRpc)
+      assert.ok(rpc, "OwnerOrderRpc handlers registered once on ctx.rpc")
+      const selected = await rpc.handlers.select!({ sessionID: fixture.sessionId, proposalId,
+        proposalDigest, expectedDecision: "" })
+      assert.equal((selected as { ok: boolean }).ok, true)
+      // The decision digest the window would have rendered for this selected order.
+      const digest = (await fake.order.pending())!.expectedDecision
+      assert.ok(typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest), "selected order exposes a decision digest")
+      const asControl = async (input: unknown) =>
+        await rpc.handlers.control!(input) as { ok: boolean; code: string }
+      const asHold = async (input: unknown) =>
+        await rpc.handlers.hold!(input) as { ok: boolean; code: string }
+      const asRelease = async (input: unknown) =>
+        await rpc.handlers.release!(input) as { ok: boolean; code: string }
+      const transitionCommands = () => seen.filter(c => c.url === "/api/v1/commands")
+        .map(c => JSON.parse(c.raw) as { formatVersion?: number; projectId?: string; operation?: string;
+          payload?: Record<string, unknown> })
+        .filter(c => c.operation === "request_native_transition")
+      const workCustody = (fake.context as unknown as { custody: LinuxNativeCustody }).custody
+      const holdKey = contextJSON({ sessionID: fixture.sessionId })
+
+      // Closed shape and CAS refusals issue no command and write nothing.
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskA, transition: "pause", extra: 1 }),
+        { ok: false, code: "INVALID_INPUT" })
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskA, transition: "restart" }),
+        { ok: false, code: "INVALID_INPUT" })
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: "0".repeat(64), taskId: taskA, transition: "pause" }),
+        { ok: false, code: "STALE_VIEW" })
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: randomUUID(), transition: "pause" }),
+        { ok: false, code: "STALE_VIEW" })
+      assert.equal(transitionCommands().length, 0, "refused control never issues a canonical command")
+
+      // Canonical prior states are the service's own machine: pause needs active, resume needs
+      // paused, a pending intent or a task without assignments is never a target.
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskB, transition: "pause" }),
+        { ok: false, code: "INVALID_TRANSITION" })
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskA, transition: "resume" }),
+        { ok: false, code: "INVALID_TRANSITION" })
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskD, transition: "stop" }),
+        { ok: false, code: "INVALID_TRANSITION" })
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskC, transition: "stop" }),
+        { ok: false, code: "INVALID_TRANSITION" })
+      assert.equal(transitionCommands().length, 0, "prior-state refusals never issue a canonical command")
+
+      // Accepted pause on the active assignment: exactly one request_native_transition with the
+      // closed v3 command shape, the assignment's own generation, and the scoped agent token.
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskA, transition: "pause" }),
+        { ok: true, code: "OK" })
+      const paused = transitionCommands()
+      assert.equal(paused.length, 1)
+      assert.equal(paused[0]!.formatVersion, 3)
+      assert.equal(paused[0]!.projectId, fixture.projectId)
+      assert.equal(paused[0]!.payload!.assignmentId, assignmentA.key.id)
+      assert.equal(paused[0]!.payload!.expectedGeneration, 7)
+      assert.equal(paused[0]!.payload!.transition, "pause")
+      assert.equal(paused[0]!.payload!.checkpoint, null)
+      assert.deepEqual(paused[0]!.payload!.bodies, [])
+      assert.match(String(paused[0]!.payload!.intentId), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+      assert.match(String(paused[0]!.payload!.correlationId), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+      for (const call of seen.filter(c => c.url === "/api/v1/commands"))
+        assert.equal(call.authorization, "Bearer " + fixture.agentToken)
+
+      // Resume of the paused assignment and stop of the active one issue one command each.
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskB, transition: "resume" }),
+        { ok: true, code: "OK" })
+      assert.deepEqual(await asControl({ sessionID: fixture.sessionId, expectedDecision: digest, taskId: taskA, transition: "stop" }),
+        { ok: true, code: "OK" })
+      assert.deepEqual(transitionCommands().map(c => c.payload!.transition), ["pause", "resume", "stop"])
+      assert.deepEqual(transitionCommands().map(c => c.payload!.assignmentId), [assignmentA.key.id, assignmentB.key.id, assignmentA.key.id])
+
+      // Dispatch hold: closed shape and stale CAS never write; a hold writes the deterministic
+      // custody record without nudging the loop; release lifts it and nudges exactly once.
+      assert.deepEqual(await asHold({ sessionID: fixture.sessionId, expectedDecision: digest, extra: 1 }),
+        { ok: false, code: "INVALID_INPUT" })
+      assert.deepEqual(await asHold({ sessionID: fixture.sessionId, expectedDecision: "0".repeat(64) }),
+        { ok: false, code: "STALE_VIEW" })
+      assert.equal(await workCustody.read("dispatch-hold", holdKey), undefined, "refused hold writes nothing")
+      const wakeBeforeHold = fake.counters.wake
+      assert.deepEqual(await asHold({ sessionID: fixture.sessionId, expectedDecision: digest }), { ok: true, code: "OK" })
+      const heldRecord = JSON.parse((await workCustody.read("dispatch-hold", holdKey))!) as Record<string, unknown>
+      assert.equal(heldRecord.kind, "dispatch-hold-v1")
+      assert.equal(heldRecord.sessionID, fixture.sessionId)
+      assert.equal(heldRecord.proposalId, proposalId)
+      assert.equal(heldRecord.held, true)
+      assert.equal(fake.counters.wake, wakeBeforeHold, "a hold never nudges the dispatch loop")
+      // The read-only projection reports the hold to the owner.
+      const statusHeld = JSON.parse((await rpc.handlers.status!({ sessionID: fixture.sessionId }) as { statusJSON: string }).statusJSON)
+      assert.equal(statusHeld.dispatchHeld, true)
+      // An idempotent repeat is byte-identical and stays a no-op.
+      assert.deepEqual(await asHold({ sessionID: fixture.sessionId, expectedDecision: digest }), { ok: true, code: "OK" })
+      assert.equal(fake.counters.wake, wakeBeforeHold, "an idempotent hold repeat never nudges")
+      assert.deepEqual(await asRelease({ sessionID: fixture.sessionId, expectedDecision: digest }), { ok: true, code: "OK" })
+      const releasedRecord = JSON.parse((await workCustody.read("dispatch-hold", holdKey))!) as Record<string, unknown>
+      assert.equal(releasedRecord.held, false)
+      assert.equal(fake.counters.wake, wakeBeforeHold + 1, "release nudges the dispatch loop exactly once")
+      const statusReleased = JSON.parse((await rpc.handlers.status!({ sessionID: fixture.sessionId }) as { statusJSON: string }).statusJSON)
+      assert.equal(statusReleased.dispatchHeld, false)
+
+      // D10: control and hold exchanges never leak tokens, paths or transcripts.
+      for (const call of seen) {
+        assert.ok(!call.raw.includes(fixture.agentToken) && !call.raw.includes(fixture.ownerToken))
+        assert.ok(!call.raw.includes(fixture.directory))
+      }
+      assert.equal(double.sessionUpdates.count, 0, "control never mutates session.permission or session.update")
+    } finally { await runtime.dispose() }
+  } finally { server.close() }
+})
+
 test("OwnerOrderRpc and experimental.idle isolate two planner chats of one project by sessionID (H1-10)", async () => {
   const projectId = id(2), taskId = id(841), planId = id(842)
   const record = { family: "task-revisions", key: { projectId, taskId, revision: 0 },

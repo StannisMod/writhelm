@@ -352,3 +352,237 @@ test("P71 already-selected order panel offers service launch; bridge validates C
   }finally{disposePanel();dispose();await close()}
   assert.equal(timers.size,0)
 })
+
+test("P72 selected order panel renders the live implementation status block from the serve status RPC",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"owner-status-ui-")),work=path.join(area,"work"),root=path.join(area,"private")
+  await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
+  const session={key:"sidecar\nses_owner_status_ui",id:"ses_owner_status_ui",server:{id:"sidecar"},directory:work,project:{worktree:work}}
+  const owner=credential(id(21),id(22),id(23)),agent=credential(id(21),id(22),id(24))
+  const clientRoot=approvalClientDirectory(root,session.id)
+  await fs.mkdir(path.dirname(clientRoot),{recursive:true,mode:0o700})
+  const files=await LinuxProtectedFiles.open(clientRoot,[work],true)
+  await files.write({formatVersion:1,origin:"http://127.0.0.1:18679",storeId:id(21),projectId:id(22),principalId:id(23),
+    active:{credentialId:owner.credentialId,token:owner.token},agent:{principalId:id(24),credentialId:agent.credentialId,token:agent.token},pending:null})
+  await files.close()
+  await fs.writeFile(path.join(clientRoot,"binding.json"),contextJSON({formatVersion:1,storeId:id(21),projectId:id(22),sessionId:session.id,
+    directory:work,projectRoot:work,controllerId:id(25)}),{mode:0o600})
+  const record={formatVersion:1,family:"task-revisions",key:{projectId:id(22),taskId:id(26),revision:0},
+    payload:{objective:"Statused task after owner selection",constraints:["Keep the order"],state:"executable"}}
+  const raw=contextJSON(record),plan=contextJSON({formatVersion:1,family:"dispatch-plans",key:{projectId:id(22),id:id(27)},payload:{entries:[]}})
+  const custody=new LinuxNativeCustody(path.join(root,"owner-orders"),[work]);await custody.initialize()
+  const order=new NativeOwnerOrder(custody,{storeId:id(21),projectId:id(22),controllerId:id(25),sessionID:session.id})
+  const proposal=await order.propose({proposalId:id(28),planRefJSON:contextJSON({family:"dispatch-plans",key:{projectId:id(22),id:id(27)},digest:sha(plan)}),
+    tasks:[{taskJSON:contextJSON({family:"task-revisions",key:record.key,digest:sha(raw)}),after:[]}]})
+  await order.select(proposal.proposalId,proposal.proposalDigest,null)
+  // The decision digest the selected order now exposes — the CAS value control clicks must pin.
+  const expectedDecision=String((await order.pending())?.expectedDecision??"")
+
+  const {document,window}=parseHTML("<html><body></body></html>")
+  Object.defineProperty(document,"baseURI",{value:new URL("../../dist/gui-experimental.cjs",import.meta.url).href})
+  Object.assign(globalThis,{document,window})
+  const provided=new Map<any,any>(),panels:any[]=[],timers=new Set<()=>void>()
+  const statusCalls:Array<{input:any,options:any}>=[],wakeCalls:Array<unknown>=[]
+  const controlCalls:Array<{input:any,options:any}>=[],holdCalls:Array<{input:any,options:any}>=[],releaseCalls:Array<{input:any,options:any}>=[]
+  let controlReply:{ok:boolean,code:string}={ok:true,code:"OK"}
+  let holdReply:{ok:boolean,code:string}={ok:true,code:"OK"}
+  let releaseReply:{ok:boolean,code:string}={ok:true,code:"OK"}
+  // The serve status double starts unselected (hidden block), then flips to a live projection.
+  let selected=false
+  let dispatchHeld=false
+  const eventTime=Date.UTC(2026,5,15,9,41)
+  const expectedTime=(()=>{const d=new Date(eventTime),pad=(v:number)=>String(v).padStart(2,"0");return pad(d.getHours())+":"+pad(d.getMinutes())})()
+  const statusJSON=()=>contextJSON({formatVersion:1,kind:"owner-order-status-v1",selected,
+    proposalId:proposal.proposalId,dispatchHeld,recoveryHolds:1,transportListening:true,
+    tasks:selected?[{taskId:record.key.taskId,state:"started",workers:["ses_status_worker_1"],lastEventAt:eventTime}]:[],
+    summary:selected?{total:1,started:1,paused:0,stopped:0,unknown:0,notStarted:0}:
+      {total:0,started:0,paused:0,stopped:0,unknown:0,notStarted:0}})
+  const fetcher:typeof fetch=async(_url,input)=>{
+    const request=JSON.parse(String(input?.body))
+    if(request.operation!=="read_task_revisions")return new Response('{"formatVersion":2,"kind":"error","code":"FORBIDDEN"}')
+    assert.equal(new Headers(input?.headers).get("Authorization"),"Bearer "+owner.token)
+    return new Response(contextJSON({formatVersion:2,kind:"read",basis:{algorithm:"sha1",hex:"a".repeat(40)},operation:request.operation,data:record}))
+  }
+  const sandbox:any={console,process:{...process,env:{...process.env,WRITHELM_PRIMARY_ROOT:root}},Buffer,URL,TextEncoder,TextDecoder,
+    document,window,AbortController,AbortSignal,fetch:fetcher,performance,setTimeout,clearTimeout,
+    setInterval:(fn:()=>void)=>{timers.add(fn);return fn},clearInterval:(fn:()=>void)=>timers.delete(fn),module:{exports:{}},exports:{}}
+  sandbox.exports=sandbox.module.exports
+  sandbox.require=(name:string)=>name==="@opencode/plugin/gui"?sdk:name==="@opencode/plugin/rpc"?rpc:name==="solid-js"?solid:name==="effect"?effect:name==="electron"?{dialog:{}}:require(name)
+  runInNewContext(readFileSync(new URL("../../dist/gui-experimental.cjs",import.meta.url),"utf8"),sandbox)
+  const definition=sandbox.module.exports.default??sandbox.module.exports
+  const caller={window:1,signal:new AbortController().signal}
+  let dispose=()=>{},disposePanel=()=>{},close=async()=>{}
+  try{
+    close=await definition.main({app:{platform:"desktop",version:"2.4.2"},options:{},
+      client:{session:{get:async()=>({id:session.id,location:{directory:work}})},project:{list:async()=>[{canonical:work,sandboxes:[]}]},
+        rpc:()=>({
+          status:async(input:any,options:any)=>{statusCalls.push({input,options});return{ok:true,code:"OK",statusJSON:statusJSON()}},
+          wake:async()=>{wakeCalls.push(1);return{ok:true,code:"OK"}},
+          control:async(input:any,options:any)=>{controlCalls.push({input,options});return controlReply},
+          hold:async(input:any,options:any)=>{holdCalls.push({input,options});return holdReply},
+          release:async(input:any,options:any)=>{releaseCalls.push({input,options});return releaseReply},
+        })},
+      windows:{get:()=>({}),on:()=>{}},storage:{store:()=>({value:{root:""},set(){}})},provide:(token:any,value:any)=>provided.set(token,value)})
+    const bridgeImpl=[...provided.values()].find(p=>typeof p.call==="function")
+    assert.ok(bridgeImpl,"Bridge provided by main")
+    createRoot(d=>{
+      dispose=d
+      definition.setup({app:{platform:"desktop",version:"2.4.2"},id:"writhelm-opencode",sessions:{current:()=>session},
+        storage:{store:()=>({get value(){return undefined},set(){},ready:()=>false})},
+        add:(token:any,item:any)=>{if(token===sdk.Panel)panels.push(item)},
+        main:(token:any)=>new Proxy({},{get:(_t,method)=>async(input:any)=>provided.get(token)[method](input,caller)}),
+        layout:{open:()=>{},close:()=>{},toggle:()=>{}},
+        toast:{show:()=>({dismiss(){}})}})
+    })
+    let panel!:HTMLElement
+    createRoot(d=>{disposePanel=d;panel=panels.find(p=>p.id==="owner-order").render({session,tab:{id:"owner-order"},screen:{}});document.body.append(panel)})
+    const deadline=Date.now()+5000
+    while(!panel.querySelector("[data-action=launch-order]")&&Date.now()<deadline)await pause()
+    assert.ok(panel.querySelector("[data-action=launch-order]"),"selected order renders the launch button")
+    // The status block exists but stays hidden while the serve reports no confirmed order.
+    const block=panel.querySelector("[data-order-implementation-status]") as HTMLElement
+    assert.ok(block,"implementation status block renders under the graph")
+    // A fresh read per check: assert-style checks on the raw property would narrow its type.
+    const blockDisplay=():string=>block.style.display
+    while(!statusCalls.length&&Date.now()<deadline)await pause()
+    assert.ok(blockDisplay()==="none","status block hidden before a confirmed order exists")
+    assert.ok(statusCalls.length>=1,"the panel polls the status RPC on first frame")
+    for(const call of statusCalls){
+      assert.deepEqual(JSON.parse(JSON.stringify(call.input)),{sessionID:session.id})
+      assert.deepEqual(JSON.parse(JSON.stringify(call.options.location)),{directory:work})
+    }
+    assert.equal(wakeCalls.length,0,"a status poll never launches anything")
+
+    // The serve confirms the order: the next poll reveals the live projection in place.
+    selected=true
+    for(const fn of timers)fn()
+    while(blockDisplay()!=="block"&&Date.now()<deadline)await pause()
+    assert.ok(blockDisplay()==="block","status block visible for a confirmed order")
+    const summary=block.querySelector("[data-order-status-summary]")
+    assert.ok(summary,"summary line renders")
+    assert.ok(summary.textContent?.includes("Реализация: запущено 1 из 1"),"summary shows started/total counts")
+    assert.ok(summary.textContent?.includes("удержек восстановления: 1"),"summary shows recovery holds")
+    const row=block.querySelector("[data-task-status]") as HTMLElement
+    assert.ok(row,"per-task status row renders")
+    assert.equal(row.getAttribute("data-task-state"),"started")
+    assert.ok(row.textContent?.includes("запущена"),"row states the task state in words")
+    assert.ok(row.textContent?.includes("воркеров: 1"),"row shows the worker count")
+    assert.ok(row.textContent?.includes("событие "+expectedTime),"row shows the worker event time")
+    assert.ok(!row.textContent?.includes("ses_status_worker_1"),"worker session identities stay out of the row text")
+    assert.ok(!block.textContent?.includes(proposal.proposalId),"status never exposes proposal UUIDs")
+    // The status update never rerendered or removed the graph and the launch button.
+    assert.ok(panel.querySelector("[data-order-graph]"),"graph stays rendered across status updates")
+    assert.ok(panel.querySelector("[data-action=launch-order]"),"launch button stays live across status updates")
+
+    // A later unselected projection hides the block again without touching anything else.
+    selected=false
+    for(const fn of timers)fn()
+    while(blockDisplay()!=="none"&&Date.now()<deadline)await pause()
+    assert.ok(blockDisplay()==="none","status block hides again when the order is unselected")
+    assert.ok(panel.querySelector("[data-action=launch-order]"),"launch button unaffected by status hiding")
+    assert.equal(wakeCalls.length,0,"status polling never wakes the serve")
+
+    // P72 phase 2 controls: the window pins only its rendered decision digest (and the task);
+    // the serve-side re-validation and the canonical prior-state machine stay the authority.
+    selected=true
+    for(const fn of timers)fn()
+    while(blockDisplay()!=="block"&&Date.now()<deadline)await pause()
+    assert.ok(expectedDecision.length===64,"selected order exposes a hex decision digest for the CAS")
+    const controlRow=block.querySelector("[data-task-status]") as HTMLElement
+    assert.ok(controlRow,"control rows re-render inside the live status block")
+    const pauseBtn=controlRow.querySelector("[data-action=pause-task]") as HTMLElement
+    const stopBtn=controlRow.querySelector("[data-action=stop-task]") as HTMLElement
+    assert.ok(pauseBtn,"a started task offers pause")
+    assert.ok(stopBtn,"a started task offers the two-step stop")
+    assert.ok(!controlRow.querySelector("[data-action=resume-task]"),"a started task never offers resume")
+    pauseBtn.click()
+    while(controlCalls.length<1&&Date.now()<deadline)await pause()
+    assert.equal(controlCalls.length,1,"one pause click is exactly one control RPC")
+    assert.deepEqual(JSON.parse(JSON.stringify(controlCalls[0]!.input)),
+      {sessionID:session.id,expectedDecision,taskId:record.key.taskId,transition:"pause"})
+    assert.deepEqual(JSON.parse(JSON.stringify(controlCalls[0]!.options.location)),{directory:work})
+    const controlNotice=()=>block.querySelector("[data-order-control-status]") as HTMLElement|null
+    while(!controlNotice()?.textContent?.includes("Команда приостановки передана сервису")&&Date.now()<deadline)await pause()
+    assert.ok(controlNotice()?.textContent?.includes("Команда приостановки передана сервису"),
+      "pause success lands as words in the status block")
+
+    // Stop is two-step: arming never issues an RPC; cancel disarms; confirm issues exactly stop.
+    const stopBtnAgain=()=>(block.querySelector("[data-task-status]") as HTMLElement).querySelector("[data-action=stop-task]") as HTMLElement|null
+    stopBtnAgain()!.click()
+    assert.ok(block.querySelector("[data-action=confirm-stop-task]"),"arming renders the stop confirmation")
+    assert.ok(block.querySelector("[data-action=cancel-stop-task]"),"arming renders the cancel escape")
+    assert.equal(controlCalls.length,1,"arming the stop never issues a control RPC")
+    ;(block.querySelector("[data-action=cancel-stop-task]") as HTMLElement).click()
+    assert.ok(stopBtnAgain(),"cancel returns the row to the plain stop button")
+    assert.equal(controlCalls.length,1,"cancelling the stop never issues a control RPC")
+    stopBtnAgain()!.click()
+    ;(block.querySelector("[data-action=confirm-stop-task]") as HTMLElement).click()
+    while(controlCalls.length<2&&Date.now()<deadline)await pause()
+    assert.deepEqual(JSON.parse(JSON.stringify(controlCalls[1]!.input)),
+      {sessionID:session.id,expectedDecision,taskId:record.key.taskId,transition:"stop"})
+    while(!controlNotice()?.textContent?.includes("Команда остановки передана сервису")&&Date.now()<deadline)await pause()
+    assert.ok(controlNotice()?.textContent?.includes("Команда остановки передана сервису"),
+      "stop success lands as words in the status block")
+
+    // Dispatch hold: one click pins the same decision digest; release flips with the projection.
+    const holdBtn=()=>block.querySelector("[data-action=hold-dispatch]") as HTMLElement|null
+    const releaseBtn=()=>block.querySelector("[data-action=release-dispatch]") as HTMLElement|null
+    assert.ok(holdBtn(),"an unheld dispatch offers the hold button")
+    assert.ok(!releaseBtn(),"an unheld dispatch never offers release")
+    holdBtn()!.click()
+    while(holdCalls.length<1&&Date.now()<deadline)await pause()
+    assert.deepEqual(JSON.parse(JSON.stringify(holdCalls[0]!.input)),{sessionID:session.id,expectedDecision})
+    assert.deepEqual(JSON.parse(JSON.stringify(holdCalls[0]!.options.location)),{directory:work})
+    while(!controlNotice()?.textContent?.includes("Удержание запуска новых задач включено")&&Date.now()<deadline)await pause()
+    dispatchHeld=true
+    for(const fn of timers)fn()
+    while(!releaseBtn()&&Date.now()<deadline)await pause()
+    assert.ok(releaseBtn(),"a held dispatch offers release")
+    releaseBtn()!.click()
+    while(releaseCalls.length<1&&Date.now()<deadline)await pause()
+    assert.deepEqual(JSON.parse(JSON.stringify(releaseCalls[0]!.input)),{sessionID:session.id,expectedDecision})
+    while(!controlNotice()?.textContent?.includes("Удержание запуска снято")&&Date.now()<deadline)await pause()
+    assert.equal(wakeCalls.length,0,"control and holds never wake the serve from the window")
+
+    // A refused release lands as honest words — machine codes never reach the owner verbatim.
+    releaseReply={ok:false,code:"STALE_VIEW"}
+    releaseBtn()!.click()
+    while(releaseCalls.length<2&&Date.now()<deadline)await pause()
+    while(!controlNotice()?.textContent?.includes("Решение о порядке запуска изменилось")&&Date.now()<deadline)await pause()
+    assert.ok(!controlNotice()?.textContent?.includes("STALE_VIEW"),"refusal codes never render verbatim")
+    releaseReply={ok:true,code:"OK"}
+
+    // Direct bridge discipline: closed input shape and a read-only reply mapping.
+    const sessionInput=runInNewContext("("+JSON.stringify({key:session.key,id:session.id,server:"sidecar",directory:work,projectRoot:work})+")",sandbox)
+    selected=true
+    const statusEnvelope=runInNewContext("({v:1,method:'owner-order.status',payload:{session:null}})",sandbox)
+    statusEnvelope.payload.session=sessionInput
+    const direct=await bridgeImpl.call(statusEnvelope,caller)
+    assert.equal(direct.ok,true)
+    assert.equal(direct.resultJSON,statusJSON(),"bridge status carries the serve projection verbatim")
+    const badEnvelope=runInNewContext("({v:1,method:'owner-order.status',payload:{session:null,extra:1}})",sandbox)
+    badEnvelope.payload.session=sessionInput
+    const bad=await bridgeImpl.call(badEnvelope,caller)
+    assert.equal(bad.ok,false)
+    // The control surfaces keep the same closed envelope discipline.
+    const bareHold=runInNewContext("({v:1,method:'owner-order.hold',payload:{session:null}})",sandbox)
+    bareHold.payload={session:sessionInput}
+    assert.equal((await bridgeImpl.call(bareHold,caller)).ok,false,"a payload without the decision digest never crosses")
+    const holdEnvelope=runInNewContext("({v:1,method:'owner-order.hold',payload:{session:null}})",sandbox)
+    holdEnvelope.payload={session:sessionInput,expectedDecision}
+    const holdOk=await bridgeImpl.call(holdEnvelope,caller)
+    assert.equal(holdOk.ok,true,"a closed hold envelope reaches the serve double")
+    const badHold=runInNewContext("({v:1,method:'owner-order.hold',payload:{session:null,extra:1}})",sandbox)
+    badHold.payload={session:sessionInput,expectedDecision,extra:1}
+    assert.equal((await bridgeImpl.call(badHold,caller)).ok,false)
+    const controlEnvelope=runInNewContext("({v:1,method:'owner-order.control',payload:{session:null}})",sandbox)
+    controlEnvelope.payload={session:sessionInput,expectedDecision,taskId:record.key.taskId,transition:"resume"}
+    const controlOk=await bridgeImpl.call(controlEnvelope,caller)
+    assert.equal(controlOk.ok,true)
+    assert.equal(controlCalls[controlCalls.length-1]!.input.transition,"resume","direct control envelopes carry the transition")
+    const badControl=runInNewContext("({v:1,method:'owner-order.control',payload:{session:null}})",sandbox)
+    badControl.payload={session:sessionInput,expectedDecision,taskId:record.key.taskId,transition:"pause",extra:1}
+    assert.equal((await bridgeImpl.call(badControl,caller)).ok,false)
+  }finally{disposePanel();dispose();await close()}
+  assert.equal(timers.size,0)
+})

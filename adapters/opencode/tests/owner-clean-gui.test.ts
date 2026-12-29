@@ -38,9 +38,12 @@ test("ownerOrderPanel on real stand proposal: human flowchart, no evreg/UUID/hex
     view: async () => { views++; return reply("OK", { pageJSON: ownerOrderRaw }) },
     select: async (input: any) => { selects++; selectInput = input; return selectReply },
   }
-  let dispose = () => {}, root!: HTMLElement, pollFn: (() => void) | undefined
+  let dispose = () => {}, root!: HTMLElement
+  // P72: the panel registers more than one interval (order view poll + implementation status
+  // poll). Collect them all; firing them together is exactly what a live 3s tick does.
+  const pollFns: Array<() => void> = []
   const origSetInterval = globalThis.setInterval
-  globalThis.setInterval = ((fn: () => void, ...rest: any[]) => { pollFn = fn; return (origSetInterval as any)(fn, ...rest) }) as typeof globalThis.setInterval
+  globalThis.setInterval = ((fn: () => void, ...rest: any[]) => { pollFns.push(fn); return (origSetInterval as any)(fn, ...rest) }) as typeof globalThis.setInterval
   try {
     createRoot(d => { dispose = d; root = ownerOrderPanel(() => session, bridge); document.body.append(root) })
   } finally { globalThis.setInterval = origSetInterval }
@@ -83,8 +86,8 @@ test("ownerOrderPanel on real stand proposal: human flowchart, no evreg/UUID/hex
     // Repeated poll with unchanged pageJSON keeps DOM node identity (no 3s flicker / focus loss).
     const svgBefore = root.querySelector("svg")!, buttonBefore = buttons[0]!
     const viewsBefore = views
-    assert.ok(pollFn, "owner-order poll interval registered")
-    pollFn!(); pollFn!(); await tick()
+    assert.ok(pollFns.length >= 1, "owner-order poll interval registered")
+    for (const fn of pollFns) fn(); for (const fn of pollFns) fn(); await tick()
     assert.ok(views >= viewsBefore + 1, "poll invoked bridge.view")
     assert.equal(root.querySelector("svg"), svgBefore, "unchanged pageJSON does not rebuild the SVG on poll")
     assert.equal(root.querySelector('[data-action="select-order"]'), buttonBefore, "choose button identity preserved across polls")

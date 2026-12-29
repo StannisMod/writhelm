@@ -119,6 +119,23 @@ export const OwnerOrderInputs={
    * admission claim; the main boundary re-reads the fresh view and requires the owner decision
    * to already cover this exact proposal before any wake crosses to the serve. */
   launch:closed(Schema.Struct({session:Session,proposalId:uuid,proposalDigest:digest})),
+  /** P72 implementation status: the window polls the same serve-side owner-order RPC for a
+   * read-only D10 projection of the selected order (per-task canonical assignment states, worker
+   * identities, last event times, hold counts). The window pins only its session; the serve
+   * derives everything else from the authenticated binding, and nothing it returns is authority. */
+  status:closed(Schema.Struct({session:Session})),
+  /** P72 owner dispatch hold/release: stop starting NEW workers for the rendered order (hold)
+   * or lift the hold and nudge the dispatch loop (release). The window pins only the decision
+   * digest it rendered; the serve re-validates the binding and CAS before any write. Running
+   * workers are never interrupted by this path. */
+  hold:closed(Schema.Struct({session:Session,expectedDecision:text(64)})),
+  release:closed(Schema.Struct({session:Session,expectedDecision:text(64)})),
+  /** P72 owner assignment control: pause/resume/stop the assignment(s) of one selected task
+   * through the canonical state machine. The window pins its rendered decision digest and the
+   * task; the serve re-validates both, then issues the transition command — the service's own
+   * prior-state validation stays the only authority, and a refusal changes nothing. */
+  control:closed(Schema.Struct({session:Session,expectedDecision:text(64),taskId:uuid,
+    transition:Schema.Literals(["pause","resume","stop"])})),
 }
 export const OwnerOrderOpenShown=closed(Schema.Struct({session:Session,token:uuid}))
 export const OwnerOrderPresentation=defineIpc({id:"writhelm-opencode.owner-order",methods:{
@@ -126,6 +143,10 @@ export const OwnerOrderPresentation=defineIpc({id:"writhelm-opencode.owner-order
   select:{input:OwnerOrderInputs.select,output:Reply},
   selectModel:{input:OwnerOrderInputs.selectModel,output:Reply},
   launch:{input:OwnerOrderInputs.launch,output:Reply},
+  status:{input:OwnerOrderInputs.status,output:Reply},
+  hold:{input:OwnerOrderInputs.hold,output:Reply},
+  release:{input:OwnerOrderInputs.release,output:Reply},
+  control:{input:OwnerOrderInputs.control,output:Reply},
   requested:{input:OwnerOrderInputs.view,output:Reply},
   shown:{input:OwnerOrderOpenShown,output:Reply},
 }})
@@ -210,6 +231,9 @@ export const BridgeMethods:Readonly<Record<string,BridgeInputCodec>>={
   "owner-order.view":OwnerOrderInputs.view,"owner-order.select":OwnerOrderInputs.select,
   "owner-order.selectModel":OwnerOrderInputs.selectModel,
   "owner-order.launch":OwnerOrderInputs.launch,
+  "owner-order.status":OwnerOrderInputs.status,
+  "owner-order.hold":OwnerOrderInputs.hold,"owner-order.release":OwnerOrderInputs.release,
+  "owner-order.control":OwnerOrderInputs.control,
   "owner-order.requested":OwnerOrderInputs.view,"owner-order.shown":OwnerOrderOpenShown,
   "planner-registration.register":PlannerRegistrationInput,
   "planner-registration.availability":PlannerRegistrationAvailability,

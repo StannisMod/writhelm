@@ -7,6 +7,7 @@ import { exactJSON } from "./strict-json.js"
 import { nativeUnavailable } from "./native-runtime-client.js"
 import { sendContext } from "./native-context-protocol.js"
 import type { LinuxNativeCustody } from "./native-runtime-custody.js"
+import type { BoundWorkChannel } from "./connected-tools.js"
 
 const parse=(s:string)=>exactJSON(s,nativeUnavailable)
 const same=(a:unknown,b:unknown)=>contextJSON(a)===contextJSON(b)
@@ -84,25 +85,7 @@ export class NativeLaunchAdmission implements LaunchAdmission {
   }
   private async records(family:string,taskId:string|null,signal:AbortSignal){
     const channel=await this.registry.contextChannel(this.sessionID,signal)
-    let cursor:string|null=null;const visited=new Set<string>(),rows:any[]=[]
-    do{
-      const page=await sendContext(channel,"reads",contextJSON({formatVersion:2,projectId:this.projectId,
-        operation:"list_work_records",subject:{family,taskId,pageSize:32,cursor}}),signal)
-      if(page.kind!=="read"||!Array.isArray(page.data?.items)||typeof page.data.complete!=="boolean"||
-        page.data.complete!==(page.data.nextCursor===null))nativeUnavailable()
-      for(const item of page.data.items){
-        if(rows.length>=8192||item.family!==family||item.key?.projectId!==this.projectId)nativeUnavailable()
-        const record=await sendContext(channel,"reads",contextJSON({formatVersion:2,projectId:this.projectId,
-          operation:"read_"+family.replaceAll("-","_"),subject:{key:item.key,
-            ...(item.generation!==undefined?{generation:item.generation}:{digest:item.digest})}}),signal)
-        if(record.kind!=="read"||record.data?.family!==family||!same(record.data.key,item.key))nativeUnavailable()
-        rows.push(record.data)
-      }
-      cursor=page.data.nextCursor
-      if(cursor!==null&&(typeof cursor!=="string"||visited.has(cursor)))nativeUnavailable()
-      if(cursor)visited.add(cursor)
-    }while(cursor)
-    return rows
+    return listWorkRecords(channel,this.projectId,family,taskId,signal)
   }
   async task(task:unknown,signal:AbortSignal){
     if(signal.aborted)nativeUnavailable()
@@ -188,4 +171,31 @@ export class NativeLaunchAdmission implements LaunchAdmission {
     }
     await this.task(supplied.task,signal)
   }
+}
+
+/** Shared exact paging discipline for controller-authorized work records (assignments, native
+ * intents): list pages then read each exact record, refusing any shape drift. Reused by launch
+ * admission and the owner-facing implementation status so both observe the same canonical bytes;
+ * it never infers a state the service did not record. */
+export async function listWorkRecords(channel:BoundWorkChannel,projectId:string,
+  family:string,taskId:string|null,signal:AbortSignal):Promise<any[]>{
+  let cursor:string|null=null;const visited=new Set<string>(),rows:any[]=[]
+  do{
+    const page=await sendContext(channel,"reads",contextJSON({formatVersion:2,projectId,
+      operation:"list_work_records",subject:{family,taskId,pageSize:32,cursor}}),signal)
+    if(page.kind!=="read"||!Array.isArray(page.data?.items)||typeof page.data.complete!=="boolean"||
+      page.data.complete!==(page.data.nextCursor===null))nativeUnavailable()
+    for(const item of page.data.items){
+      if(rows.length>=8192||item.family!==family||item.key?.projectId!==projectId)nativeUnavailable()
+      const record=await sendContext(channel,"reads",contextJSON({formatVersion:2,projectId,
+        operation:"read_"+family.replaceAll("-","_"),subject:{key:item.key,
+          ...(item.generation!==undefined?{generation:item.generation}:{digest:item.digest})}}),signal)
+      if(record.kind!=="read"||record.data?.family!==family||!same(record.data.key,item.key))nativeUnavailable()
+      rows.push(record.data)
+    }
+    cursor=page.data.nextCursor
+    if(cursor!==null&&(typeof cursor!=="string"||visited.has(cursor)))nativeUnavailable()
+    if(cursor)visited.add(cursor)
+  }while(cursor)
+  return rows
 }

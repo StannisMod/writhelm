@@ -675,6 +675,10 @@ test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.con
     const scriptedConfirms: Array<boolean | undefined> = []
     const scriptedViews: Array<typeof pendingView | { ok: boolean; code: string; pageJSON: string }> = []
     const scriptedWake: Array<{ ok: boolean; code: string }> = []
+    const scriptedStatus: Array<{ ok: boolean; code: string; statusJSON: string }> = []
+    const scriptedControl: Array<{ ok: boolean; code: string }> = []
+    const scriptedHold: Array<{ ok: boolean; code: string }> = []
+    const scriptedRelease: Array<{ ok: boolean; code: string }> = []
     const rpcCalls: Array<{ method: string; input: unknown; options: unknown }> = []
     const toasts: Array<{ variant?: string; title?: string; message: string }> = []
     let slotDisposed = 0
@@ -697,6 +701,22 @@ test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.con
           wake: async (input: unknown, options: unknown) => {
             rpcCalls.push({ method: "wake", input, options })
             return scriptedWake.length ? scriptedWake.shift() : { ok: true, code: "OK" }
+          },
+          status: async (input: unknown, options: unknown) => {
+            rpcCalls.push({ method: "status", input, options })
+            return scriptedStatus.length ? scriptedStatus.shift() : { ok: true, code: "OK", statusJSON: "" }
+          },
+          control: async (input: unknown, options: unknown) => {
+            rpcCalls.push({ method: "control", input, options })
+            return scriptedControl.length ? scriptedControl.shift() : { ok: true, code: "OK" }
+          },
+          hold: async (input: unknown, options: unknown) => {
+            rpcCalls.push({ method: "hold", input, options })
+            return scriptedHold.length ? scriptedHold.shift() : { ok: true, code: "OK" }
+          },
+          release: async (input: unknown, options: unknown) => {
+            rpcCalls.push({ method: "release", input, options })
+            return scriptedRelease.length ? scriptedRelease.shift() : { ok: true, code: "OK" }
           },
         }),
       },
@@ -818,6 +838,134 @@ test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.con
       assert.equal(rpcCalls.filter(r => r.method === "wake").length, 2)
       assert.equal(rpcCalls.filter(r => r.method === "select").length, 1, "a refused launch never selects anything")
       assert.ok(toasts.some(t => t.variant === "error" && t.message === "Сервис не принял запуск. Порядок задач не изменён — попробуйте ещё раз позже."))
+
+      // 7. P72 implementation status: a selected order offers «Статус реализации»; the choice
+      // fetches the read-only status RPC once and renders a per-task rows dialog — states in
+      // words, worker counts and event times, no codes, UUIDs or worker session identities.
+      const eventTime = Date.UTC(2026, 5, 15, 9, 41)
+      const expectedClock = (() => { const d = new Date(eventTime), pad = (v: number) => String(v).padStart(2, "0")
+        return pad(d.getHours()) + ":" + pad(d.getMinutes()) })()
+      const statusJSON = JSON.stringify({ formatVersion: 1, kind: "owner-order-status-v1", selected: true,
+        proposalId, dispatchHeld: false, recoveryHolds: 0, transportListening: true,
+        tasks: [{ taskId, state: "started", workers: ["ses_tui_status_worker"], lastEventAt: eventTime }],
+        summary: { total: 1, started: 1, paused: 0, stopped: 0, unknown: 0, notStarted: 0 } })
+      scriptedViews.push(selectedView)
+      scriptedChoices.push("status", "close")
+      scriptedStatus.push({ ok: true, code: "OK", statusJSON })
+      const dialogsBeforeStatus = dialogCalls.length
+      await cmd.run()
+      const statusCalls = rpcCalls.filter(r => r.method === "status")
+      assert.equal(statusCalls.length, 1, "one status choice is exactly one status RPC")
+      assert.deepEqual(statusCalls[0]!.input, { sessionID })
+      assert.deepEqual((statusCalls[0]!.options as { location?: { directory?: string } }).location, { directory })
+      assert.equal(dialogCalls.length, dialogsBeforeStatus + 3, "menu, task rows dialog, then the menu again")
+      const rowsDialog = dialogCalls[dialogsBeforeStatus + 1]!
+      assert.ok(rowsDialog.title.includes("Статус реализации Writhelm — запущено 1 из 1"), "rows dialog title carries the summary")
+      assert.ok(rowsDialog.options.some(o => o.title.includes("запущена") && o.title.includes("воркеров: 1") && o.title.includes("событие " + expectedClock)),
+        "rows state the task state, worker count and event time in words")
+      for (const option of rowsDialog.options) {
+        assert.ok(!option.title.includes(taskId) && !option.title.includes("ses_tui_status_worker"),
+          "status rows never expose task or worker session UUIDs")
+      }
+      assert.ok(!toasts.some(t => t.message.includes("STALE") || t.message.includes(proposalId)),
+        "status toasts never expose machine codes or proposal UUIDs")
+
+      // 8. The banner becomes the live status line for a selected order: the 5s poller composes
+      // the same counts into the composer-top slot (the persistent status bar). A missing status
+      // reply keeps the banner absent rather than inventing one.
+      const bannerView = selectedView
+      scriptedViews.push(bannerView)
+      scriptedStatus.push({ ok: true, code: "OK", statusJSON })
+      const bannerDeadline = Date.now() + 7000
+      let line: unknown = slotRender!()
+      while (!(typeof line === "string" && line.includes("реализация 1/1")) && Date.now() < bannerDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 200))
+        line = slotRender!()
+      }
+      assert.ok(typeof line === "string" && line.includes("реализация 1/1"), "banner shows the implementation status line")
+      assert.ok(typeof line === "string" && line.includes("Writhelm: "), "banner carries the Writhelm prefix")
+      assert.ok(typeof line === "string" && line.includes("[wo]"), "banner keeps the dialog hint")
+      assert.ok(!(typeof line === "string" && line.includes("ses_tui_status_worker")),
+        "banner never exposes worker session identities")
+
+      // 9. P72 task control: pause picks a task, confirms the exact verb, and issues exactly one
+      // control RPC pinned to the rendered decision digest. Words only — never codes or UUIDs.
+      const decisionDigest = "c".repeat(64)
+      const selectedCasView = { ok: true, code: "OK", pageJSON: JSON.stringify(JSON.parse(pageJSON), (k, v) =>
+        k === "selected" ? true : k === "expectedDecision" ? decisionDigest : v) }
+      scriptedViews.push(selectedCasView)
+      scriptedChoices.push("pause-task", "0", "close")
+      scriptedConfirms.push(true)
+      const confirmsBeforeControl = confirmCalls.length
+      await cmd.run()
+      const controlCalls9 = rpcCalls.filter(r => r.method === "control")
+      assert.equal(controlCalls9.length, 1, "one confirmed pause is exactly one control RPC")
+      assert.deepEqual(controlCalls9[0]!.input, { sessionID, expectedDecision: decisionDigest, taskId, transition: "pause" })
+      assert.deepEqual((controlCalls9[0]!.options as { location?: { directory?: string } }).location, { directory })
+      const picker = dialogCalls.find(d => d.title === "Задача для управления Writhelm")!
+      assert.ok(picker, "the task picker dialog renders")
+      assert.ok(picker.options.some(o => o.value === "0" && !o.disabled && !o.title.includes(taskId)),
+        "the picker lists the human task title, never the task UUID")
+      assert.ok(picker.options.some(o => o.value === "cancel" && o.title === "Отмена"), "the picker always offers cancel")
+      assert.equal(confirmCalls.length, confirmsBeforeControl + 1)
+      assert.equal(confirmCalls[confirmsBeforeControl]!.title, "Приостановить задачу?")
+      assert.ok(confirmCalls[confirmsBeforeControl]!.message.includes("задачи 1"), "the confirm names the task position")
+      assert.ok(!confirmCalls[confirmsBeforeControl]!.message.includes(taskId), "the confirm never exposes the task UUID")
+      assert.ok(toasts.some(t => t.variant === "success" && t.message === "Команда приостановки передана сервису. Статус обновится после её подтверждения."))
+
+      // 10. Stop carries the stronger confirmation wording and the stop transition.
+      scriptedViews.push(selectedCasView)
+      scriptedChoices.push("stop-task", "0", "close")
+      scriptedConfirms.push(true)
+      const confirmsBeforeStop = confirmCalls.length
+      await cmd.run()
+      const controlCalls10 = rpcCalls.filter(r => r.method === "control")
+      assert.equal(controlCalls10.length, 2)
+      assert.deepEqual(controlCalls10[1]!.input, { sessionID, expectedDecision: decisionDigest, taskId, transition: "stop" })
+      assert.equal(confirmCalls[confirmsBeforeStop]!.title, "Остановить задачу?")
+      assert.match(confirmCalls[confirmsBeforeStop]!.message, /воркеры завершатся/)
+      assert.ok(toasts.some(t => t.variant === "success" && t.message === "Команда остановки передана сервису. Статус обновится после её подтверждения."))
+
+      // 11. A cancelled confirmation never issues the RPC.
+      scriptedViews.push(selectedCasView)
+      scriptedChoices.push("stop-task", "0", "close")
+      scriptedConfirms.push(undefined)
+      await cmd.run()
+      assert.equal(rpcCalls.filter(r => r.method === "control").length, 2, "a cancelled stop never issues a control RPC")
+
+      // 12. Dispatch hold: one status read learns the state, one confirm flips it. Holding stops
+      // STARTING new tasks only — the wording says exactly that.
+      scriptedViews.push(selectedCasView)
+      scriptedChoices.push("dispatch-hold", "close")
+      scriptedStatus.push({ ok: true, code: "OK", statusJSON: JSON.stringify(JSON.parse(statusJSON), (k, v) =>
+        k === "dispatchHeld" ? false : v) })
+      scriptedConfirms.push(true)
+      const confirmsBeforeHold = confirmCalls.length
+      await cmd.run()
+      const holdCalls12 = rpcCalls.filter(r => r.method === "hold")
+      assert.equal(holdCalls12.length, 1)
+      assert.deepEqual(holdCalls12[0]!.input, { sessionID, expectedDecision: decisionDigest })
+      assert.deepEqual((holdCalls12[0]!.options as { location?: { directory?: string } }).location, { directory })
+      assert.equal(confirmCalls[confirmsBeforeHold]!.title, "Приостановить запуск новых задач?")
+      assert.match(confirmCalls[confirmsBeforeHold]!.message, /уже работающие задачи продолжат/i)
+      assert.ok(toasts.some(t => t.variant === "success" && t.message === "Удержание запуска новых задач включено. Уже работающие задачи продолжают."))
+
+      // 13. A held dispatch offers release; a refused release answers in words, never codes.
+      scriptedViews.push(selectedCasView)
+      scriptedChoices.push("dispatch-hold", "close")
+      scriptedStatus.push({ ok: true, code: "OK", statusJSON: JSON.stringify(JSON.parse(statusJSON), (k, v) =>
+        k === "dispatchHeld" ? true : v) })
+      scriptedConfirms.push(true)
+      scriptedRelease.push({ ok: false, code: "UNAVAILABLE" })
+      const confirmsBeforeRelease = confirmCalls.length
+      await cmd.run()
+      const releaseCalls13 = rpcCalls.filter(r => r.method === "release")
+      assert.equal(releaseCalls13.length, 1)
+      assert.deepEqual(releaseCalls13[0]!.input, { sessionID, expectedDecision: decisionDigest })
+      assert.equal(confirmCalls[confirmsBeforeRelease]!.title, "Снять удержание запуска?")
+      assert.ok(toasts.some(t => t.variant === "error" && t.message === "Сервис сейчас не изменил удержание запуска. Ничего не изменено — попробуйте ещё раз позже."))
+      assert.ok(!toasts.some(t => t.message.includes("UNAVAILABLE") || t.message.includes(proposalId)),
+        "hold/release toasts never expose machine codes or proposal UUIDs")
     } finally { await close() }
     assert.equal(slotDisposed, 1)
     await close()

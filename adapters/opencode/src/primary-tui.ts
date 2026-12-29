@@ -46,6 +46,7 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
   interface OrderPageView{
     readonly proposalId:string;readonly proposalDigest:string;readonly expectedDecision:string
     readonly selected:boolean;readonly taskCount:number;readonly lines:readonly OrderTaskLine[]
+    readonly taskIds:readonly string[]
   }
   const safeParseView=(reply:unknown):{ok:boolean;code:string;pageJSON:string}|undefined=>{
     if(!reply||typeof reply!=="object")return undefined
@@ -107,7 +108,7 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
       }
       return {proposalId:selection.proposalId,proposalDigest:page.proposalDigest,
         expectedDecision:typeof page.expectedDecision==="string"?page.expectedDecision:"",
-        selected:page.selected===true,taskCount:tasks.length,lines}
+        selected:page.selected===true,taskCount:tasks.length,lines,taskIds:tasks.map(t=>t.taskId)}
     }catch{return undefined}
   }
   const openDialog=async():Promise<void>=>{
@@ -144,14 +145,38 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
       ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm",message:"Список задач этого порядка изменился или ещё загружается. Откройте панель ещё раз перед выбором."})
       return
     }
+    /** P72 status projection fetch: one bounded read-only call; any failure is just "absent". */
+    const fetchStatusProjection=async():Promise<{selected?:unknown;tasks?:unknown;summary?:unknown;
+      dispatchHeld?:unknown;recoveryHolds?:unknown}|undefined>=>{
+      try{
+        const reply:unknown=await ctx.client.rpc(OwnerOrderRpc).status({sessionID},rpcOptions())
+        const r=reply as {ok?:unknown;statusJSON?:unknown}
+        if(r&&typeof r==="object"&&r.ok===true&&typeof r.statusJSON==="string"&&r.statusJSON!=="")
+          return JSON.parse(r.statusJSON) as {selected?:unknown;tasks?:unknown;summary?:unknown;
+            dispatchHeld?:unknown;recoveryHolds?:unknown}
+      }catch{/* an unavailable status read is simply absent */}
+      return undefined
+    }
     while(!closed){
       const options:Array<{title:string;value:string;description?:string;disabled?:boolean}>=page.lines.map((line,i)=>({
         title:line.title,value:"inspect:"+i,description:line.description,
       }))
       if(!page.selected)options.push({title:"Выбрать показанный порядок запуска",value:"choose",
         description:"Выбор записывается от вашего имени и не отменяет проверки допуска сервиса"})
-      else options.push({title:"Запустить реализацию по плану",value:"launch",
-        description:"Передаёт запуск уже выбранного порядка сервису; его проверки допуска остаются обязательными"})
+      else{
+        options.push({title:"Запустить реализацию по плану",value:"launch",
+          description:"Передаёт запуск уже выбранного порядка сервису; его проверки допуска остаются обязательными"})
+        options.push({title:"Статус реализации",value:"status",
+          description:"Какие задачи уже запущены, приостановлены или остановлены — только факты сервиса"})
+        options.push({title:"Приостановить задачу…",value:"pause-task",
+          description:"Передать сервису приостановку одной запущенной задачи (с подтверждением)"})
+        options.push({title:"Возобновить задачу…",value:"resume-task",
+          description:"Передать сервису возобновление одной приостановленной задачи (с подтверждением)"})
+        options.push({title:"Остановить задачу…",value:"stop-task",
+          description:"Передать сервису остановку одной задачи; работающие воркеры завершатся (с подтверждением)"})
+        options.push({title:"Удержание запуска новых задач",value:"dispatch-hold",
+          description:"Не пускать новые задачи по плану, пока удержание включено, или снять его"})
+      }
       options.push({title:"Закрыть",value:"close",description:"Закрыть без изменения порядка"})
       const choice=await ctx.ui.dialog.select<string>({
         title:"Порядок запуска Writhelm"+(page.selected?" (уже выбран)":""),options,
@@ -161,6 +186,115 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
         const index=Number(choice.slice("inspect:".length))
         if(Number.isInteger(index)&&index>=0&&index<page.lines.length)
           ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm — задача "+(index+1),message:page.lines[index]!.detail})
+        continue
+      }
+      // P72 implementation status: the read-only per-task projection of the selected order.
+      // One status fetch per explicit owner request; the same closed D10 shape the panel uses.
+      if(choice==="status"){
+        const st=await fetchStatusProjection()
+        if(closed)return
+        if(!st||st.selected!==true||!Array.isArray(st.tasks)){
+          ctx.ui.toast.show({variant:"info",title:"Статус реализации Writhelm",
+            message:"Статус реализации сейчас недоступен. Проверьте, что порядок выбран, и попробуйте ещё раз."})
+          continue
+        }
+        const s=st.summary&&typeof st.summary==="object"?st.summary as Record<string,unknown>:{}
+        const count=(v:unknown)=>typeof v==="number"&&Number.isFinite(v)&&v>0?v:0
+        const taskRows=st.tasks as unknown[]
+        const stateText:Record<string,string>={started:"запущена",paused:"приостановлена",stopped:"остановлена",
+          unknown:"переход не подтверждён","not-started":"не начата"}
+        const rows:Array<{title:string;description?:string}>=taskRows.map((row,i)=>{
+          const t=row as {state?:unknown;workers?:unknown;lastEventAt?:unknown}
+          const state=typeof t.state==="string"&&stateText[t.state]!==undefined?t.state:"not-started"
+          const workers=Array.isArray(t.workers)?t.workers.length:0
+          const bits=[stateText[state]!]
+          if(workers>0)bits.push(`воркеров: ${workers}`)
+          if(typeof t.lastEventAt==="number"&&Number.isFinite(t.lastEventAt)&&t.lastEventAt>=0){
+            const d=new Date(t.lastEventAt),pad=(v:number)=>String(v).padStart(2,"0")
+            bits.push(`событие ${pad(d.getHours())}:${pad(d.getMinutes())}`)
+          }
+          const line=page.lines.length===taskRows.length?page.lines[i]!:undefined
+          return {title:sanitizeText(`${i+1}. ${bits.join(" · ")}`,200),
+            description:line?line.description:undefined}
+        })
+        rows.push({title:"Закрыть"})
+        const bits=[`запущено ${count(s.started)} из ${taskRows.length}`]
+        if(count(s.paused)>0)bits.push(`приостановлено ${count(s.paused)}`)
+        if(count(s.stopped)>0)bits.push(`остановлено ${count(s.stopped)}`)
+        if(st.dispatchHeld===true)bits.push("запуск новых задач на удержании")
+        if(count(st.recoveryHolds)>0)bits.push(`удержек восстановления: ${count(st.recoveryHolds)}`)
+        await ctx.ui.dialog.select<string>({title:"Статус реализации Writhelm — "+bits.join(" · "),
+          options:rows.map(row=>({title:row.title,value:"status-row",description:row.description}))}).catch(()=>undefined)
+        continue
+      }
+      // P72 task control: pick one task, confirm the exact verb, and hand exactly one transition
+      // to the serve through the same owner-order RPC the desktop panel uses. The serve
+      // re-validates the binding, the decision CAS and the canonical prior-state machine; a
+      // refusal changes nothing and is reported in words, never machine codes.
+      if(choice==="pause-task"||choice==="resume-task"||choice==="stop-task"){
+        const transition:("pause"|"resume"|"stop")=choice==="pause-task"?"pause":choice==="resume-task"?"resume":"stop"
+        const picked=await ctx.ui.dialog.select<string>({title:"Задача для управления Writhelm",
+          options:[
+            ...page.lines.map((line,i)=>({title:line.title,value:String(i),description:line.description,
+              disabled:!page.taskIds[i]})),
+            {title:"Отмена",value:"cancel"},
+          ]}).catch(()=>undefined)
+        if(closed||!picked||picked==="cancel")continue
+        const index=Number(picked)
+        if(!Number.isInteger(index)||index<0||index>=page.taskIds.length||!page.taskIds[index])continue
+        const confirmed=await ctx.ui.dialog.confirm(transition==="stop"
+          ?{title:"Остановить задачу?",
+            message:sanitizeText(`Сервису будет передана остановка задачи ${index+1}: её воркеры завершатся после подтверждения сервиса. Записанный порядок задач не изменится.`,600),
+            label:{confirm:"Остановить",cancel:"Отмена"}}
+          :{title:(transition==="pause"?"Приостановить":"Возобновить")+" задачу?",
+            message:sanitizeText(`Сервису будет передана команда ${transition==="pause"?"приостановки":"возобновления"} задачи ${index+1}. Записанный порядок задач не изменится.`,600),
+            label:{confirm:transition==="pause"?"Приостановить":"Возобновить",cancel:"Отмена"}}).catch(()=>undefined)
+        if(closed||confirmed!==true)continue
+        let answer:unknown
+        try{answer=await ctx.client.rpc(OwnerOrderRpc).control({
+          sessionID,expectedDecision:page.expectedDecision,taskId:page.taskIds[index]!,transition,
+        },rpcOptions())}catch{answer=undefined}
+        if(closed)return
+        const ok=answer&&typeof answer==="object"&&(answer as {ok?:unknown}).ok===true
+        ctx.ui.toast.show(ok?{variant:"success",title:"Управление Writhelm",
+          message:transition==="pause"?"Команда приостановки передана сервису. Статус обновится после её подтверждения."
+            :transition==="resume"?"Команда возобновления передана сервису. Статус обновится после её подтверждения."
+            :"Команда остановки передана сервису. Статус обновится после её подтверждения."}
+          :{variant:"error",title:"Управление Writhelm",
+            message:"Сервис не принял операцию. Ничего не изменено — откройте панель заново и попробуйте ещё раз позже."})
+        continue
+      }
+      // P72 dispatch hold: one bounded status read learns the current hold state, then one
+      // confirm dialog flips it. Holding stops STARTING new tasks only — running workers are
+      // never interrupted by this path.
+      if(choice==="dispatch-hold"){
+        const st=await fetchStatusProjection()
+        if(closed)return
+        if(!st||st.selected!==true){
+          ctx.ui.toast.show({variant:"info",title:"Управление Writhelm",
+            message:"Состояние удержания сейчас недоступно. Проверьте, что порядок выбран, и попробуйте ещё раз."})
+          continue
+        }
+        const held=st.dispatchHeld===true
+        const confirmed=await ctx.ui.dialog.confirm(held
+          ?{title:"Снять удержание запуска?",
+            message:"Сервис снова сможет запускать новые задачи по выбранному плану. Работающие задачи не изменятся.",
+            label:{confirm:"Снять удержание",cancel:"Отмена"}}
+          :{title:"Приостановить запуск новых задач?",
+            message:"Сервис не будет запускать новые задачи по плану, пока удержание включено. Уже работающие задачи продолжат.",
+            label:{confirm:"Приостановить запуск",cancel:"Отмена"}}).catch(()=>undefined)
+        if(closed||confirmed!==true)continue
+        let answer:unknown
+        try{answer=await ctx.client.rpc(OwnerOrderRpc)[held?"release":"hold"]({
+          sessionID,expectedDecision:page.expectedDecision,
+        },rpcOptions())}catch{answer=undefined}
+        if(closed)return
+        const ok=answer&&typeof answer==="object"&&(answer as {ok?:unknown}).ok===true
+        ctx.ui.toast.show(ok?{variant:"success",title:"Управление Writhelm",
+          message:held?"Удержание запуска снято — сервис может запускать новые задачи по плану."
+            :"Удержание запуска новых задач включено. Уже работающие задачи продолжают."}
+          :{variant:"error",title:"Управление Writhelm",
+            message:"Сервис сейчас не изменил удержание запуска. Ничего не изменено — попробуйте ещё раз позже."})
         continue
       }
       // P71 service launch: the already-selected order's start is handed to the serve through
@@ -212,6 +346,30 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
     }],
   }))
   offSlot=ctx.ui.slot({append:"session.composer.top",render:()=>{try{return closed?null:bannerText}catch{return null}}})
+  /** P72 banner status line for a confirmed order: a one-line read-only projection of the same
+   * serve-side status RPC the panel renders. Counts only — never worker identities or times in
+   * the banner (the dialog and the GUI panel carry the detail). Any failure keeps the plain
+   * "реализация" line absent rather than showing a stale or invented one. */
+  const statusLine=async(sessionID:string,location:{directory:string}):Promise<string|null>=>{
+    try{
+      const reply:unknown=await ctx.client.rpc(OwnerOrderRpc).status({sessionID},
+        {location:{directory:location.directory},signal:AbortSignal.any([abort.signal,AbortSignal.timeout(10000)])})
+      if(closed)return null
+      const r=reply as {ok?:unknown;statusJSON?:unknown}
+      if(!r||typeof r!=="object"||r.ok!==true||typeof r.statusJSON!=="string"||r.statusJSON==="")return null
+      const st=JSON.parse(r.statusJSON) as {selected?:unknown;tasks?:unknown;summary?:unknown;
+        dispatchHeld?:unknown;recoveryHolds?:unknown}
+      if(!st||st.selected!==true||!Array.isArray(st.tasks))return null
+      const s=st.summary&&typeof st.summary==="object"?st.summary as Record<string,unknown>:{}
+      const count=(v:unknown)=>typeof v==="number"&&Number.isFinite(v)&&v>0?v:0
+      const bits=[`реализация ${count(s.started)}/${st.tasks.length}`]
+      if(count(s.paused)>0)bits.push(`пауза ${count(s.paused)}`)
+      if(count(s.stopped)>0)bits.push(`остановлено ${count(s.stopped)}`)
+      if(count(st.recoveryHolds)>0)bits.push(`удержек ${count(st.recoveryHolds)}`)
+      if(st.dispatchHeld===true)bits.push("запуск новых на удержании")
+      return `Writhelm: ${bits.join(" · ")} [wo]`
+    }catch{return null}
+  }
   const tick=async():Promise<void>=>{
     if(closed)return
     try{
@@ -226,7 +384,9 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
       if(!view||!view.ok||view.pageJSON===""){bannerText=null;return}
       const page=parsePage(view.pageJSON)
       if(!page){bannerText=null;return}
-      bannerText=page.selected?null:"Writhelm: ждёт выбора порядка запуска [<leader>wo]"
+      // P72: a confirmed order keeps a live implementation status line in the banner (the same
+      // read-only D10 projection the panel shows). A status poll failure keeps the plain line.
+      bannerText=page.selected?await statusLine(sessionID,location):null
       if(!page.selected&&lastToastBySession.get(sessionID)!==page.proposalDigest){
         lastToastBySession.set(sessionID,page.proposalDigest)
         if(lastToastBySession.size>32){

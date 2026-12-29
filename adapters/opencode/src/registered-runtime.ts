@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import { Effect } from "effect"
@@ -32,6 +32,7 @@ import { retainAndPublishReviewInputs, originalReviewInputJudgment } from "./nat
 import { sendContext } from "./native-context-protocol.js"
 import { OwnerOrderRpc } from "./primary-rpc.js"
 import { OwnerOrderHold, NativeOwnerOrder } from "./native-owner-order.js"
+import { listWorkRecords } from "./native-launch-admission.js"
 import { readLaunchOrderSummary } from "./order-open-delivery.js"
 
 /** Task E3 (E-d): the planner gate's bounded wait for a pending redemption. A healthy
@@ -688,6 +689,37 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
             return { pending, pageJSON: contextJSON({ ...pending, records }) }
           } catch { return { code: "STALE_VIEW" } }
         }
+        /** Shared P72 control core: resolve the binding, re-read the CURRENT owner decision and
+         * CAS it against the digest the window rendered, then write/lift the dispatch hold.
+         * The window never pins a worker, credential or admission claim — only its own last
+         * rendered decision. */
+        const setDispatchHold = async (input: unknown, held: boolean): Promise<{ ok: boolean; code: string }> => {
+          const obj = closedRpcInput(input, "expectedDecision,sessionID")
+          if (!obj || typeof obj.sessionID !== "string" || typeof obj.expectedDecision !== "string" ||
+            !(obj.expectedDecision === "" || hex64.test(obj.expectedDecision))) return { ok: false, code: "INVALID_INPUT" }
+          try {
+            const signal = AbortSignal.timeout(30000)
+            const r = await resolveOrderBindingAndContext(obj.sessionID, signal)
+            if ("code" in r) return { ok: false, code: r.code }
+            const current = await r.context.order.current()
+            if (obj.expectedDecision !== current.decisionDigest) return { ok: false, code: "STALE_VIEW" }
+            // Deterministic body per state: an idempotent repeat is byte-identical (retain is a
+            // no-op), a flip goes through replace pinned to the digest of the record we just
+            // read — never a blind overwrite of a hold another writer changed.
+            const holdKey = contextJSON({ sessionID: r.b.sessionId })
+            const holdBody = contextJSON({ formatVersion: 1, kind: "dispatch-hold-v1", sessionID: r.b.sessionId,
+              proposalId: current.selection.proposalId, held })
+            const previous = await r.context.custody.read("dispatch-hold", holdKey)
+            if (previous === undefined) await r.context.custody.retain("dispatch-hold", holdKey, holdBody)
+            else if (previous !== holdBody) await r.context.custody.replace("dispatch-hold", holdKey,
+              createHash("sha256").update(previous).digest("hex"), holdBody)
+            if (!held) try { r.context.wakeOrder() } catch { /* best-effort nudge; the timer also reconciles */ }
+            return { ok: true, code: "OK" }
+          } catch (error) {
+            if (error instanceof OwnerOrderHold && error.code === "OWNER_ORDER_REQUIRED") return { ok: false, code: "STALE_VIEW" }
+            return { ok: false, code: error instanceof OwnerOrderHold && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : "UNAVAILABLE" }
+          }
+        }
         const rpcHandle = await ctx.rpc.register(OwnerOrderRpc, {
           view: async (input) => {
             const obj = closedRpcInput(input, "sessionID")
@@ -741,6 +773,138 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
               r.context.wakeOrder()
               return { ok: true, code: "OK" }
             } catch { return { ok: false, code: "UNAVAILABLE" } }
+          },
+          /** P72 implementation status: a read-only D10 projection of the CURRENT selected order.
+           * Per-task state comes from the exact canonical assignment records launch admission
+           * reads (active/paused/stopped plus pending-transition unknown); worker identities and
+           * their session event times are counts/identities/times only — no transcripts, tokens,
+           * paths or proofs ever cross this boundary, and no state is inferred that the service
+           * did not record. */
+          status: async (input) => {
+            const obj = closedRpcInput(input, "sessionID")
+            if (!obj || typeof obj.sessionID !== "string") return { ok: false, code: "INVALID_INPUT", statusJSON: "" }
+            try {
+              const signal = AbortSignal.timeout(30000)
+              const r = await resolveOrderBindingAndContext(obj.sessionID, signal)
+              if ("code" in r) return { ok: false, code: r.code, statusJSON: "" }
+              let current: Awaited<ReturnType<NativeOwnerOrder["current"]>> | undefined
+              try { current = await r.context.order.current() }
+              catch (error) {
+                if (!(error instanceof OwnerOrderHold) || error.code !== "OWNER_ORDER_REQUIRED") throw error
+              }
+              let dispatchHeld = false
+              try {
+                const holdRaw = await r.context.custody.read("dispatch-hold", contextJSON({ sessionID: r.b.sessionId }))
+                if (typeof holdRaw === "string") dispatchHeld = exactJSON(holdRaw, nativeUnavailable)?.held === true
+              } catch { /* a hold read failure or malformed record never reports held */ }
+              const holds = await r.context.custody.scan("worker-recovery-hold")
+                .then(rows => rows.length).catch(() => 0)
+              if (current === undefined) return { ok: true, code: "OK", statusJSON: contextJSON({
+                formatVersion: 1, kind: "owner-order-status-v1", selected: false, proposalId: "",
+                dispatchHeld, recoveryHolds: holds, transportListening: true, tasks: [],
+                summary: { total: 0, started: 0, paused: 0, stopped: 0, unknown: 0, notStarted: 0 } }) }
+              const channel = await r.context.registry.contextChannel(r.b.sessionId, signal)
+              if (channel.scope !== "controller" || channel.projectID !== r.b.projectId) return { ok: false, code: "STALE_VIEW", statusJSON: "" }
+              const tasks: Array<Record<string, unknown>> = []
+              const summary = { total: 0, started: 0, paused: 0, stopped: 0, unknown: 0, notStarted: 0 }
+              let timeLookups = 0
+              for (const task of current.selection.tasks) {
+                const ref = exactJSON(task.taskJSON, nativeUnavailable)
+                if (ref?.family !== "task-revisions" || ref.key?.projectId !== r.b.projectId ||
+                  typeof ref.key?.taskId !== "string") nativeUnavailable()
+                const rows = await listWorkRecords(channel, r.b.projectId, "assignments", ref.key.taskId, signal)
+                const matching = rows.filter(row => contextJSON(row?.payload?.task) === contextJSON(ref.key))
+                const states = matching.map(row => String(row?.payload?.state ?? ""))
+                const state = states.includes("active") ? "started"
+                  : states.includes("paused") ? "paused"
+                  : states.includes("stopped") ? "stopped"
+                  : matching.some(row => row?.payload?.currentIntent != null) ||
+                      states.some(s => s === "pausing" || s === "stopping" || s === "unknown") ? "unknown"
+                  : "not-started"
+                const workers: string[] = []
+                for (const row of matching) {
+                  const sid = row?.payload?.execution?.nativeSessionId
+                  if (typeof sid === "string" && sid.length > 0 && !workers.includes(sid) && workers.length < 8) workers.push(sid)
+                }
+                let lastEventAt: number | null = null
+                if (timeLookups < 32 && workers.length > 0) {
+                  timeLookups++
+                  try {
+                    const info = await ctx.session.get({ sessionID: workers[0]! })
+                    const updated = (info as { time?: { updated?: unknown } })?.time?.updated
+                    if (typeof updated === "number" && Number.isFinite(updated)) lastEventAt = updated
+                  } catch { /* an unavailable session lookup leaves the time absent, never fails status */ }
+                }
+                summary.total += matching.length
+                if (state === "started") summary.started++
+                else if (state === "paused") summary.paused++
+                else if (state === "stopped") summary.stopped++
+                else if (state === "unknown") summary.unknown++
+                else summary.notStarted++
+                tasks.push({ taskId: ref.key.taskId, state, workers, lastEventAt })
+              }
+              return { ok: true, code: "OK", statusJSON: contextJSON({ formatVersion: 1,
+                kind: "owner-order-status-v1", selected: true,
+                proposalId: current.selection.proposalId, dispatchHeld, recoveryHolds: holds,
+                transportListening: true, tasks, summary }) }
+            } catch (error) {
+              try {
+                // Bounded module line:col frames only — never paths, messages or tokens.
+                const frames = String((error as { stack?: unknown })?.stack ?? "").split("\n")
+                  .map(l => l.match(/\/build\/src\/([a-z0-9-]+\.js:\d+:\d+)/)?.[1] ?? "").filter(Boolean).slice(0, 8)
+                if (frames.length) process.stderr.write("Writhelm owner-order status held at: " + frames.join(" ") + "\n")
+              } catch { /* diagnostics never mask a refusal */ }
+              return { ok: false, code: "UNAVAILABLE", statusJSON: "" }
+            }
+          },
+          hold: async (input) => await setDispatchHold(input, true),
+          release: async (input) => await setDispatchHold(input, false),
+          control: async (input) => {
+            const obj = closedRpcInput(input, "expectedDecision,sessionID,taskId,transition")
+            if (!obj || typeof obj.sessionID !== "string" || typeof obj.expectedDecision !== "string" ||
+              !(obj.expectedDecision === "" || hex64.test(obj.expectedDecision)) ||
+              typeof obj.taskId !== "string" || !uuidPattern.test(obj.taskId) ||
+              obj.transition !== "pause" && obj.transition !== "resume" && obj.transition !== "stop")
+              return { ok: false, code: "INVALID_INPUT" }
+            const transition = obj.transition as "pause" | "resume" | "stop"
+            try {
+              const signal = AbortSignal.timeout(30000)
+              const r = await resolveOrderBindingAndContext(obj.sessionID, signal)
+              if ("code" in r) return { ok: false, code: r.code }
+              const current = await r.context.order.current()
+              if (obj.expectedDecision !== current.decisionDigest) return { ok: false, code: "STALE_VIEW" }
+              const task = current.selection.tasks.find(row => exactJSON(row.taskJSON, nativeUnavailable)?.key?.taskId === obj.taskId)
+              if (task === undefined) return { ok: false, code: "STALE_VIEW" }
+              const channel = await r.context.registry.contextChannel(r.b.sessionId, signal)
+              if (channel.scope !== "controller" || channel.projectID !== r.b.projectId) return { ok: false, code: "STALE_VIEW" }
+              const rows = await listWorkRecords(channel, r.b.projectId, "assignments", obj.taskId, signal)
+              const ref = exactJSON(task.taskJSON, nativeUnavailable)
+              const matching = rows.filter(row => contextJSON(row?.payload?.task) === contextJSON(ref.key))
+              // Prior states come from the canonical machine itself (H1BoundaryValidator):
+              // pause requires active, resume requires paused, stop allows bound/active/paused.
+              // A pending transition on the same assignment refuses as INVALID_TRANSITION — the
+              // owner can see the in-flight state in the status projection and retry later.
+              const priors: Record<"pause" | "resume" | "stop", readonly string[]> = {
+                pause: ["active"], resume: ["paused"], stop: ["bound", "active", "paused"],
+              }
+              const targets = matching.filter(row => priors[transition].includes(String(row?.payload?.state ?? "")) &&
+                row?.payload?.currentIntent == null)
+              if (targets.length === 0 || targets.length > 8) return { ok: false, code: "INVALID_TRANSITION" }
+              for (const row of targets) {
+                const request = contextJSON({ formatVersion: 3, projectId: r.b.projectId, requestKey: randomUUID(),
+                  operation: "request_native_transition", payload: { assignmentId: row.key?.id,
+                    expectedGeneration: row.payload?.generation, intentId: randomUUID(), correlationId: randomUUID(),
+                    transition, checkpoint: null, bodies: [] } })
+                const reply = await sendContext(channel, "commands", request, signal)
+                if (reply?.kind !== "settled" || reply.outcome?.kind !== "success")
+                  return { ok: false, code: reply?.kind === "error" && typeof reply.code === "string" &&
+                    /^[A-Z0-9_]{1,64}$/.test(reply.code) ? reply.code : "UNAVAILABLE" }
+              }
+              return { ok: true, code: "OK" }
+            } catch (error) {
+              if (error instanceof OwnerOrderHold && error.code === "OWNER_ORDER_REQUIRED") return { ok: false, code: "STALE_VIEW" }
+              return { ok: false, code: error instanceof OwnerOrderHold && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : "UNAVAILABLE" }
+            }
           },
         })
         registrations.push({ async dispose() { try { if (rpcHandle && typeof rpcHandle.dispose === "function") await rpcHandle.dispose() } catch { /* best-effort RPC teardown */ } } })

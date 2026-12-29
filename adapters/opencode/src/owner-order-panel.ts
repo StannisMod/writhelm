@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createEffect, createMemo, onCleanup, untrack } from "solid-js"
 import type { IpcClient } from "@opencode/plugin/gui"
+import { isLosslessNumber } from "lossless-json"
 import { OwnerOrderPresentation, type Session } from "./contracts.js"
 import { exactJSON } from "./strict-json.js"
 
@@ -92,6 +93,55 @@ function launchFailureText(result: { code: string }): string {
     return "Сервис Writhelm не настроен в этой установке — запуск недоступен."
   return "Сервис сейчас занят или не принял запуск. Порядок задач не изменён — нажмите кнопку ещё раз позже."
 }
+
+/** P72 implementation status projection (read-only): per-task canonical state wording, summary
+ * line and event-time formatting. Machine states never reach the owner verbatim. */
+const taskStateText: Record<string, string> = {
+  started: "запущена", paused: "приостановлена", stopped: "остановлена",
+  unknown: "переход не подтверждён", "not-started": "не начата",
+}
+const taskStateColor: Record<string, string> = {
+  started: "var(--green,#4c9a62)", paused: "var(--yellow,#b58a3a)", stopped: "var(--red,#b05050)",
+  unknown: "var(--text-muted,#9aa4b2)", "not-started": "var(--text-muted,#9aa4b2)",
+}
+const formatEventTime = (ts: unknown): string => {
+  // The panel's exact JSON parser yields LosslessNumber for every number; read both forms.
+  const n = typeof ts === "number" ? ts : isLosslessNumber(ts) ? Number((ts as unknown as { value: string }).value) : null
+  if (n === null || !Number.isFinite(n) || n < 0) return ""
+  const d = new Date(n)
+  const pad = (v: number) => String(v).padStart(2, "0")
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+const asCount = (v: unknown): number => {
+  const n = typeof v === "number" ? v : isLosslessNumber(v) ? Number((v as unknown as { value: string }).value) : null
+  return n !== null && Number.isFinite(n) && n > 0 ? n : 0
+}
+
+/** P72 control failure wording: machine codes never reach the owner verbatim. */
+function holdFailureText(result: { code: string }): string {
+  if (result.code === "STALE_VIEW" || result.code === "EXPIRED_VIEW")
+    return "Решение о порядке запуска изменилось. Показ обновится — проверьте актуальный порядок и повторите."
+  if (result.code === "FORBIDDEN" || result.code === "UNAUTHENTICATED")
+    return "Нет доступа к управлению из этого чата. Проверьте, что открыт чат планировщика."
+  if (result.code === "UNCONFIGURED")
+    return "Сервис Writhelm не настроен в этой установке — управление недоступно."
+  return "Сервис сейчас не изменил удержание запуска. Ничего не изменено — нажмите кнопку ещё раз позже."
+}
+function controlFailureText(result: { code: string }): string {
+  if (result.code === "STALE_VIEW" || result.code === "EXPIRED_VIEW")
+    return "Состояние задачи изменилось. Показ обновится — проверьте актуальный статус и повторите."
+  if (result.code === "FORBIDDEN" || result.code === "UNAUTHENTICATED")
+    return "Нет доступа к управлению задачами из этого чата. Проверьте, что открыт чат планировщика."
+  if (result.code === "UNCONFIGURED")
+    return "Сервис Writhelm не настроен в этой установке — управление недоступно."
+  return "Сервис не принял операцию. Ничего не изменено — попробуйте ещё раз позже."
+}
+const controlSuccessText: Record<"pause" | "resume" | "stop", string> = {
+  pause: "Команда приостановки передана сервису. Статус обновится после её подтверждения.",
+  resume: "Команда возобновления передана сервису. Статус обновится после её подтверждения.",
+  stop: "Команда остановки передана сервису. Статус обновится после её подтверждения.",
+}
+const holdSuccessText = { hold: "Удержание запуска новых задач включено. Уже работающие задачи продолжают.", release: "Удержание запуска снято — сервис может запускать новые задачи по плану." }
 
 type PanelModelChoice = { providerID: string; id: string; variant: string | null }
 type PanelModelOption = { choice: PanelModelChoice; label: string; vision: boolean; tools: boolean; contextTokens: number }
@@ -350,6 +400,19 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
     let actionNotice = ""
     let lastProposalDigest = ""
     let activeFrame: { proposalId: string; proposalDigest: string; expectedDecision: string } | null = null
+    // P72 implementation status: the live block of the current frame plus the per-frame task
+    // identity/title projection the status rows are aligned to. Replaced with every frame.
+    let activeStatusBlock: HTMLDivElement | null = null
+    let frameTaskIds: readonly string[] = []
+    let frameTitles: readonly string[] = []
+    let statusBusy = false
+    // P72 control state: one in-flight operation per task, a two-step armed stop that survives
+    // the 3s status rebuilds (kept as state, not DOM), and a notice line inside the block.
+    let controlNoticeText = ""
+    let armedStopTaskId: string | null = null
+    let armedStopAt = 0
+    const busyTasks = new Set<string>()
+    let holdBusy = false
     // An effect restart here means session.key itself changed: never leave another chat's frame
     // or choose button in the DOM.
     rendered = ""
@@ -500,6 +563,18 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
         const svg = renderGraph(order, levels, titles, summaries, preds)
         graphWrap.appendChild(svg)
         body.appendChild(graphWrap)
+        // P72 implementation status block: a read-only live projection directly under the
+        // flowchart. The status poll (below) updates it in place every few seconds; it never
+        // re-renders the graph, never mutates order state and hides itself while no confirmed
+        // order exists. Data is counts/identities/times the service already recorded.
+        const statusBlock = document.createElement("div")
+        statusBlock.setAttribute("data-order-implementation-status", "true")
+        statusBlock.setAttribute("role", "status")
+        statusBlock.style.cssText = "display:none;margin:2px 0 6px;padding:10px 12px;box-sizing:border-box;border-radius:8px;border:1px solid var(--border,#3a3f4b);font-size:13px;line-height:1.5"
+        body.appendChild(statusBlock)
+        activeStatusBlock = statusBlock
+        frameTaskIds = taskIdsByIndex
+        frameTitles = titles
 
         // Choose button: the first and primary action directly under the graph. When the order
         // is already the owner's confirmed decision (and no model changes are pending), the
@@ -849,15 +924,185 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
             ? "Выбранные модели сохранены в панели — подтвердите применение к порядку запуска."
             : "Выберите порядок запуска, чтобы планировщик мог его использовать. Это не запуск задач."
         rendered = result.pageJSON; activeFrame = myFrame; forceRender = false
+        // First status projection for this frame immediately; later polls keep it live.
+        void refreshStatus()
       } catch {
         if (closed || mine !== epoch) return
         if (!rendered) status.textContent = "Порядок запуска временно недоступен. Показ обновится автоматически."
       } finally { busy = false }
     }
 
+    /** P72 control executors: the click pins only the rendered decision digest (and the task);
+     * the serve re-validates binding, CAS and the canonical prior-state machine before anything
+     * is issued. A refusal changes nothing and is reported in words, never machine codes. */
+    const runTaskControl = async (frame: NonNullable<typeof activeFrame>, taskId: string,
+      transition: "pause" | "resume" | "stop"): Promise<void> => {
+      if (closed || busyTasks.has(taskId)) return
+      busyTasks.add(taskId)
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
+      try {
+        const answer = await Promise.race([
+          bridge.control({ session: bound, expectedDecision: frame.expectedDecision, taskId, transition }),
+          new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error("control-wait-timeout")), 15000) }),
+        ])
+        if (closed) return
+        controlNoticeText = answer.ok ? controlSuccessText[transition] : controlFailureText(answer)
+      } catch {
+        if (!closed) controlNoticeText = "Не удалось передать команду сервису. Ничего не изменено — проверьте соединение и повторите попытку."
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId)
+        busyTasks.delete(taskId)
+      }
+      if (!closed) void refreshStatus()
+    }
+    const runDispatchHold = async (frame: NonNullable<typeof activeFrame>, held: boolean): Promise<void> => {
+      if (closed || holdBusy) return
+      holdBusy = true
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
+      try {
+        const answer = await Promise.race([
+          held ? bridge.hold({ session: bound, expectedDecision: frame.expectedDecision })
+            : bridge.release({ session: bound, expectedDecision: frame.expectedDecision }),
+          new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error("hold-wait-timeout")), 15000) }),
+        ])
+        if (closed) return
+        controlNoticeText = answer.ok ? holdSuccessText[held ? "hold" : "release"] : holdFailureText(answer)
+      } catch {
+        if (!closed) controlNoticeText = "Не удалось передать удержание сервису. Ничего не изменено — проверьте соединение и повторите попытку."
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId)
+        holdBusy = false
+      }
+      if (!closed) void refreshStatus()
+    }
+
+    /** P72 status projection renderer: rebuilds the block rows (and control buttons) from a
+     * parsed projection without another RPC, so arming the stop confirmation is instant. */
+    const renderStatusProjection = (frame: NonNullable<typeof activeFrame>, block: HTMLDivElement, st: any): void => {
+      const byId = new Map<string, any>()
+      for (const row of st.tasks) if (row && typeof row.taskId === "string") byId.set(row.taskId, row)
+      const s = st.summary && typeof st.summary === "object" ? st.summary as Record<string, unknown> : {}
+      const count = asCount
+      const total = frameTaskIds.length
+      const parts: string[] = [`запущено ${count(s.started)} из ${total}`]
+      if (count(s.paused) > 0) parts.push(`приостановлено ${count(s.paused)}`)
+      if (count(s.stopped) > 0) parts.push(`остановлено ${count(s.stopped)}`)
+      if (count(s.unknown) > 0) parts.push(`состояние уточняется ${count(s.unknown)}`)
+      if (count(s.notStarted) > 0) parts.push(`не начато ${count(s.notStarted)}`)
+      let summaryText = "Реализация: " + parts.join(" · ")
+      if (st.dispatchHeld === true) summaryText += " · запуск новых задач на удержании"
+      if (count(st.recoveryHolds) > 0) summaryText += ` · удержек восстановления: ${count(st.recoveryHolds)}`
+      const summary = document.createElement("p")
+      summary.setAttribute("data-order-status-summary", "true")
+      summary.style.cssText = "margin:0 0 6px;font-weight:650;overflow-wrap:anywhere"
+      summary.textContent = summaryText
+      const list = document.createElement("ul")
+      list.style.cssText = "margin:0;padding-left:18px;list-style:none"
+      const live = () => !closed && mine === epoch && activeFrame === frame && activeStatusBlock === block
+      const mkControl = (label: string, action: string, extraCss: string, onclick: () => void, disabled: boolean) => {
+        const b = document.createElement("button")
+        b.type = "button"
+        b.setAttribute("data-action", action)
+        b.textContent = label
+        b.style.cssText = "padding:2px 8px;margin-right:4px;border-radius:6px;font:inherit;font-size:12px;" + extraCss
+          + (disabled ? ";opacity:.55;cursor:default" : ";cursor:pointer")
+        if (disabled) b.disabled = true
+        else b.onclick = onclick
+        return b
+      }
+      for (let i = 0; i < frameTaskIds.length; i++) {
+        const taskId = frameTaskIds[i]!
+        const row = byId.get(taskId)
+        const state = typeof row?.state === "string" && taskStateText[row.state] !== undefined ? row.state : "not-started"
+        const time = formatEventTime(row?.lastEventAt)
+        const workers = Array.isArray(row?.workers) ? row.workers.length : 0
+        const bits = [taskStateText[state]!]
+        if (workers > 0) bits.push(`воркеров: ${workers}`)
+        if (time) bits.push(`событие ${time}`)
+        const item = document.createElement("li")
+        item.setAttribute("data-task-status", taskId)
+        item.setAttribute("data-task-state", state)
+        item.style.cssText = "margin:0 0 2px;overflow-wrap:anywhere"
+        const dot = document.createElement("span")
+        dot.style.cssText = `display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:${taskStateColor[state] ?? "var(--text-muted,#9aa4b2)"}`
+        const text = document.createElement("span")
+        text.textContent = `${i + 1}. ${frameTitles[i]!} — ${bits.join(" · ")}`
+        item.append(dot, text)
+        // P72 per-task controls: pause a started task, resume a paused one, stop either. Stop is
+        // two-step: the armed confirmation lives as state above, so the 3s rebuild never wipes
+        // it, and it expires after 10s of no confirmation.
+        if (state === "started" || state === "paused") {
+          const controls = document.createElement("span")
+          controls.style.cssText = "margin-left:8px;white-space:nowrap"
+          const busy = busyTasks.has(taskId)
+          if (state === "started") controls.appendChild(mkControl("Приостановить", "pause-task",
+            "border:1px solid #d4a84388;background:rgba(212,168,67,.12)",
+            () => { if (live()) void runTaskControl(frame, taskId, "pause") }, busy))
+          if (state === "paused") controls.appendChild(mkControl("Возобновить", "resume-task",
+            "border:1px solid #6ebe8288;background:rgba(110,190,130,.14)",
+            () => { if (live()) void runTaskControl(frame, taskId, "resume") }, busy))
+          const armed = armedStopTaskId === taskId && Date.now() - armedStopAt < 10000
+          if (armed) {
+            controls.appendChild(mkControl("Подтвердить остановку", "confirm-stop-task",
+              "border:1px solid #e5484d;background:rgba(229,72,77,.28);font-weight:650",
+              () => { if (!live()) return; armedStopTaskId = null; armedStopAt = 0; void runTaskControl(frame, taskId, "stop") }, busy))
+            controls.appendChild(mkControl("Отмена", "cancel-stop-task",
+              "border:1px solid #9aa4b2;background:transparent",
+              () => { if (!live()) return; armedStopTaskId = null; armedStopAt = 0; renderStatusProjection(frame, block, st) }, false))
+          } else {
+            controls.appendChild(mkControl("Остановить", "stop-task",
+              "border:1px solid #e5484d88;background:rgba(229,72,77,.10)",
+              () => { if (!live()) return; armedStopTaskId = taskId; armedStopAt = Date.now(); renderStatusProjection(frame, block, st) }, busy))
+          }
+          item.appendChild(controls)
+        }
+        list.appendChild(item)
+      }
+      // Dispatch hold: stops NEW task starts only; already running workers are untouched.
+      const dispatchHeld = st.dispatchHeld === true
+      const dispatchRow = document.createElement("p")
+      dispatchRow.style.cssText = "margin:8px 0 0"
+      const dispatchButton = document.createElement("button")
+      dispatchButton.type = "button"
+      dispatchButton.setAttribute("data-action", dispatchHeld ? "release-dispatch" : "hold-dispatch")
+      dispatchButton.textContent = dispatchHeld ? "Возобновить запуск новых задач" : "Приостановить запуск новых задач"
+      dispatchButton.style.cssText = "padding:5px 12px;border-radius:8px;font:inherit;font-size:12px;"
+        + (dispatchHeld ? "border:1px solid #6ebe8288;background:rgba(110,190,130,.14)" : "border:1px solid #d4a84388;background:rgba(212,168,67,.12)")
+      if (holdBusy) { dispatchButton.disabled = true; dispatchButton.style.opacity = ".55"; dispatchButton.style.cursor = "default" }
+      else dispatchButton.onclick = () => { if (live()) void runDispatchHold(frame, !dispatchHeld) }
+      dispatchRow.appendChild(dispatchButton)
+      const notice = document.createElement("p")
+      notice.setAttribute("data-order-control-status", "true")
+      notice.style.cssText = "margin:6px 0 0;font-size:12px;opacity:.92;overflow-wrap:anywhere;display:" + (controlNoticeText ? "block" : "none")
+      notice.textContent = controlNoticeText
+      block.replaceChildren(summary, list, dispatchRow, notice)
+    }
+
+    /** P72 implementation status poll: read-only, updates only the current frame's status block
+     * in place and only while that exact frame is still live. A transient refusal or a missing
+     * confirmed order hides the block; it never fails the panel and never rerenders the graph. */
+    const refreshStatus = async () => {
+      if (statusBusy || closed) return
+      const block = activeStatusBlock, frame = activeFrame
+      if (!block || !frame) return
+      statusBusy = true
+      try {
+        const result = await bridge.status({ session: bound })
+        if (closed || mine !== epoch || activeFrame !== frame || activeStatusBlock !== block) return
+        if (!result.ok || !result.resultJSON) { block.style.display = "none"; return }
+        const st = parse(result.resultJSON)
+        if (!st || st.selected !== true || !Array.isArray(st.tasks)) { block.style.display = "none"; return }
+        renderStatusProjection(frame, block, st)
+        block.style.display = "block"
+      } catch {
+        /* a transient status poll failure keeps the last shown status; it never fails the panel */
+      } finally { statusBusy = false }
+    }
+
     void refresh()
     const timer = setInterval(() => void refresh(), 3000)
-    onCleanup(() => { closed = true; clearInterval(timer) })
+    const statusTimer = setInterval(() => void refreshStatus(), 3000)
+    onCleanup(() => { closed = true; clearInterval(timer); clearInterval(statusTimer) })
   })
   return root
 }

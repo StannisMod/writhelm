@@ -326,6 +326,13 @@ export class NativeDispatchFrontier {
     finally {this.scanning=false;if(this.dirty&&!this.closed)this.wake()}
   }
   private async scan(){
+    // P72 owner dispatch hold: one bounded read stops new assignment reservations/starts while
+    // held. Running assignments are untouched; every scan re-checks so a release takes effect
+    // on the next poll without reconstructing the frontier.
+    try {
+      const holdRaw = await this.custody.read("dispatch-hold", contextJSON({ sessionID: this.sessionID }))
+      if (typeof holdRaw === "string" && parse(holdRaw)?.held === true) return
+    } catch { /* an unavailable hold read never gates the scan (open degradation) */ }
     const signal=this.controller.signal,frame=await this.registry.dispatchContext(this.sessionID,this.planId,signal)
     if(this.closed)return
     await this.admission?.plan(frame.planJSON,signal)
