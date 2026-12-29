@@ -25,7 +25,7 @@ import {PlannerIncident,PlannerIncidentInput} from "./contracts.js"
 import {PlannerIncidents} from "./planner-incidents.js"
 import {exactLink} from "./link.js"
 import {ImportPresentation,ImportInputs} from "./contracts.js"
-import {ClientAdmission} from "./primary-rpc.js"
+import {ClientAdmission,OwnerOrderRpc} from "./primary-rpc.js"
 import {controlPlaneOnlyInstallation} from "./planner-registration-server.js"
 import {PlannerRegistration,rpcFailure,isRpcUnavailable,type RefusalCode} from "./planner-registration.js"
 import {closedObject} from "./native-runtime-client.js"
@@ -822,6 +822,31 @@ export const createPresentationCore = (ports: PresentationPorts): PresentationCo
         await modelStore.updatePreference(current=>({global:current?.global??next.global,tasks:next.taskPreferences}))
       }catch{/* derived task profiles already match the applied choice */}
       if(modelUsed)try{await modelStore.markApplied(result.decisionDigest)}catch{/* owner-order decision is already durable */}
+      return reply()
+    }),
+    /** P71 owner service-launch request: the only window-reachable way to ask the service to
+     * start the already-selected plan. The window pins the exact rendered proposal; this
+     * boundary re-reads the fresh order view with select's discipline (an inaccessible task
+     * never becomes launch-authorized through an old view), requires the recorded owner
+     * decision to already cover that exact proposal, then hands one bounded wake to the
+     * serve-side owner-order RPC — the same native-authenticated service path the TUI uses.
+     * It is a nudge, never authority: the serve re-validates session/binding and its own
+     * launch admission (preparations, dispatch activation, frontier capacity) before any
+     * worker starts, and a refusal changes nothing. No model tool exposes this path. */
+    launch:(i,c)=>safe(async()=>{
+      Schema.decodeUnknownSync(OwnerOrderInputs.launch)(i)
+      await verify(i.session,c.window);requireThat(automatic,"UNCONFIGURED")
+      requireThat(await automatic.ifEnrolled(i.session,c.window),"FORBIDDEN")
+      const view=await orderView(i.session,c),pending=view.pending
+      requireThat(pending&&pending.selection.proposalId===i.proposalId&&pending.proposalDigest===i.proposalDigest,"STALE_VIEW")
+      requireThat(pending.selected===true,"STALE_VIEW")
+      const result=closedObject(await getClient().rpc(OwnerOrderRpc).wake({sessionID:i.session.id},
+        {location:{directory:i.session.directory},signal:AbortSignal.timeout(30000)}),["ok","code"])
+      if(result.ok!==true){
+        const code=result.code==="FORBIDDEN"?"FORBIDDEN":result.code==="INVALID_INPUT"?"INVALID_INPUT":
+          result.code==="STALE_SESSION"||result.code==="STALE_VIEW"||result.code==="EXPIRED_VIEW"?"STALE_VIEW":"UNAVAILABLE"
+        return reply(code)
+      }
       return reply()
     }),
     requested:(i,c)=>safe(async()=>{

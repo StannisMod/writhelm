@@ -119,6 +119,7 @@ test("built owner panel requires explicit exact native selection; same persisted
     while(!panel.querySelector("button")&&Date.now()<deadline)await pause()
     assert.ok(panel.textContent?.includes(record.payload.objective));assert.equal(panel.querySelector("not"),null)
     assert.equal(selects,0,"render/poll never chooses an order")
+    assert.ok(!panel.querySelector("[data-action=launch-order]"),"P71: an un-selected order never offers a launch button")
     panel.querySelector("button")!.click()
     while(!selectedReply&&Date.now()<deadline)await pause()
     assert.equal(selectedReply,true)
@@ -240,5 +241,114 @@ test("built GUI opens an already-selected order panel only on explicit open inte
     await driveRounds(6)
     assert.equal(orderOpens(),1,"after reopen and ack, panel is not repeatedly opened again")
   }finally{dispose();await close()}
+  assert.equal(timers.size,0)
+})
+
+test("P71 already-selected order panel offers service launch; bridge validates CAS and wakes the serve-side order RPC exactly once",async()=>{
+  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const area=await fs.mkdtemp(path.join(base,"owner-launch-ui-")),work=path.join(area,"work"),root=path.join(area,"private")
+  await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
+  const session={key:"sidecar\nses_owner_launch_ui",id:"ses_owner_launch_ui",server:{id:"sidecar"},directory:work,project:{worktree:work}}
+  const owner=credential(id(21),id(22),id(23)),agent=credential(id(21),id(22),id(24))
+  const clientRoot=approvalClientDirectory(root,session.id)
+  await fs.mkdir(path.dirname(clientRoot),{recursive:true,mode:0o700})
+  const files=await LinuxProtectedFiles.open(clientRoot,[work],true)
+  await files.write({formatVersion:1,origin:"http://127.0.0.1:18679",storeId:id(21),projectId:id(22),principalId:id(23),
+    active:{credentialId:owner.credentialId,token:owner.token},agent:{principalId:id(24),credentialId:agent.credentialId,token:agent.token},pending:null})
+  await files.close()
+  await fs.writeFile(path.join(clientRoot,"binding.json"),contextJSON({formatVersion:1,storeId:id(21),projectId:id(22),sessionId:session.id,
+    directory:work,projectRoot:work,controllerId:id(25)}),{mode:0o600})
+  const record={formatVersion:1,family:"task-revisions",key:{projectId:id(22),taskId:id(26),revision:0},
+    payload:{objective:"Launchable task after owner selection",constraints:["Keep the order"],state:"executable"}}
+  const raw=contextJSON(record),plan=contextJSON({formatVersion:1,family:"dispatch-plans",key:{projectId:id(22),id:id(27)},payload:{entries:[]}})
+  const custody=new LinuxNativeCustody(path.join(root,"owner-orders"),[work]);await custody.initialize()
+  const order=new NativeOwnerOrder(custody,{storeId:id(21),projectId:id(22),controllerId:id(25),sessionID:session.id})
+  const proposal=await order.propose({proposalId:id(28),planRefJSON:contextJSON({family:"dispatch-plans",key:{projectId:id(22),id:id(27)},digest:sha(plan)}),
+    tasks:[{taskJSON:contextJSON({family:"task-revisions",key:record.key,digest:sha(raw)}),after:[]}]})
+  // The order is already the owner's confirmed decision before the panel ever renders.
+  await order.select(proposal.proposalId,proposal.proposalDigest,null)
+
+  const {document,window}=parseHTML("<html><body></body></html>")
+  Object.defineProperty(document,"baseURI",{value:new URL("../../dist/gui-experimental.cjs",import.meta.url).href})
+  Object.assign(globalThis,{document,window})
+  const provided=new Map<any,any>(),panels:any[]=[],timers=new Set<()=>void>()
+  const wakeCalls:Array<{input:any,options:any}>=[]=[]
+  let dispose=()=>{},disposePanel=()=>{},close=async()=>{}
+  const fetcher:typeof fetch=async(_url,input)=>{
+    const request=JSON.parse(String(input?.body))
+    if(request.operation!=="read_task_revisions")return new Response('{"formatVersion":2,"kind":"error","code":"FORBIDDEN"}')
+    assert.equal(new Headers(input?.headers).get("Authorization"),"Bearer "+owner.token)
+    return new Response(contextJSON({formatVersion:2,kind:"read",basis:{algorithm:"sha1",hex:"a".repeat(40)},operation:request.operation,data:record}))
+  }
+  const sandbox:any={console,process:{...process,env:{...process.env,WRITHELM_PRIMARY_ROOT:root}},Buffer,URL,TextEncoder,TextDecoder,
+    document,window,AbortController,AbortSignal,fetch:fetcher,performance,setTimeout,clearTimeout,
+    setInterval:(fn:()=>void)=>{timers.add(fn);return fn},clearInterval:(fn:()=>void)=>timers.delete(fn),module:{exports:{}},exports:{}}
+  sandbox.exports=sandbox.module.exports
+  sandbox.require=(name:string)=>name==="@opencode/plugin/gui"?sdk:name==="@opencode/plugin/rpc"?rpc:name==="solid-js"?solid:name==="effect"?effect:name==="electron"?{dialog:{}}:require(name)
+  runInNewContext(readFileSync(new URL("../../dist/gui-experimental.cjs",import.meta.url),"utf8"),sandbox)
+  const definition=sandbox.module.exports.default??sandbox.module.exports
+  const caller={window:1,signal:new AbortController().signal}
+  try{
+    close=await definition.main({app:{platform:"desktop",version:"2.4.2"},options:{},
+      client:{session:{get:async()=>({id:session.id,location:{directory:work}})},project:{list:async()=>[{canonical:work,sandboxes:[]}]},
+        rpc:()=>({
+          // P71: the main boundary hands the launch to the serve-side owner-order RPC over the
+          // app's own serve client. The double records the exact payload and location.
+          wake:async(input:any,options:any)=>{wakeCalls.push({input,options});return{ok:true,code:"OK"}},
+        })},
+      windows:{get:()=>({}),on:()=>{}},storage:{store:()=>({value:{root:""},set(){}})},provide:(token:any,value:any)=>provided.set(token,value)})
+    const bridgeImpl=[...provided.values()].find(p=>typeof p.call==="function")
+    assert.ok(bridgeImpl,"Bridge provided by main")
+    createRoot(d=>{
+      dispose=d
+      definition.setup({app:{platform:"desktop",version:"2.4.2"},id:"writhelm-opencode",sessions:{current:()=>session},
+        storage:{store:()=>({get value(){return undefined},set(){},ready:()=>false})},
+        add:(token:any,item:any)=>{if(token===sdk.Panel)panels.push(item)},
+        main:(token:any)=>new Proxy({},{get:(_t,method)=>async(input:any)=>provided.get(token)[method](input,caller)}),
+        layout:{open:()=>{},close:()=>{},toggle:()=>{}},
+        toast:{show:()=>({dismiss(){}})}})
+    })
+    let panel!:HTMLElement
+    createRoot(d=>{disposePanel=d;panel=panels.find(p=>p.id==="owner-order").render({session,tab:{id:"owner-order"},screen:{}});document.body.append(panel)})
+    const deadline=Date.now()+5000
+    while(!panel.querySelector("[data-action=launch-order]")&&Date.now()<deadline)await pause()
+    // The already-selected state renders exactly one primary action: the service launch.
+    const launch=panel.querySelector("[data-action=launch-order]") as HTMLButtonElement
+    assert.ok(launch,"launch button renders for an already-selected order")
+    assert.equal(launch.textContent,"Запустить реализацию по плану")
+    assert.ok(!panel.querySelector("[data-action=select-order]"),"no choose button competes with launch in the selected state")
+    assert.ok(panel.textContent?.includes("Реализацию начинает сервис"),"idle notice explains the service path")
+    assert.equal(wakeCalls.length,0,"render/poll never launches anything")
+
+    launch.click()
+    while(!wakeCalls.length&&Date.now()<deadline)await pause()
+    assert.equal(wakeCalls.length,1,"one click is exactly one service wake")
+    assert.deepEqual(JSON.parse(JSON.stringify(wakeCalls[0]!.input)),{sessionID:session.id})
+    assert.deepEqual(JSON.parse(JSON.stringify(wakeCalls[0]!.options.location)),{directory:work})
+    while(!(panel.textContent||"").includes("Запуск передан сервису")&&Date.now()<deadline)await pause()
+    assert.ok(panel.textContent?.includes("Запуск передан сервису. Задачи начнутся после его проверок допуска"))
+    assert.ok(!panel.textContent?.includes(proposal.proposalId),"panel never exposes proposal UUIDs")
+    // The recorded owner decision is untouched by the launch.
+    assert.equal((await order.current()).selection.proposalId,proposal.proposalId)
+
+    // CAS discipline: a stale rendered proposal never reaches the serve wake.
+    const sessionInput=runInNewContext("("+JSON.stringify({key:session.key,id:session.id,server:"sidecar",directory:work,projectRoot:work})+")",sandbox)
+    const staleEnvelope=runInNewContext("({v:1,method:'owner-order.launch',payload:{session:null,proposalId:'"+id(29)+"',proposalDigest:'"+"c".repeat(64)+"'}})",sandbox)
+    staleEnvelope.payload.session=sessionInput
+    const stale=await bridgeImpl.call(staleEnvelope,caller)
+    assert.equal(stale.ok,false);assert.equal(stale.code,"STALE_VIEW")
+    assert.equal(wakeCalls.length,1,"a stale launch never wakes the serve")
+    // The same still-selected exact proposal may be nudged again (idempotent re-launch).
+    const againEnvelope=runInNewContext("({v:1,method:'owner-order.launch',payload:{session:null,proposalId:'"+proposal.proposalId+"',proposalDigest:'"+proposal.proposalDigest+"'}})",sandbox)
+    againEnvelope.payload.session=sessionInput
+    const direct=await bridgeImpl.call(againEnvelope,caller)
+    assert.equal(direct.ok,true,"the still-selected exact proposal launches again (idempotent re-nudge)")
+    assert.equal(wakeCalls.length,2)
+    // Closed input shape: extra fields never cross the bridge.
+    const badEnvelope=runInNewContext("({v:1,method:'owner-order.launch',payload:{session:null,proposalId:'"+proposal.proposalId+"',proposalDigest:'"+proposal.proposalDigest+"',extra:1}})",sandbox)
+    badEnvelope.payload.session=sessionInput
+    const bad=await bridgeImpl.call(badEnvelope,caller)
+    assert.equal(bad.ok,false)
+  }finally{disposePanel();dispose();await close()}
   assert.equal(timers.size,0)
 })

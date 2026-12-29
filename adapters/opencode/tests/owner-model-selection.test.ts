@@ -926,7 +926,12 @@ test("ownerOrderPanel renders global + per-task model selectors with capability 
     modelState = makeModelState({ appliedToCurrentSelection: true })
     for (const fn of timers) fn()
     await flush()
-    assert.equal((root.querySelector('[data-action="select-order"]') as HTMLButtonElement).disabled, true)
+    // P71: applied model selection + confirmed order renders the live service-launch button.
+    const launchBtn = root.querySelector('[data-action="launch-order"]') as HTMLButtonElement
+    assert.ok(launchBtn, "applied selection renders the service-launch button")
+    assert.equal(launchBtn.disabled, false)
+    assert.equal(launchBtn.textContent, "Запустить реализацию по плану")
+    assert.ok(root.querySelector('[data-action="select-order"]') === null, "no choose button after applied selection")
   } finally {
     dispose()
     globalThis.setInterval = origSetInterval

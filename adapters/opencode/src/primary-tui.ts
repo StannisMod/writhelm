@@ -150,8 +150,8 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
       }))
       if(!page.selected)options.push({title:"Выбрать показанный порядок запуска",value:"choose",
         description:"Выбор записывается от вашего имени и не отменяет проверки допуска сервиса"})
-      else options.push({title:"Порядок уже выбран владельцем (просмотр)",value:"already-selected",
-        description:"Этот точный порядок запуска уже выбран; повторный выбор не требуется",disabled:true})
+      else options.push({title:"Запустить реализацию по плану",value:"launch",
+        description:"Передаёт запуск уже выбранного порядка сервису; его проверки допуска остаются обязательными"})
       options.push({title:"Закрыть",value:"close",description:"Закрыть без изменения порядка"})
       const choice=await ctx.ui.dialog.select<string>({
         title:"Порядок запуска Writhelm"+(page.selected?" (уже выбран)":""),options,
@@ -162,6 +162,22 @@ export function registerTuiOwnerOrder(ctx:Plugin.Context):()=>Promise<void>{
         if(Number.isInteger(index)&&index>=0&&index<page.lines.length)
           ctx.ui.toast.show({variant:"info",title:"Порядок запуска Writhelm — задача "+(index+1),message:page.lines[index]!.detail})
         continue
+      }
+      // P71 service launch: the already-selected order's start is handed to the serve through
+      // the same owner-order RPC the desktop panel uses — a bounded nudge, never authority:
+      // the serve re-validates the binding and its own launch admission before any worker.
+      if(choice==="launch"){
+        let woken:unknown
+        try{woken=await ctx.client.rpc(OwnerOrderRpc).wake({sessionID},rpcOptions())}
+        catch{woken=undefined}
+        if(closed)return
+        if(woken&&typeof woken==="object"&&(woken as {ok?:unknown}).ok===true)
+          ctx.ui.toast.show({variant:"success",title:"Порядок запуска Writhelm",
+            message:"Запуск передан сервису. Задачи начнутся после его проверок допуска."})
+        else
+          ctx.ui.toast.show({variant:"error",title:"Порядок запуска Writhelm",
+            message:"Сервис не принял запуск. Порядок задач не изменён — попробуйте ещё раз позже."})
+        return
       }
       if(choice!=="choose")continue
       const confirmed=await ctx.ui.dialog.confirm({

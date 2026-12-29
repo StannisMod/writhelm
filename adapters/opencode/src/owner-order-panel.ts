@@ -81,6 +81,18 @@ function humanSelectError(code: string): string {
   return "Сервис временно не подтвердил выбор. Порядок задач не изменён — повторите попытку позже."
 }
 
+/** P71 launch refusals: the recorded order is never changed by a refused launch, and the
+ * texts never expose machine codes, UUIDs or digests. */
+function launchFailureText(result: { code: string }): string {
+  if (result.code === "STALE_VIEW" || result.code === "EXPIRED_VIEW")
+    return "Предложение порядка запуска изменилось. Показ обновится — проверьте актуальный порядок и запустите его снова."
+  if (result.code === "FORBIDDEN" || result.code === "UNAUTHENTICATED")
+    return "Нет доступа к запуску из этого чата. Проверьте, что открыт чат планировщика."
+  if (result.code === "UNCONFIGURED")
+    return "Сервис Writhelm не настроен в этой установке — запуск недоступен."
+  return "Сервис сейчас занят или не принял запуск. Порядок задач не изменён — нажмите кнопку ещё раз позже."
+}
+
 type PanelModelChoice = { providerID: string; id: string; variant: string | null }
 type PanelModelOption = { choice: PanelModelChoice; label: string; vision: boolean; tools: boolean; contextTokens: number }
 type PanelTaskModelState = {
@@ -489,23 +501,24 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
         graphWrap.appendChild(svg)
         body.appendChild(graphWrap)
 
-        // Choose button: the first and primary action directly under the graph.
+        // Choose button: the first and primary action directly under the graph. When the order
+        // is already the owner's confirmed decision (and no model changes are pending), the
+        // primary action becomes the P71 service-launch button instead — a dead disabled
+        // "already selected" marker helps nobody when the owner's real question is "start it".
         const modelsDirty = Boolean(view.selected && modelState && modelState.appliedToCurrentSelection === false)
         const alreadySelected = Boolean(view.selected) && !modelsDirty
-        const idleButtonLabel = alreadySelected ? "Порядок уже выбран" : modelsDirty ? "Применить модели и порядок" : "Выбрать этот порядок запуска"
+        const idleButtonLabel = modelsDirty ? "Применить модели и порядок" : "Выбрать этот порядок запуска"
         const choose = document.createElement("button")
         choose.type = "button"
         choose.setAttribute("data-action", "select-order")
         choose.textContent = idleButtonLabel
-        choose.disabled = alreadySelected
         choose.style.cssText = "display:block;max-width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere;margin:10px 0 6px;padding:9px 18px;border-radius:8px;border:1px solid #6ea8fe88;font:inherit;font-weight:650;cursor:pointer;background:rgba(110,168,254,.16);color:inherit"
-        choose.style.opacity = alreadySelected ? "0.6" : "1"
-        if (alreadySelected) choose.style.cursor = "default"
         const actionStatus = document.createElement("p")
         actionStatus.setAttribute("data-order-action-status", "true")
         actionStatus.setAttribute("aria-live", "polite")
         actionStatus.style.cssText = "margin:0 0 16px;font-size:13px;font-weight:600;line-height:1.4;color:inherit;overflow-wrap:anywhere"
-        const idleNotice = actionNotice || (alreadySelected ? "Выбор уже записан. Дополнительных действий на этой панели нет — её можно закрыть."
+        const idleNotice = actionNotice || (alreadySelected
+          ? "Порядок уже выбран владельцем. Реализацию начинает сервис — кнопка ниже передаёт ему запуск; его проверки допуска остаются обязательными."
           : modelsDirty ? "Модели на панели изменены — нажмите кнопку выше, чтобы применить их к выбранному порядку запуска." : "")
         actionStatus.textContent = idleNotice
         actionStatus.style.display = idleNotice ? "block" : "none"
@@ -547,7 +560,7 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
             } else {
               showNotice(selectFailureText(answer))
               choose.disabled = false
-              choose.textContent = idleButtonLabel === "Порядок уже выбран" ? "Выбрать этот порядок запуска" : idleButtonLabel
+              choose.textContent = idleButtonLabel
               choose.style.opacity = "1"
               choose.style.cursor = "pointer"
               status.textContent = actionNotice
@@ -559,7 +572,7 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
             if (closed) return
             showNotice("Не удалось подтвердить выбор. Проверьте состояние порядка и при необходимости нажмите кнопку ещё раз.")
             choose.disabled = false
-            choose.textContent = idleButtonLabel === "Порядок уже выбран" ? "Выбрать этот порядок запуска" : idleButtonLabel
+            choose.textContent = idleButtonLabel
             choose.style.opacity = "1"
             choose.style.cursor = "pointer"
             status.textContent = actionNotice
@@ -569,7 +582,55 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
             if (timeoutId !== undefined) clearTimeout(timeoutId)
           }
         }
-        body.appendChild(choose)
+        if (!alreadySelected) body.appendChild(choose)
+        // P71 launch button: rendered only when this exact order is already the owner's
+        // confirmed decision. The click pins the rendered proposal id/digest; the main
+        // boundary re-reads the fresh view, and the serve-side wake re-validates everything
+        // before any worker starts. Re-pressing is a harmless re-nudge of the same service
+        // loop, and a refusal never changes the recorded order.
+        if (alreadySelected) {
+          const launch = document.createElement("button")
+          launch.type = "button"
+          launch.setAttribute("data-action", "launch-order")
+          launch.textContent = "Запустить реализацию по плану"
+          launch.style.cssText = "display:block;max-width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere;margin:10px 0 6px;padding:9px 18px;border-radius:8px;border:1px solid #6ebe8288;font:inherit;font-weight:650;cursor:pointer;background:rgba(110,190,130,.16);color:inherit"
+          launch.onclick = async () => {
+            if (launch.disabled || closed) return
+            // Never launch from a button of a superseded chat or a superseded frame — the same
+            // live-frame guard the choose button uses.
+            if (untrack(currentSessionKey) !== bound.key || activeFrame !== myFrame) return
+            launch.disabled = true
+            launch.textContent = "Передаём запуск сервису…"
+            launch.style.opacity = "0.65"
+            launch.style.cursor = "progress"
+            showNotice("Передаём запуск сервису…")
+            let timeoutId: ReturnType<typeof setTimeout> | undefined
+            try {
+              const answer = await Promise.race([
+                bridge.launch({ session: bound, proposalId: myFrame.proposalId, proposalDigest: myFrame.proposalDigest }),
+                new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error("launch-wait-timeout")), 15000) }),
+              ])
+              if (closed) return
+              if (answer.ok) {
+                showNotice("Запуск передан сервису. Задачи начнутся после его проверок допуска; если сервис был занят, можно нажать кнопку ещё раз.")
+              } else {
+                showNotice(launchFailureText(answer))
+              }
+            } catch {
+              if (closed) return
+              showNotice("Не удалось передать запуск сервису. Порядок задач не изменён — проверьте соединение и повторите попытку.")
+            } finally {
+              if (timeoutId !== undefined) clearTimeout(timeoutId)
+              if (!closed) {
+                launch.disabled = false
+                launch.textContent = "Запустить реализацию по плану"
+                launch.style.opacity = "1"
+                launch.style.cursor = "pointer"
+              }
+            }
+          }
+          body.appendChild(launch)
+        }
         body.appendChild(actionStatus)
 
         const runSelectModel = async (

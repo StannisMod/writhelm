@@ -106,7 +106,12 @@ test("ownerOrderPanel on real stand proposal: human flowchart, no evreg/UUID/hex
     dispose()
     createRoot(d => { dispose = d; root = ownerOrderPanel(() => session, bridge); document.body.append(root) })
     await tick()
-    assert.equal((root.querySelector('[data-action="select-order"]') as HTMLButtonElement).disabled, true)
+    // P71: the selected state offers the service launch instead of a dead choose button.
+    const launchBtn = root.querySelector('[data-action="launch-order"]') as HTMLButtonElement
+    assert.ok(launchBtn, "selected state renders the service-launch button")
+    assert.equal(launchBtn.disabled, false)
+    assert.equal(launchBtn.textContent, "Запустить реализацию по плану")
+    assert.ok(root.querySelector('[data-action="select-order"]') === null, "no choose button in the selected state")
     assert.ok(root.textContent!.includes("Этот порядок запуска уже выбран вами."))
     assert.equal(selects, 1, "rendering selected state never selects")
   } finally { dispose() }
@@ -255,17 +260,20 @@ test("ownerOrderPanel choose button stays live across reactive session-reference
     releaseSelect!(reply())
     selectDeferred = false
     await tick()
-    const selectedBtn = root.querySelector('[data-action="select-order"]') as HTMLButtonElement
-    assert.equal(selectedBtn.disabled, true, "selected frame disables choose")
+    // P71: the selected frame swaps the choose button for the live service-launch button.
+    const selectedBtn = root.querySelector('[data-action="launch-order"]') as HTMLButtonElement
+    assert.ok(selectedBtn, "selected frame renders the service-launch button")
+    assert.equal(selectedBtn.disabled, false, "launch button is live in the selected frame")
+    assert.ok(root.querySelector('[data-action="select-order"]') === null, "choose button is gone once selected")
     assert.ok(root.textContent!.includes("Этот порядок запуска уже выбран вами."))
     const doneStatus = root.querySelector('[data-order-action-status]') as HTMLElement
     assert.notEqual(doneStatus.style.display, "none")
     assert.ok(doneStatus.textContent!.includes("Порядок выбран."), "confirmation visible in action status after render")
-    // Clicking old detached button reference must not fire another select.
+    // Clicking old detached button reference must not fire another select; the launch button
+    // is a different bridge action and can never submit a selection.
     btn1.click()
-    selectedBtn.click()
     await tick()
-    assert.equal(selectCalls, 1, "no duplicate selection from stale/detached or disabled buttons")
+    assert.equal(selectCalls, 1, "no duplicate selection from stale/detached buttons")
 
     // Switch to a different chat (session.key changes): old chat button must never select into the new chat.
     const selectsBeforeSwitch = selectCalls

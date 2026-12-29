@@ -669,11 +669,12 @@ test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.con
   const pendingView = { ok: true, code: "OK", pageJSON }
   const emptyView = { ok: true, code: "OK", pageJSON: "" }
   try {
-    const dialogCalls: Array<{ title: string; options: Array<{ title: string; value: string; description?: string }> }> = []
+    const dialogCalls: Array<{ title: string; options: Array<{ title: string; value: string; description?: string; disabled?: boolean }> }> = []
     const confirmCalls: Array<{ title: string; message: string }> = []
     const scriptedChoices: Array<string | undefined> = []
     const scriptedConfirms: Array<boolean | undefined> = []
     const scriptedViews: Array<typeof pendingView | { ok: boolean; code: string; pageJSON: string }> = []
+    const scriptedWake: Array<{ ok: boolean; code: string }> = []
     const rpcCalls: Array<{ method: string; input: unknown; options: unknown }> = []
     const toasts: Array<{ variant?: string; title?: string; message: string }> = []
     let slotDisposed = 0
@@ -692,6 +693,10 @@ test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.con
           select: async (input: unknown, options: unknown) => {
             rpcCalls.push({ method: "select", input, options })
             return { ok: true, code: "OK" }
+          },
+          wake: async (input: unknown, options: unknown) => {
+            rpcCalls.push({ method: "wake", input, options })
+            return scriptedWake.length ? scriptedWake.shift() : { ok: true, code: "OK" }
           },
         }),
       },
@@ -780,6 +785,39 @@ test("registerTuiOwnerOrder opens only on owner command, confirms via dialog.con
       }
       for (const call of confirmCalls)
         assert.ok(!call.message.includes(proposalId), "confirm message never exposes proposalId")
+
+      // 5. P71 service launch: an already-selected order offers «Запустить реализацию по плану»
+      // (no dead disabled marker), one wake RPC with exact payload/location, success toast that
+      // names neither codes nor UUIDs, and no confirmation dialog (launch is a service nudge,
+      // not an owner decision — the serve's admission still gates every worker).
+      const selectedView = { ok: true, code: "OK", pageJSON: JSON.stringify(JSON.parse(pageJSON), (k, v) => k === "selected" ? true : v) }
+      scriptedViews.push(selectedView)
+      scriptedChoices.push("launch")
+      const dialogsBeforeLaunch = dialogCalls.length, confirmsBeforeLaunch = confirmCalls.length
+      await cmd.run()
+      const wakeCalls = rpcCalls.filter(r => r.method === "wake")
+      assert.equal(wakeCalls.length, 1)
+      assert.deepEqual(wakeCalls[0]!.input, { sessionID })
+      assert.deepEqual((wakeCalls[0]!.options as { location?: { directory?: string } }).location, { directory })
+      assert.ok((wakeCalls[0]!.options as { signal?: unknown }).signal instanceof AbortSignal)
+      assert.equal(confirmCalls.length, confirmsBeforeLaunch, "launch never opens a decision confirmation")
+      assert.equal(dialogCalls.length, dialogsBeforeLaunch + 1)
+      assert.ok(dialogCalls[dialogCalls.length - 1]!.options.some(o => o.value === "launch" && o.title === "Запустить реализацию по плану"),
+        "selected order offers the service-launch option")
+      assert.ok(!dialogCalls[dialogCalls.length - 1]!.options.some(o => o.disabled === true),
+        "no dead disabled marker remains for an already-selected order")
+      assert.ok(toasts.some(t => t.variant === "success" && t.message === "Запуск передан сервису. Задачи начнутся после его проверок допуска."))
+      assert.ok(!toasts.some(t => t.message.includes("STALE") || t.message.includes(proposalId)),
+        "launch toasts never expose machine codes or proposal UUIDs")
+
+      // 6. Refused wake answers honestly and changes nothing: error toast, still exactly one wake.
+      scriptedViews.push(selectedView)
+      scriptedChoices.push("launch")
+      scriptedWake.push({ ok: false, code: "UNAVAILABLE" })
+      await cmd.run()
+      assert.equal(rpcCalls.filter(r => r.method === "wake").length, 2)
+      assert.equal(rpcCalls.filter(r => r.method === "select").length, 1, "a refused launch never selects anything")
+      assert.ok(toasts.some(t => t.variant === "error" && t.message === "Сервис не принял запуск. Порядок задач не изменён — попробуйте ещё раз позже."))
     } finally { await close() }
     assert.equal(slotDisposed, 1)
     await close()

@@ -114,12 +114,18 @@ export const OwnerOrderInputs={
     scope:Schema.Literals(["global","task"]),taskId:Schema.optional(uuid),
     model:Schema.NullOr(OwnerModelChoice),requireVision:Schema.optional(Schema.Boolean),
   })),
+  /** P71 service launch: the window asks the service to start the plan it rendered. The window
+   * pins only the exact proposal id/digest of that render — never a worker, credential or
+   * admission claim; the main boundary re-reads the fresh view and requires the owner decision
+   * to already cover this exact proposal before any wake crosses to the serve. */
+  launch:closed(Schema.Struct({session:Session,proposalId:uuid,proposalDigest:digest})),
 }
 export const OwnerOrderOpenShown=closed(Schema.Struct({session:Session,token:uuid}))
 export const OwnerOrderPresentation=defineIpc({id:"writhelm-opencode.owner-order",methods:{
   view:{input:OwnerOrderInputs.view,output:Reply},
   select:{input:OwnerOrderInputs.select,output:Reply},
   selectModel:{input:OwnerOrderInputs.selectModel,output:Reply},
+  launch:{input:OwnerOrderInputs.launch,output:Reply},
   requested:{input:OwnerOrderInputs.view,output:Reply},
   shown:{input:OwnerOrderOpenShown,output:Reply},
 }})
@@ -203,6 +209,7 @@ export const BridgeMethods:Readonly<Record<string,BridgeInputCodec>>={
   "review-drafts.load":DraftInputs.load,"review-drafts.save":DraftInputs.save,
   "owner-order.view":OwnerOrderInputs.view,"owner-order.select":OwnerOrderInputs.select,
   "owner-order.selectModel":OwnerOrderInputs.selectModel,
+  "owner-order.launch":OwnerOrderInputs.launch,
   "owner-order.requested":OwnerOrderInputs.view,"owner-order.shown":OwnerOrderOpenShown,
   "planner-registration.register":PlannerRegistrationInput,
   "planner-registration.availability":PlannerRegistrationAvailability,

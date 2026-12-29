@@ -856,6 +856,19 @@ test("OwnerOrderRpc view/select/wake verify digests, agent key and CAS without m
       assert.ok(fake.counters.wake >= 1)
       assert.ok(![...double.tools.keys()].some(n => n.includes("owner_order")))
       assert.equal(double.sessionUpdates.count, 0, "OwnerOrderRpc never mutates session.permission or session.update")
+
+      // P71 wake: the owner service-launch nudge. Exact-session and closed-shape only, a best-
+      // effort loop nudge (never a worker start or admission bypass), and no session mutation.
+      const woken = asReply(await rpc.handlers.wake!({ sessionID: fixture.sessionId }))
+      assert.deepEqual(woken, { ok: true, code: "OK" })
+      assert.ok(fake.counters.wake >= 2, "wake nudges the controller's order loop")
+      assert.deepEqual(asReply(await rpc.handlers.wake!({ sessionID: "not-a-session" })),
+        { ok: false, code: "INVALID_INPUT" })
+      assert.deepEqual(asReply(await rpc.handlers.wake!({ sessionID: fixture.sessionId, extra: 1 })),
+        { ok: false, code: "INVALID_INPUT" })
+      assert.equal(double.sessionUpdates.count, 0, "wake never mutates session.permission or session.update")
+      assert.ok(![...double.tools.keys()].some(n => n.includes("wake")),
+        "no model tool exposes the service wake path (launch-order proposal stays the only order tool)")
     } finally { await runtime.dispose() }
   } finally { server.close() }
 })
