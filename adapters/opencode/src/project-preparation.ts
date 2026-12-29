@@ -10,7 +10,7 @@ import {knowledgeIntentIdentity} from "./knowledge-preparation.js"
 import type {BoundWorkChannel} from "./connected-tools.js"
 import {provisionHarnessExecutionDeployment} from "./primary-bootstrap.js"
 import {workOperationSchema} from "./model-work.js"
-import {validateModelContract} from "./model-contracts.js"
+import {validateModelContract,ModelSurfaceFault} from "./model-contracts.js"
 import {verificationInputProperties,materializeVerification,verificationProfileConstraint} from "./contract-verification.js"
 import {sendContext} from "./native-context-protocol.js"
 
@@ -372,7 +372,14 @@ export class ProjectPreparation {
     await this.custody.initialize()
     if(work.scope!=="controller"||work.projectID!==this.scope.projectId||!Array.isArray(taskIntents)||!taskIntents.length||
       taskIntents.length>128||new Set(taskIntents).size!==taskIntents.length||!Array.isArray(checks)||!checks.length||
-      checks.length>128||new Set(checks.map(c=>c.id)).size!==checks.length)nativeUnavailable()
+      checks.length>128)nativeUnavailable()
+    // The tool schema cannot express uniqueness of a nested field, so duplicate check ids are
+    // model-reachable input semantics (typed, recoverable), not an environment fault. Every other
+    // shape above is schema-enforced defense in depth and stays opaque.
+    if(new Set(checks.map(c=>c.id)).size!==checks.length){
+      const ids=checks.map(c=>c.id),duplicated=ids.find((id,_,all)=>all.indexOf(id)!==all.lastIndexOf(id))!
+      throw new ModelSurfaceFault("DISPATCH_CHECK_DUPLICATE",`checks contain duplicate id '${duplicated}'; each check id may appear once`)
+    }
     const entries=[]
     for(const taskIntent of taskIntents){
       const raw=await this.custody.read("prepared-task",this.key(taskIntent))
@@ -386,10 +393,16 @@ export class ProjectPreparation {
         resources:[{projectId:this.scope.projectId,resourceId:this.id(intent,"workspace:"+taskIntent)}],
         preparationId:this.id(intent,"prepare:"+taskIntent),startId:this.id(intent,"start:"+taskIntent),futureDependencies})
     }
-    const candidateChecks=checks.map(check=>{
+    const candidateChecks=checks.map((check,index)=>{
       closedObject(check,["id","safeRepeat","after"])
-      if(!allowedChecks.includes(check.id)||typeof check.safeRepeat!=="boolean"||!Array.isArray(check.after)||
-        new Set(check.after).size!==check.after.length||check.after.some((id:string)=>id===check.id||!checks.some(c=>c.id===id)))nativeUnavailable()
+      if(typeof check.safeRepeat!=="boolean"||!Array.isArray(check.after)||
+        new Set(check.after).size!==check.after.length)nativeUnavailable()
+      if(!allowedChecks.includes(check.id))
+        throw new ModelSurfaceFault("DISPATCH_CHECK_UNKNOWN",`checks[${index}].id '${check.id}' is not an allowed check; allowed: ${allowedChecks.join(", ")}`)
+      if(check.after.some((id:string)=>id===check.id||!checks.some(c=>c.id===id))){
+        const reference=check.after.find((id:string)=>id===check.id||!checks.some(c=>c.id===id))!
+        throw new ModelSurfaceFault("DISPATCH_CHECK_DEPENDENCY",`checks[${index}].after references '${reference}', which is not another check id in this plan; 'after' orders checks only (use [] for a single check); task ordering belongs to the task graph and launch-order edges`)
+      }
       return {checkId:check.id,command:["project-check-v1",check.id],safeRepeat:check.safeRepeat,dependencies:check.after}
     })
     const planId=this.id(intent,"dispatch-plan"),payload={formatVersion:3,projectId:this.scope.projectId,planId,

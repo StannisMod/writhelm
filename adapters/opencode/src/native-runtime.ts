@@ -8,6 +8,7 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { createNativeCredentialRegistry } from "./native-host-identity.js"
 import { LinuxWorkRequestCustody, registerConnectedWorkTools, type BoundWorkChannel } from "./connected-tools.js"
 import { ModelReads } from "./model-read.js"
+import { ModelSurfaceFault } from "./model-contracts.js"
 import { NativeOwnerOrder, OwnerOrderHold, type OwnerOrderScope } from "./native-owner-order.js"
 import { OrderOpenDelivery, openOrderPanelByTarget, readLaunchOrderSummary } from "./order-open-delivery.js"
 import { NativeLaunchAdmission } from "./native-launch-admission.js"
@@ -429,7 +430,7 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
           return {content:contextJSON(result)}
         },options:{codemode:false}})
       editor.add({name:"writhelm_prepare_dispatch",
-        description:"Record this chat's exact prepared-task graph and bounded candidate-check plan. Generates original preparation/start/resource identities; no worker, reservation, owner choice or model call. safeRepeat is an explicit planner assessment, not inferred from a test name. Then show the graph and request native launch-order selection.",
+        description:"Record this chat's exact prepared-task graph and bounded candidate-check plan. Generates original preparation/start/resource identities; no worker, reservation, owner choice or model call. safeRepeat is an explicit planner assessment, not inferred from a test name. checks[].after orders checks only: each entry must be another check id from the same checks list (a single check uses after:[]); task ordering is expressed by the task graph and launch-order edges. Then show the graph and request native launch-order selection.",
         input:{type:"object",additionalProperties:false,required:["intentId","taskIntentIds","checks"],properties:{
           intentId:{type:"string",minLength:1,maxLength:128},
           taskIntentIds:{type:"array",minItems:1,maxItems:128,uniqueItems:true,items:{type:"string",minLength:1,maxLength:128}},
@@ -448,7 +449,7 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
           return {content:contextJSON({...result,verificationConfigured:value.checks.every((check:any)=>c.projectCheckProfile?.checks.some(p=>p.id===check.id))})}
         },options:{codemode:false}})
       editor.add({name:"writhelm_request_launch_order",
-        description:"Propose the exact dispatch plan/task graph for native owner selection; this cannot authorize launch. Empty edges preserve ready-task parallelism; explicit after edges wait for predecessor launch, not result acceptance. With openOnly=true (planId/edges not needed) opens this chat's existing launch-order panel without creating a new proposal and reports whether the owner already selected it.",
+        description:"Propose the exact dispatch plan/task graph for native owner selection; this cannot authorize launch. Empty edges preserve ready-task parallelism; explicit after edges wait for predecessor launch, not result acceptance. With openOnly=true (planId/edges not needed) opens this chat's existing launch-order panel without creating a new proposal and reports whether the owner already selected it. Supply the recorded plan's planId together with edges, or openOnly:true; an empty input is not a valid call.",
         input:{type:"object",additionalProperties:false,required:[],properties:{
           planId:{type:"string",maxLength:36},openOnly:{type:"boolean"},edges:{type:"array",maxItems:128,items:{
             type:"object",additionalProperties:false,required:["taskId","after"],properties:{
@@ -474,10 +475,12 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
                 ?"The owner has ALREADY selected this launch order. Do NOT ask the owner to choose again and do NOT claim the choice is missing. The panel only displays the recorded choice. Inspect writhelm_recovery_status dispatchFrontiers for actual execution holds."
                 :"Owner selection is still pending in the native panel. Await the owner's choice; never submit it yourself.")}
           }
-          if(typeof value.planId!=="string"||!uuidPattern.test(value.planId)||!Array.isArray(value.edges))nativeUnavailable()
+          if(typeof value.planId!=="string"||!uuidPattern.test(value.planId)||!Array.isArray(value.edges))
+            throw new ModelSurfaceFault("LAUNCH_ORDER_INPUT","supply planId (the uuid returned by writhelm_prepare_dispatch) together with edges, or openOnly:true to reopen this chat's existing launch-order panel; an empty call is not valid")
           const planId=value.planId,edges=value.edges
-          for(const edge of edges){closedObject(edge,["taskId","after"])
-            if(!uuidPattern.test(edge.taskId)||!Array.isArray(edge.after)||edge.after.some((id:unknown)=>typeof id!=="string"||!uuidPattern.test(id)))nativeUnavailable()}
+          for(const [index,edge] of edges.entries()){closedObject(edge,["taskId","after"])
+            if(!uuidPattern.test(edge.taskId)||!Array.isArray(edge.after)||edge.after.some((id:unknown)=>typeof id!=="string"||!uuidPattern.test(id)))
+              throw new ModelSurfaceFault("LAUNCH_ORDER_EDGE",`edges[${index}] needs a prepared task uuid as taskId and task uuids as after entries`)}
           const call=createHash("sha256").update(contextJSON([controllerSessionID,actual.messageID,actual.id])).digest("hex").slice(0,32)
           const proposalId=`${call.slice(0,8)}-${call.slice(8,12)}-${call.slice(12,16)}-${call.slice(16,20)}-${call.slice(20)}`
           const proposal=await launchAdmission.propose(planId,edges,proposalId)

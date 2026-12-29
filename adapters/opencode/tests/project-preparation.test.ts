@@ -482,6 +482,43 @@ function cycleProfile(ids:readonly string[]):ProjectCheckProfile{
 const makeCycleActual=(sessionID:string)=>({sessionID,messageID:"msg_cycle_1",id:"call_cycle_1",
   signal:new AbortController().signal}) as unknown as ToolContext
 
+test("plan types model-reachable check-input faults precisely and keeps environment refusals opaque",async()=>{
+  const {s,custody}=await fixture(),signal=new AbortController().signal
+  // Exact live stand bytes shape (2026-12-29, chat ses_d3e3fb…): the controller had prepared
+  // evreg-task-impl-1 and proposed checks [{id:"node-test",safeRepeat:true,after:["evreg-task-impl-1"]}].
+  const task={projectId:s.projectId,revision:0,taskId:randomUUID()}
+  const record=contextJSON({result:{task,
+    manifest:{identity:{family:"input-manifests",key:{projectId:s.projectId,id:randomUUID()},digest:"1".repeat(64)}},
+    profile:{key:{projectId:s.projectId,id:randomUUID()}}},dependencies:[]})
+  await custody.retain("prepared-task",contextJSON([s.storeId,s.projectId,s.controllerId,s.sessionID,"evreg-task-impl-1"]),record)
+  const prep=new ProjectPreparation(s,custody,null as any,null as any)
+  const allowed=["node-test","python-unittest","npm-test","npm-build"]
+  const planId=preparationIdentity(s,"evreg-dispatch-1","dispatch-plan")
+  const sent:string[]=[]
+  const work={scope:"controller" as const,projectID:s.projectId,send:async(route:string,raw:string)=>{
+    sent.push(raw)
+    return contextJSON({kind:"settled",outcome:{kind:"success",result:{key:{projectId:s.projectId,id:planId},digest:"a".repeat(64)}}})
+  }}
+  const intents=["evreg-task-impl-1"] as readonly string[]
+  const liveCheck={id:"node-test",safeRepeat:true,after:["evreg-task-impl-1"]}
+  await assert.rejects(()=>prep.plan("evreg-dispatch-1",intents,[liveCheck],allowed,work,signal),
+    /INVALID_MODEL_INPUT DISPATCH_CHECK_DEPENDENCY: checks\[0\].after references 'evreg-task-impl-1', which is not another check id/)
+  await assert.rejects(()=>prep.plan("evreg-dispatch-1",intents,[{id:"node-test",safeRepeat:true,after:["node-test"]}],allowed,work,signal),
+    /DISPATCH_CHECK_DEPENDENCY: checks\[0\].after references 'node-test'/)
+  await assert.rejects(()=>prep.plan("evreg-dispatch-1",intents,[{id:"bogus-check",safeRepeat:true,after:[]}],allowed,work,signal),
+    /INVALID_MODEL_INPUT DISPATCH_CHECK_UNKNOWN: checks\[0\].id 'bogus-check' is not an allowed check; allowed: node-test/)
+  await assert.rejects(()=>prep.plan("evreg-dispatch-1",intents,[{id:"node-test",safeRepeat:true,after:[]},{id:"node-test",safeRepeat:false,after:[]}],allowed,work,signal),
+    /INVALID_MODEL_INPUT DISPATCH_CHECK_DUPLICATE: checks contain duplicate id 'node-test'/)
+  // Binding/environment faults at the same boundary stay opaque refusals.
+  await assert.rejects(()=>prep.plan("evreg-dispatch-1",intents,[{id:"node-test",safeRepeat:true,after:[]}],allowed,
+    {...work,scope:"assignment"},signal),/native runtime unavailable or forbidden/)
+  // The corrected input passes validation and reaches the canonical command stage.
+  const result=await prep.plan("evreg-dispatch-1",intents,[{id:"node-test",safeRepeat:true,after:[]}],allowed,work,signal)
+  assert.equal(result.kind,"dispatch-prepared")
+  assert.equal(JSON.parse(sent[0]).operation,"record_dispatch_plan")
+  assert.equal(sent.length,1)
+})
+
 function cycleFixture(){
   const bindingSessionID="ses_cycle_binding_controller"
   const workChannel=fakeCycleChannel("controller")
@@ -753,9 +790,14 @@ test("cycle request_launch_order openOnly reopens existing order without new pro
   assert.equal(empty.openRequested,false)
   assert.equal(empty.reason,"NO_LAUNCH_ORDER_PROPOSAL")
 
-  // Invalid inputs still refuse before propose.
-  await assert.rejects(()=>f.call("writhelm_request_launch_order",{openOnly:"yes"},f.actual))
-  await assert.rejects(()=>f.call("writhelm_request_launch_order",{planId:"bad",edges:[]},f.actual))
+  // Invalid inputs still refuse before propose, with typed recoverable model-input faults
+  // (measured against the 2026-12-29 live stall: {} and non-uuid planId were reported as an
+  // opaque environment refusal and the model retried identically four times).
+  await assert.rejects(()=>f.call("writhelm_request_launch_order",{openOnly:"yes"},f.actual),/native runtime unavailable or forbidden/)
+  await assert.rejects(()=>f.call("writhelm_request_launch_order",{},f.actual),/INVALID_MODEL_INPUT LAUNCH_ORDER_INPUT: supply planId/)
+  await assert.rejects(()=>f.call("writhelm_request_launch_order",{planId:"bad",edges:[]},f.actual),/INVALID_MODEL_INPUT LAUNCH_ORDER_INPUT: supply planId/)
+  await assert.rejects(()=>f.call("writhelm_request_launch_order",{planId:randomUUID(),edges:[{taskId:"bad",after:[]}]},f.actual),
+    /INVALID_MODEL_INPUT LAUNCH_ORDER_EDGE: edges\[0\] needs a prepared task uuid/)
   assert.equal(f.calls.propose.length,0)
 })
 
