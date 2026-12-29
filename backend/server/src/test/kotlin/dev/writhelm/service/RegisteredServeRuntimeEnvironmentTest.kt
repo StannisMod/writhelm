@@ -128,7 +128,15 @@ class RegisteredServeRuntimeEnvironmentTest {
             assertEquals(fresh.url,selected.url,"The newest record naming the session wins")
             assertEquals(fresh.file,selected.file)
             // A relaunching desktop that re-registers on a rotated origin makes that origin newest.
-            Files.setLastModifiedTime(stale.file,FileTime.fromMillis(System.currentTimeMillis()))
+            // The touch must land strictly above the fresh record's write time: on fast storage
+            // (tmpfs) the fresh write and this touch routinely share a millisecond, and a
+            // ms-truncated currentTimeMillis is then <= the fresh ns-precision mtime, making the
+            // "newest" selection legitimately keep the fresh record. Bump past the fresh time
+            // instead of relying on scheduler timing; the recency assertion itself is unchanged.
+            val freshTime=Files.getLastModifiedTime(fresh.file)
+            var touch=FileTime.fromMillis(System.currentTimeMillis())
+            while(touch.compareTo(freshTime)<=0)touch=FileTime.fromMillis(touch.toMillis()+1)
+            Files.setLastModifiedTime(stale.file,touch)
             assertEquals(stale.url,assertNotNull(registeredServeForSession(custody,"ses_serve_one")).url)
             assertNull(registeredServeForSession(custody,"ses_unknown_one"),
                 "No record naming the session means the paired admission path owns the controller")
