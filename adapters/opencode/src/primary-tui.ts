@@ -424,6 +424,7 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
   // retained server-side by exact future chat ID; views never share a project-wide pending slot.
   let action:ReturnType<typeof ctx.storage.memory<{pending:null|Intent}>>|undefined
   let closed=false,held=false,pending:Promise<void>|undefined,lastStage="location"
+  let serveFlight:Promise<{url:string;password:string}>|undefined
   // OpenCode 2.4.2 can serve the first location-scoped request before the location's server
   // plugin registered its registration RPC (2.2.5 served it synchronously). Retry the identical
   // call — same chat ID, no second native effect — until the settled host registers it or the
@@ -441,13 +442,25 @@ export function registerAutomaticClientUI(ctx:Plugin.Context,hold:(stage:string)
   /** This TUI's own serve, from the local service registration the serve wrote (the XDG state
    * home service.json the CLI manages). The SDK's discovery probes the serve before returning it,
    * so a dead, foreign or unregistered serve is never named; a serve without Basic credentials
-   * cannot be named to the service either — registration holds rather than guessing. */
+   * cannot be named to the service either — registration holds rather than guessing.
+   * Single-flight (H1-OWN-SERVE-DISCOVERY-SINGLE-FLIGHT-001): the restored-route registration
+   * and an explicit New session can reach here within microseconds; two concurrent probes of
+   * the same serve raced — measured 4.5% of executions the first-issued probe completed second
+   * (.private/flake-root-cause-2026-12-30). Concurrent callers join the one in-flight
+   * discovery; once it settles the slot is cleared, so every later registration probes fresh
+   * serve state (no endpoint is cached across registrations) and failures leave no slot. */
   const ownServe=async()=>{
     lastStage="serve-credentials"
-    const endpoint=await Service.discover({version:ctx.app.version})
-    if(!endpoint||endpoint.auth?.type!=="basic"||typeof endpoint.auth.password!=="string"||
-      endpoint.auth.password.length===0)throw Error("Writhelm own serve credentials are unavailable")
-    return {url:endpoint.url,password:endpoint.auth.password}
+    if(serveFlight!==undefined)return serveFlight
+    const discovery=(async()=>{
+      const endpoint=await Service.discover({version:ctx.app.version})
+      if(!endpoint||endpoint.auth?.type!=="basic"||typeof endpoint.auth.password!=="string"||
+        endpoint.auth.password.length===0)throw Error("Writhelm own serve credentials are unavailable")
+      return {url:endpoint.url,password:endpoint.auth.password}
+    })()
+    serveFlight=discovery
+    discovery.then(()=>{},()=>{}).then(()=>{if(serveFlight===discovery)serveFlight=undefined})
+    return discovery
   }
   const register=async(sessionID:string,location:{directory:string})=>{
     const serve=await ownServe()
