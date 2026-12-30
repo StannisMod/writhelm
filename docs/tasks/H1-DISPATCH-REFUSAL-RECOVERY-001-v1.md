@@ -196,10 +196,14 @@ All numbers below are measured outcomes, receipts under
 - Canonical TS gate `canonical-ts-h1dr001.log`: 734 tests, 728 pass, 3 fail — exactly the
   three pre-existing env-gated file failures of the accepted P73 baseline
   (`link-route.test.js` `OC004_HOST_ROUTE`, `native.test.js` `WRITHELM_NATIVE_ROOT`,
-  `retention-regression.test.js` `OC002_TEST_ROOT`); +7 new tests green. One earlier run had
-  a rotating timing flake (`planner-registration` / `native-primary` UI registration),
-  green in isolation and unrelated to the changed modules; final clean run reproduced the
-  baseline failure set exactly.
+  `retention-regression.test.js` `OC002_TEST_ROOT`); +7 new tests green. Two earlier runs each
+  had one rotating timing flake, both modules untouched by this change: the `native-primary`
+  UI registration race (second async registration vs an immediate `registers.length` assert)
+  has measured precedent — it also failed in the retained accepted gate logs
+  `canonical-ts-p65.log`, `canonical-ts-p65-seq.log` and `canonical-ts-p69-final.log`, long
+  before this task; the `planner-registration` redemption grace test races a fixed 120 ms
+  sleep against alive-window bookkeeping (load-sensitive, first observed here, green at P73
+  and in isolation). Final clean run reproduced the baseline failure set exactly.
 - Driver pair: `NativeIngressDriverPinTest` — 2/2 green (real TS client via
   `WRITHELM_NATIVE_INGRESS_DRIVER` against real service admission over a socket: sustained
   pressure → `read-hold` in 2 calls/2.3 s with the bounded P1c stderr line present; released →
