@@ -992,6 +992,9 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
       let summaryText = "Реализация: " + parts.join(" · ")
       if (st.dispatchHeld === true) summaryText += " · запуск новых задач на удержании"
       if (count(st.recoveryHolds) > 0) summaryText += ` · удержек восстановления: ${count(st.recoveryHolds)}`
+      const frontierHolds = st.frontierHolds && typeof st.frontierHolds === "object" ? st.frontierHolds as Record<string, unknown> : {}
+      if (count(frontierHolds.taskHolds) > 0) summaryText += ` · задач на удержании подготовки: ${count(frontierHolds.taskHolds)}`
+      if (count(frontierHolds.restoreHolds) > 0) summaryText += ` · планов ждут восстановления: ${count(frontierHolds.restoreHolds)}`
       const summary = document.createElement("p")
       summary.setAttribute("data-order-status-summary", "true")
       summary.style.cssText = "margin:0 0 6px;font-weight:650;overflow-wrap:anywhere"
@@ -1017,6 +1020,8 @@ export function ownerOrderPanel(session: () => Session, bridge: IpcClient<typeof
         const time = formatEventTime(row?.lastEventAt)
         const workers = Array.isArray(row?.workers) ? row.workers.length : 0
         const bits = [taskStateText[state]!]
+        if (Array.isArray(frontierHolds.taskHoldTasks) && (frontierHolds.taskHoldTasks as unknown[]).includes(taskId))
+          bits.push("подготовка на удержании после повторных отказов")
         if (workers > 0) bits.push(`воркеров: ${workers}`)
         if (time) bits.push(`событие ${time}`)
         const item = document.createElement("li")

@@ -12,6 +12,28 @@ export function nativeUnavailable(): never { throw new Error("native runtime una
 export class NativeRuntimeReadHold extends Error {
   constructor(readonly status:429|503){super(`native runtime read held (${status})`);this.name="NativeRuntimeReadHold"}
 }
+/** Closed cross-table with the service wire mapping (backend HttpAdapter.refusalWire, pinned by
+ * HttpAdapterRefusalWirePinTest): these 429 body codes mean the ingress holds leases or reply
+ * budget — not a spreadable one-second RATE window — so a client must not re-enter it in a
+ * sub-second spread. RATE_LIMIT and unreadable legacy bodies keep the historical spread. */
+const admissionHeldRefusalCodes = new Set(["ADMISSION_TOTAL","ADMISSION_STATEFUL","ADMISSION_CONTROL","ADMISSION_BYTES"])
+/** Bounded refusal-body classification. Never returns a body, credential or provider payload. */
+async function admissionRefusalHeld(response: Response): Promise<boolean> {
+  try {
+    if (!response.body) return false
+    const reader = response.body.getReader(), parts: Uint8Array[] = []; let size = 0
+    try {
+      while (true) {
+        const next = await reader.read(); if (next.done) break
+        size += next.value.byteLength
+        if (size > 4096) { await reader.cancel(); return false }
+        parts.push(next.value)
+      }
+    } finally { reader.releaseLock() }
+    const value = exactJSON(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts)), nativeUnavailable)
+    return typeof value.code === "string" && admissionHeldRefusalCodes.has(value.code)
+  } catch { return false }
+}
 export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export function closedObject(value: unknown, names: readonly string[]): Record<string, any> {
   if (!value || typeof value !== "object" || Array.isArray(value)
@@ -214,17 +236,27 @@ export class NativeRuntimeClient {
     // Connection refusal is explicit non-execution exactly like an ingress 429, so an ordinary
     // service restart is ridden out with the SAME request bytes inside the one finite budget.
     let response: Response
+    let heldRefusals = 0
+    let attempts = 0
     for (let retry = 0; ; retry++) {
-      try { response = await send() }
+      try { response = await send(); attempts++ }
       catch (error) {
         if (deadline.aborted || !(error instanceof TypeError) || retry >= 48) throw error
         await wait(Math.min(250*(retry+1),1000)+Math.floor(Math.random()*250), undefined, { signal: deadline })
         continue
       }
       if (response.status !== 429 || retry >= 48) break
-      await response.body?.cancel()
-      // Read-only ingress refusal has no external effect. Spread competing readers rather than
-      // synchronizing all worker identities on the same fixed retry boundary; keep one deadline.
+      // ADMISSION_TOTAL/STATEFUL/CONTROL/BYTES: the ingress holds leases/budget (measured
+      // 2026-12-29 incident: a sub-second re-entry spread fed a self-sustaining saturation
+      // loop for over an hour). One bounded second-scale recheck, then a read-only hold.
+      if (await admissionRefusalHeld(response)) {
+        if (++heldRefusals > 1) break
+        await wait(2000, undefined, { signal: deadline })
+        continue
+      }
+      // RATE_LIMIT (or an unreadable legacy body): read-only ingress refusal has no external
+      // effect. Spread competing readers rather than synchronizing all worker identities on
+      // the same fixed retry boundary; keep one deadline.
       await wait(Math.min(250*(retry+1),1000)+Math.floor(Math.random()*250), undefined, { signal: deadline })
     }
     if (!response.ok) {
@@ -245,7 +277,13 @@ export class NativeRuntimeClient {
         nativeUnavailable()
       }
       await response.body?.cancel()
-      if(response.status===429||response.status===503)throw new NativeRuntimeReadHold(response.status)
+      if(response.status===429||response.status===503){
+        // P1c: one bounded, redacted stderr line at final read-hold exhaustion — the measured
+        // 2026-12-29 loop was invisible everywhere, including the plugin's own stderr.
+        try{process.stderr.write(`Writhelm native ingress read held (${response.status}) after ${attempts} attempt(s); the read stopped pending admission recovery\n`)}
+        catch{/* best-effort visibility only; never mask the thrown hold */}
+        throw new NativeRuntimeReadHold(response.status)
+      }
       nativeUnavailable()
     }
     if (!response.body) nativeUnavailable()

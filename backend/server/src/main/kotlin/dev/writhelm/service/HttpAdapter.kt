@@ -229,7 +229,8 @@ internal class HttpAdapter(private val service: WrithelmService,val profile: Htt
         if(lease==null) {
             // No body/auth/dispatch or protected response allocation. Best-effort refusal is bounded;
             // engine connection/flood admission remains a separately qualified boundary.
-            try { withTimeout(1000) { val r=wire(error(if(attempt.refusal==HttpAdmission.Refusal.FENCED)"UNAVAILABLE" else "RATE_LIMIT",if(attempt.refusal==HttpAdmission.Refusal.FENCED)503 else 429));FrozenReply(r.status,r.body,null).emit(call) } }
+            val refusalWire=refusalWire(attempt.refusal)
+            try { withTimeout(1000) { val r=wire(error(refusalWire.first,refusalWire.second));FrozenReply(r.status,r.body,null).emit(call) } }
             catch(e: CancellationException) { throw e } catch(_: Exception) { throw IOException("bounded refusal delivery failed") }
             return
         }
@@ -257,5 +258,21 @@ internal class HttpAdapter(private val service: WrithelmService,val profile: Htt
     }
     fun install(application: Application) {
         application.routing { route("/{path...}") { handle { this@HttpAdapter.handle(call) } } }
+    }
+    companion object {
+        /** Closed admission-refusal wire table, pinned by HttpAdapterRefusalWirePinTest and the
+         * adapter-side cross-table pin. FENCED is a stateful-lane fence (503 UNAVAILABLE); every other
+         * refusal is 429 with its exact body code so a bounded client can distinguish a spreadable
+         * RATE window from held leases/budget (TOTAL/STATEFUL/CONTROL/BYTES) instead of retrying
+         * an occupied ingress as if it were a one-second rate window. */
+        internal fun refusalWire(refusal: HttpAdmission.Refusal?): Pair<String,Int> = when(refusal) {
+            HttpAdmission.Refusal.FENCED -> "UNAVAILABLE" to 503
+            HttpAdmission.Refusal.RATE -> "RATE_LIMIT" to 429
+            HttpAdmission.Refusal.TOTAL -> "ADMISSION_TOTAL" to 429
+            HttpAdmission.Refusal.STATEFUL -> "ADMISSION_STATEFUL" to 429
+            HttpAdmission.Refusal.CONTROL -> "ADMISSION_CONTROL" to 429
+            HttpAdmission.Refusal.BYTES -> "ADMISSION_BYTES" to 429
+            null -> "RATE_LIMIT" to 429
+        }
     }
 }

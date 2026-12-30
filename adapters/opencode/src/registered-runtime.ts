@@ -799,10 +799,25 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
               } catch { /* a hold read failure or malformed record never reports held */ }
               const holds = await r.context.custody.scan("worker-recovery-hold")
                 .then(rows => rows.length).catch(() => 0)
+              // Frontier holds (2026-12-29 incident: the owner-facing status showed a clean
+              // "unknown" while the prepare loop was failing invisibly). Bounded custody-derived
+              // counts and task ids; never a completion or authority claim.
+              const frontierHolds = await (async () => {
+                try {
+                  const taskHolds = await r.context.custody.scan("frontier-task-hold")
+                  const preparationHeld = await r.context.custody.scan("preparation-held")
+                  const restoreHolds = await r.context.custody.scan("dispatch-restore-hold")
+                  const taskHoldTasks = [...new Set(taskHolds.map(row => {
+                    try { return String(exactJSON(row.raw, nativeUnavailable).taskId) } catch { return "" }
+                  }).filter(Boolean))].slice(0, 8)
+                  return { taskHolds: taskHolds.length, preparationHeld: preparationHeld.length,
+                    restoreHolds: restoreHolds.length, taskHoldTasks }
+                } catch { return { taskHolds: 0, preparationHeld: 0, restoreHolds: 0, taskHoldTasks: [] } }
+              })()
               if (current === undefined) return { ok: true, code: "OK", statusJSON: contextJSON({
                 formatVersion: 1, kind: "owner-order-status-v1", selected: false, proposalId: "",
                 dispatchHeld, recoveryHolds: holds, transportListening: true, tasks: [],
-                summary: { total: 0, started: 0, paused: 0, stopped: 0, unknown: 0, notStarted: 0 } }) }
+                frontierHolds, summary: { total: 0, started: 0, paused: 0, stopped: 0, unknown: 0, notStarted: 0 } }) }
               const channel = await r.context.registry.contextChannel(r.b.sessionId, signal)
               if (channel.scope !== "controller" || channel.projectID !== r.b.projectId) return { ok: false, code: "STALE_VIEW", statusJSON: "" }
               const tasks: Array<Record<string, unknown>> = []
@@ -846,7 +861,7 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
               return { ok: true, code: "OK", statusJSON: contextJSON({ formatVersion: 1,
                 kind: "owner-order-status-v1", selected: true,
                 proposalId: current.selection.proposalId, dispatchHeld, recoveryHolds: holds,
-                transportListening: true, tasks, summary }) }
+                frontierHolds, transportListening: true, tasks, summary }) }
             } catch (error) {
               try {
                 // Bounded module line:col frames only — never paths, messages or tokens.

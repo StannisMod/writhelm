@@ -288,3 +288,73 @@ test("dependent projection checks the exact plan, materialization, closure and s
   reply={...reply,entries:[{...entry,closedJSON:JSON.stringify({...closed,materializationJSON:materializationJSON.replace('"revision":1','"revision":2')})}]}
   await assert.rejects(client.dispatchContext(token,id))
 })
+
+test("admission-held refusals are not re-entered in a sub-second spread and recover on one recheck",async()=>{
+  // T1 + cross-table pin (H1-DISPATCH-REFUSAL-RECOVERY-001). The closed service wire table is
+  // pinned server-side in HttpAdapterRefusalWirePinTest (HttpAdapter.refusalWire); this is the
+  // adapter-side half: exactly these four 429 body codes mean held leases/budget, so the client
+  // allows one bounded second-scale recheck, then a read-only NativeRuntimeReadHold — never the
+  // historical 48-attempt sub-second spread that fed the measured 2026-12-29 saturation loop.
+  const heldCodes=["ADMISSION_TOTAL","ADMISSION_STATEFUL","ADMISSION_CONTROL","ADMISSION_BYTES"]
+  for(const code of heldCodes.slice(0,2)){
+    let calls=0
+    const client=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async()=>{
+      calls++
+      return new Response(JSON.stringify({formatVersion:1,kind:"error",code}),{status:429})
+    })
+    await assert.rejects(client.connectWorkerPreparation(token),NativeRuntimeReadHold)
+    assert.equal(calls,2,`sustained ${code} permits exactly one bounded recheck`)
+  }
+  let calls=0
+  const recovered=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async()=>{
+    calls++
+    return calls===1?new Response(JSON.stringify({formatVersion:1,kind:"error",code:"ADMISSION_BYTES"}),{status:429}):
+      new Response(JSON.stringify({formatVersion:1,kind:"passive-preparation-connected"}))
+  })
+  await recovered.connectWorkerPreparation(token)
+  assert.equal(calls,2,"a transient admission-held refusal recovers on the single recheck")
+  for(const legacy of [JSON.stringify({formatVersion:1,kind:"error",code:"RATE_LIMIT"}),"","not json"]){
+    let legacyCalls=0
+    const spread=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async()=>{
+      legacyCalls++
+      return legacyCalls<3?new Response(legacy,{status:429}):
+        new Response(JSON.stringify({formatVersion:1,kind:"passive-preparation-connected"}))
+    })
+    await spread.connectWorkerPreparation(token)
+    assert.equal(legacyCalls,3,`legacy/unparseable refusal body ${JSON.stringify(legacy)} keeps the spread semantics`)
+  }
+  // FENCED completes the shared cross-table (K1 pins UNAVAILABLE→503 server-side): a 503 is
+  // never spread and never admission-held — one attempt, then a read hold.
+  let fencedCalls=0
+  const fenced=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async()=>{
+    fencedCalls++
+    return fencedCalls<3?new Response(JSON.stringify({formatVersion:1,kind:"error",code:"UNAVAILABLE"}),{status:503}):
+      new Response(JSON.stringify({formatVersion:1,kind:"passive-preparation-connected"}))
+  })
+  await assert.rejects(fenced.connectWorkerPreparation(token),NativeRuntimeReadHold)
+  assert.equal(fencedCalls,1,"an UNAVAILABLE (503) refusal holds the read immediately, no spread")
+})
+
+test("final read-hold exhaustion writes exactly one bounded redacted stderr line",async()=>{
+  // P1c (H1-DISPATCH-REFUSAL-RECOVERY-001): the incident loop was invisible on every surface,
+  // including the plugin's own stderr. Final ReadHold exhaustion must write exactly one fixed,
+  // credential-free line; nothing else in this module writes stderr.
+  let calls=0
+  const seen:string[]=[]
+  const originalWrite=process.stderr.write
+  process.stderr.write=((chunk:unknown)=>{ try{
+    const text=typeof chunk==="string"?chunk:Buffer.from(chunk as ArrayBuffer).toString("utf-8")
+    if(text.startsWith("Writhelm native ingress"))seen.push(text)
+  }catch{/* never fail the test on stderr capture */} return true }) as unknown as typeof process.stderr.write
+  try{
+    const client=new NativeRuntimeClient("http://127.0.0.1:12345",proof,id,id,id,id,async()=>{
+      calls++
+      return new Response(JSON.stringify({formatVersion:1,kind:"error",code:"ADMISSION_TOTAL"}),{status:429})
+    })
+    await assert.rejects(client.connectWorkerPreparation(token),NativeRuntimeReadHold)
+  }finally{process.stderr.write=originalWrite}
+  assert.equal(calls,2)
+  assert.equal(seen.length,1)
+  assert.equal(seen[0],"Writhelm native ingress read held (429) after 2 attempt(s); the read stopped pending admission recovery\n")
+  assert.ok(!seen[0]!.includes("wh1."), "never a credential in the log line")
+})

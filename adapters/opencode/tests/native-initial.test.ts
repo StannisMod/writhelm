@@ -15,6 +15,8 @@ import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { NativeInitialAdapter, receiverCreatePermissions } from "../src/native-initial.js"
 import { primaryPermissionRules } from "../src/primary-policy.js"
 import { NativeWorkerPreparation, NativeDispatchFrontier } from "../src/native-worker-preparation.js"
+import { CanonicalDispatchActivation } from "../src/native-plan-activation.js"
+import { NativeRuntimeReadHold } from "../src/native-runtime-client.js"
 import { NativeInitialStart } from "../src/native-initial-start.js"
 import { contextJSON } from "../src/native-context-codec.js"
 import { listenNativeTransport } from "../src/native-transport.js"
@@ -1358,4 +1360,147 @@ test("initial adapter replacement disposes its old hooks without deleting the ne
     await replacement.close()
     assert.equal(f.hooks.size,0)
   }finally{await f.adapter.close();await replacement.close()}
+})
+
+test("MOCK frontier stops re-executing a task after five consecutive failed preparations and surfaces the hold",async()=>{
+  // T2 (H1-DISPATCH-REFUSAL-RECOVERY-001): the 2026-12-29 incident loop re-executed a failing
+  // prepare forever with no budget, no backoff and no visible hold. Exactly five consecutive
+  // thrown failures must stop re-execution, retain a durable hold record and stay stopped.
+  const prep="11111111-1111-4111-8111-111111111111",start="22222222-2222-4222-8222-222222222222"
+  const taskId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+  const plan={key:{projectId,id:driverId},payload:{entries:[{preparationId:prep,startId:start}]}}
+  const frame={basis:{revision:1},planJSON:JSON.stringify(plan),attemptsJSON:[],activeAssignments:[],entries:[{
+    preparationId:prep,startId:start,selectionJSON:JSON.stringify({task:{taskId}}),
+    taskJSON:JSON.stringify({key:{taskId},payload:{kind:"implementation",state:"executable",unresolved:[],dependencies:[]}})}]}
+  const records=new Map<string,string>(),retains:string[]=[]
+  const custody={initialize:async()=>{},read:async(n:string,k:string)=>records.get(n+k),
+    retain:async(n:string,k:string,v:string)=>{records.set(n+k,v);retains.push(n+k)}}
+  let attempts=0
+  const preparation={runPlannedController:async()=>{attempts++;throw Error("MOCK ingress refusal")},
+    restorePlannedController:async()=>{attempts++;throw Error("MOCK ingress refusal")}}
+  const frontier=new NativeDispatchFrontier({dispatchContext:async()=>frame} as never,preparation as never,{} as never,
+    custody as never,"ses_controller",driverId,1,250)
+  frontier.start()
+  try {
+    await new Promise(resolve=>setTimeout(resolve,2500))
+    assert.equal(attempts,5,"exactly the five-attempt budget, then the task is held")
+    const observation=frontier.observation
+    assert.equal(observation.heldTasks.length,1)
+    assert.equal(observation.heldTasks[0]!.taskId,taskId)
+    const record=JSON.parse(records.get("frontier-task-hold"+taskId)!)
+    assert.equal(record.consecutiveFailures,5)
+    await new Promise(resolve=>setTimeout(resolve,600))
+    assert.equal(attempts,5,"a held task is not re-executed by later polls")
+    assert.equal(retains.filter(key=>key==="frontier-task-hold"+taskId).length,1)
+  } finally {await frontier.close()}
+})
+
+test("MOCK frontier keeps the last operation failure visible while scans succeed between failures",async()=>{
+  // T3: scan success must not erase the frontier's last failure (the measured oscillation made
+  // an actively failing loop invisible to recovery_status). Held phases are progress, not failures.
+  const prep="11111111-1111-4111-8111-111111111111",start="22222222-2222-4222-8222-222222222222"
+  const taskId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+  const plan={key:{projectId,id:driverId},payload:{entries:[{preparationId:prep,startId:start}]}}
+  const frame={basis:{revision:1},planJSON:JSON.stringify(plan),attemptsJSON:[],activeAssignments:[],entries:[{
+    preparationId:prep,startId:start,selectionJSON:JSON.stringify({task:{taskId}}),
+    taskJSON:JSON.stringify({key:{taskId},payload:{kind:"implementation",state:"executable",unresolved:[],dependencies:[]}})}]}
+  const records=new Map<string,string>()
+  const custody={initialize:async()=>{},read:async(n:string,k:string)=>records.get(n+k),
+    retain:async(n:string,k:string,v:string)=>{records.set(n+k,v)}}
+  let failures=0
+  const preparation={runPlannedController:async()=>{failures++;if(failures<=2)throw Error("MOCK transient refusal");
+      return {phase:"reservation-held"}},
+    restorePlannedController:async()=>({phase:"reservation-held"})}
+  const frontier=new NativeDispatchFrontier({dispatchContext:async()=>frame} as never,preparation as never,{} as never,
+    custody as never,"ses_controller",driverId,1,250)
+  frontier.start()
+  try {
+    await new Promise(resolve=>setTimeout(resolve,1500))
+    const observation=frontier.observation
+    assert.equal(observation.failureCount,0,"successful scans reset the consecutive scan-failure count")
+    assert.ok(observation.lastFailureAt!==undefined,"the last operation failure stays visible with a timestamp")
+    assert.ok(frontier.lastFailure instanceof Error,"lastFailure is retained, not cleared by the next scan")
+    assert.equal(observation.heldTasks.length,0,"below-budget failures do not hold the task")
+  } finally {await frontier.close()}
+})
+
+test("MOCK frontier backs off drain restarts after failing scans",async()=>{
+  // T2 (drain side): a failing scan (for example a saturated ingress) must apply an exponential
+  // restart backoff instead of re-entering in a tight loop; a recovered scan resets it.
+  const prep="11111111-1111-4111-8111-111111111111",start="22222222-2222-4222-8222-222222222222"
+  const taskId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+  const plan={key:{projectId,id:driverId},payload:{entries:[{preparationId:prep,startId:start}]}}
+  const entries=[{preparationId:prep,startId:start,selectionJSON:JSON.stringify({task:{taskId}}),
+    taskJSON:JSON.stringify({key:{taskId},payload:{kind:"implementation",state:"executable",unresolved:[],dependencies:[]}})}]
+  let scans=0,failing=true
+  const registry={dispatchContext:async()=>{scans++;if(failing)throw Error("MOCK ingress refusal");
+    return {basis:{revision:1},planJSON:JSON.stringify(plan),attemptsJSON:[],activeAssignments:[],entries}}}
+  const frontier=new NativeDispatchFrontier(registry as never,{} as never,{} as never,
+    {read:async()=>undefined} as never,"ses_controller",driverId,1,250)
+  frontier.start()
+  try {
+    await new Promise(resolve=>setTimeout(resolve,1400))
+    const during=frontier.observation
+    assert.ok(during.failureCount>=2,"consecutive scan failures are counted")
+    assert.ok(during.lastFailureAt!==undefined)
+    const firstScans=scans
+    await new Promise(resolve=>setTimeout(resolve,1000))
+    assert.ok(scans-firstScans<=2,`backed-off drain re-scans slowly (delta ${scans-firstScans}), not in a tight loop`)
+    failing=false
+    frontier.wake()
+    await new Promise(resolve=>setTimeout(resolve,2100))
+    assert.equal(frontier.observation.failureCount,0,"a recovered scan resets the backoff state")
+  } finally {await frontier.close()}
+})
+
+test("held preparation phases retain one bounded visibility record per phase",async()=>{
+  // T5: held phases used to return silently; the incident loop was invisible in custody too.
+  // One bounded record per (preparationId, phase), written once — idempotent re-execution
+  // must not rewrite it (no custody churn).
+  const records=new Map<string,string>(),retains:string[]=[]
+  const custody={initialize:async()=>{},read:async(n:string,k:string)=>records.get(n+k),
+    retain:async(n:string,k:string,v:string)=>{records.set(n+k,v);retains.push(n+k)}}
+  let lose=true
+  const channel={scope:"controller",projectID:projectId,send:async(_route:string,_raw:string)=>{
+    if(lose)throw Error("MOCK response lost")
+    return JSON.stringify({kind:"settled",outcome:{kind:"held",code:"ASSIGNMENT_HELD"}})}}
+  const registry={contextChannel:async()=>channel,sourceIdentity:async()=>{},reservationRetryEligibility:async()=>"hold"}
+  const make=()=>new NativeWorkerPreparation(registry as never,{} as never,custody as never,
+    "ses_controller",{projectId,controllerId:driverId,hostId:driverId,worktreeParent:"/unused"})
+  const selection=JSON.stringify({task:{projectId,taskId:driverId},manifest:{family:"input-manifests",key:{projectId}},profile:{projectId},resources:[{}],reviewSubjects:[]})
+  await assert.rejects(make().runController(selection,driverId,signal))
+  lose=false
+  const driver=make()
+  assert.equal((await driver.restoreController(driverId,signal)).phase,"reservation-held")
+  const key=driverId+":reservation-held"
+  const record=JSON.parse(records.get("preparation-held"+key)!)
+  assert.equal(record.phase,"reservation-held")
+  assert.equal(record.outcomeKind,"held")
+  assert.equal(record.code,"ASSIGNMENT_HELD")
+  assert.ok(typeof record.at==="string")
+  assert.equal((await driver.restoreController(driverId,signal)).phase,"reservation-held")
+  assert.equal(retains.filter(held=>held==="preparation-held"+key).length,1,
+    "an identical repeated held outcome never rewrites the record")
+})
+
+test("dispatch activation restore retains a durable hold when reads fail and still activates later",async()=>{
+  // T4/P3: a transient read failure during restore used to abort restoration with only an
+  // in-memory status; the hold must be durable custody and a later pass must activate.
+  const records=new Map<string,string>()
+  const custody={initialize:async()=>{},read:async(n:string,k:string)=>records.get(n+k),
+    retain:async(n:string,k:string,v:string)=>{records.set(n+k,v);return true},
+    scan:async(n:string)=>[...records].filter(([k])=>k.startsWith(n)).map(([k,v])=>({keyDigest:k,raw:v,mtimeMs:0}))}
+  const planId="77777777-7777-4777-8777-777777777777"
+  records.set("dispatch-activation"+planId,JSON.stringify({formatVersion:1,projectId,controllerSessionID:"ses_controller",planId}))
+  let readFailures=0,started=0
+  const observe=async()=>{if(readFailures<1){readFailures++;throw new NativeRuntimeReadHold(429)}
+    return {planJSON:JSON.stringify({family:"dispatch-plans",key:{projectId,id:planId}})}}
+  const activation=new CanonicalDispatchActivation(custody as never,projectId,"ses_controller",observe,
+    ()=>({start:()=>{started++},wake:()=>{},close:async()=>{}}))
+  await activation.restore()
+  assert.equal(started,0,"a read-held plan starts no frontier on the failed pass")
+  assert.ok(records.get("dispatch-restore-hold"+planId),"durable restore hold retained")
+  await activation.restore()
+  assert.equal(started,1,"a later restore pass activates the recovered plan")
+  await activation.close()
 })

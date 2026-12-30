@@ -7,7 +7,7 @@ import { LinuxNativeCustody } from "./native-runtime-custody.js"
 import { NativePassiveWorkers } from "./native-passive-worker.js"
 import { contextJSON } from "./native-context-codec.js"
 import { exactJSON } from "./strict-json.js"
-import { closedObject, nativeUnavailable, uuidPattern,type NativeSubject } from "./native-runtime-client.js"
+import { closedObject, nativeUnavailable, uuidPattern, NativeRuntimeReadHold, type NativeSubject } from "./native-runtime-client.js"
 import { sendContext } from "./native-context-protocol.js"
 import type { BoundWorkChannel } from "./connected-tools.js"
 import type { NativeInitialStart } from "./native-initial-start.js"
@@ -16,6 +16,14 @@ import { OwnerOrderHold } from "./native-owner-order.js"
 
 const parse=(raw:string)=>exactJSON(raw,nativeUnavailable)
 const same=(a:unknown,b:unknown)=>contextJSON(a)===contextJSON(b)
+/** Bounded, redacted single stderr line (P1c): the 2026-12-29 incident loop was invisible in every
+ * log surface. Never throws, never carries tokens/paths or multiline server prose. */
+const frontierLogLine=(text:string)=>{try{process.stderr.write("Writhelm "+String(text).replace(/wh1\.[A-Za-z0-9._-]+/g,"[redacted]")
+  .replace(/[\r\n\t]+/g," ").slice(0,300)+"\n")}catch{/* logging must never break the frontier */}}
+const redactedBounded=(value:unknown)=>String(value instanceof Error?value.message:value)
+  .replace(/wh1\.[A-Za-z0-9._-]+/g,"[redacted]").replace(/[\r\n\t]+/g," ").slice(0,220)
+const failureCode=(error:unknown)=>error instanceof OwnerOrderHold?error.code:
+  error instanceof NativeRuntimeReadHold?"NATIVE_RUNTIME_READ_HOLD":null
 type Actual=Pick<ToolContext,"sessionID"|"messageID"|"id"|"signal">
 type PlannedAttempt=Readonly<{planRefJSON:string;previousRefJSON?:string;rootPreparationId?:string;startId?:string}>
 export type NativeWorkerExecutionHost=Readonly<{originHostId:string;
@@ -136,6 +144,20 @@ export class NativeWorkerPreparation {
     if(original.operation!=="reserve_assignment"||original.projectId!==this.config.projectId||original.payload?.intendedExecution?.controllerId!==this.config.controllerId)nativeUnavailable()
     return this.registry.reservationRetryEligibility(this.controllerSessionID,job.reserveJSON,signal)
   }
+  /** T5 held-phase visibility: one bounded record per (preparationId,phase), read-before-retain so
+   * idempotent re-execution never rewrites custody. Allowlisted fields only, never the full outcome;
+   * the timestamp fixes the first observation, so status consumers can see "held since". */
+  private async retainHeldPhase(preparationId:string,phase:string,outcome:unknown){
+    await this.custody.initialize()
+    const key=preparationId+":"+phase
+    if(await this.custody.read("preparation-held",key)!==undefined)return
+    const record=(outcome??{}) as {kind?:unknown;outcome?:{kind?:unknown;code?:unknown}}
+    await this.custody.retain("preparation-held",key,contextJSON({formatVersion:1,preparationId,phase,
+      kind:typeof record.kind==="string"?record.kind:null,
+      outcomeKind:typeof record.outcome?.kind==="string"?record.outcome.kind:null,
+      code:typeof record.outcome?.code==="string"?record.outcome.code:null,
+      at:new Date().toISOString()}))
+  }
   private async execute(selectionJSON:string,sessionID:string,signal:AbortSignal,channel:BoundWorkChannel,preparationId?:string,callKey?:string,planned?:PlannedAttempt){
     const actual={sessionID,signal}
     await this.registry.sourceIdentity(actual.sessionID,actual.signal)
@@ -209,13 +231,13 @@ export class NativeWorkerPreparation {
        if(bindChannel.scope!=="controller"||bindChannel.projectID!==this.config.projectId)nativeUnavailable()
         await this.admission?.preparation(selection,signal,expected.assignmentId)
       const bound=await sendContext(bindChannel,"commands",binding,actual.signal)
-      if(bound.kind!=="settled"||bound.outcome?.kind!=="success")return {preparationId:id,phase:"attempt-binding-held",outcome:bound}
+      if(bound.kind!=="settled"||bound.outcome?.kind!=="success"){await this.retainHeldPhase(id,"attempt-binding-held",bound);return {preparationId:id,phase:"attempt-binding-held",outcome:bound}}
       if(bound.identity?.projectId!==this.config.projectId||bound.identity?.operation!=="bind_dispatch_attempt"||bound.identity?.requestKey!==retained.requestKey||
         bound.outcome?.result?.key?.projectId!==this.config.projectId||bound.outcome?.result?.key?.id!==id)nativeUnavailable()
     }
     await this.admission?.preparation(selection,signal,expected.assignmentId)
     const result=await sendContext(channel,"commands",job.reserveJSON,actual.signal)
-    if(result.kind!=="settled"||result.outcome?.kind!=="success")return {preparationId:id,phase:"reservation-held",outcome:result}
+    if(result.kind!=="settled"||result.outcome?.kind!=="success"){await this.retainHeldPhase(id,"reservation-held",result);return {preparationId:id,phase:"reservation-held",outcome:result}}
     let current=await this.assignment(channel,expected.assignmentId,selection.task.taskId,actual.signal),a=current.payload
     if(!same(a.task,expected.task)||!same(a.manifest,expected.manifest)||!same(a.profile,expected.profile)||a.workspaceId!==expected.workspaceId||
       a.executionGeneration?.value!=="0"||!same(a.intendedExecution,expected.intendedExecution))nativeUnavailable()
@@ -238,7 +260,7 @@ export class NativeWorkerPreparation {
       const enroller=await this.registry.preparationEnrollmentChannel(actual.sessionID)
        await this.admission?.preparation(selection,signal,expected.assignmentId)
       const enrolled=await sendContext(enroller,"commands",enrollment,actual.signal)
-      if(enrolled.kind!=="settled"||enrolled.outcome?.kind!=="success")return {preparationId:id,phase:"enrollment-held",outcome:enrolled}
+      if(enrolled.kind!=="settled"||enrolled.outcome?.kind!=="success"){await this.retainHeldPhase(id,"enrollment-held",enrolled);return {preparationId:id,phase:"enrollment-held",outcome:enrolled}}
       let bind=await this.custody.read("preparation-bind",id)
       if(bind===undefined){
          const frame=await this.preparationContext(actual.sessionID,expected.assignmentId,"0",actual.signal),i=parse(frame.intentJSON)
@@ -249,7 +271,7 @@ export class NativeWorkerPreparation {
       }
       await this.admission?.preparation(selection,signal,expected.assignmentId)
       const bound=await sendContext(channel,"commands",bind,actual.signal)
-      if(bound.kind!=="settled"||bound.outcome?.kind!=="success")return {preparationId:id,phase:"binding-held",outcome:bound}
+      if(bound.kind!=="settled"||bound.outcome?.kind!=="success"){await this.retainHeldPhase(id,"binding-held",bound);return {preparationId:id,phase:"binding-held",outcome:bound}}
       current=await this.assignment(channel,expected.assignmentId,selection.task.taskId,actual.signal);a=current.payload
     }
     if(!a.binding||a.execution?.executionId!==expected.intendedExecution.executionId||a.execution.principalId!==credential.principalId||
@@ -290,6 +312,12 @@ export class NativeDispatchFrontier {
   private dirty=false
   private closed=false
   private failure:unknown
+  private lastFailureAt:number|undefined
+  private consecutiveScanFailures=0
+  private backoffUntil=0
+  private backoffTimer:ReturnType<typeof setTimeout>|undefined
+  private readonly taskFailures=new Map<string,number>()
+  private readonly heldTasks=new Map<string,{code:string|null;at:number}>()
   private readonly reconciledStarts=new Set<string>()
   constructor(private readonly registry:NativeCredentialRegistry,private readonly preparation:NativeWorkerPreparer,
     private readonly initial:NativeInitialStart,private readonly custody:LinuxNativeCustody,private readonly sessionID:string,
@@ -298,6 +326,11 @@ export class NativeDispatchFrontier {
     if(!uuidPattern.test(planId)||!Number.isInteger(capacity)||capacity<1||capacity>32||!Number.isInteger(pollMillis)||pollMillis<250||pollMillis>60000)nativeUnavailable()
   }
   get lastFailure(){return this.failure}
+  /** P1b observability snapshot: lastFailure is retained with a timestamp and consecutive-failure
+   * count instead of being cleared by every successful scan (the 2026-12-29 oscillation), and
+   * budget-held tasks are listed explicitly. Read-only; never a completion or authority claim. */
+  get observation(){return {failureCount:this.consecutiveScanFailures,lastFailureAt:this.lastFailureAt,
+    heldTasks:[...this.heldTasks.entries()].map(([taskId,hold])=>({taskId,code:hold.code,at:hold.at}))}}
   start(){
     if(this.closed||this.timer)nativeUnavailable()
     this.timer=setInterval(()=>this.wake(),this.pollMillis);this.timer.unref()
@@ -306,7 +339,15 @@ export class NativeDispatchFrontier {
   wake(){
     if(this.closed)return
     this.dirty=true
+    if(Date.now()<this.backoffUntil){this.scheduleBackoffWake();return}
     if(!this.scanning)this.scanCompletion=this.drain()
+  }
+  /** A failing drain backs off exponentially (1s..60s, reset by a successful scan). The pending
+   * timer honors later wakes after the backoff instead of spinning; the poll timer keeps its role. */
+  private scheduleBackoffWake(){
+    if(this.backoffTimer!==undefined||this.closed)return
+    this.backoffTimer=setTimeout(()=>{this.backoffTimer=undefined;this.wake()},Math.max(0,this.backoffUntil-Date.now()))
+    this.backoffTimer.unref()
   }
   /** Request a normal reconciliation turn and await its actual scan/queued-operation completion.
    * This is NOT task completion, native-writer quiescence or permission to repeat an unknown effect.
@@ -322,7 +363,19 @@ export class NativeDispatchFrontier {
   }
   private async drain(){
     this.scanning=true
-    try { while(this.dirty&&!this.closed){this.dirty=false;try {await this.scan();this.failure=undefined}catch(e){this.failure=e}} }
+    try { while(this.dirty&&!this.closed){
+      if(Date.now()<this.backoffUntil)break
+      this.dirty=false
+      try { await this.scan(); this.consecutiveScanFailures=0 }
+      catch(e){
+        // P1b/P2: a failing scan keeps lastFailure WITH a timestamp (never cleared by the next
+        // successful scan) and backs off restarts exponentially instead of re-entering a
+        // saturated ingress in a tight loop (measured 2026-12-29 self-sustaining storm).
+        this.failure=e;this.lastFailureAt=Date.now();this.consecutiveScanFailures++
+        this.backoffUntil=Date.now()+Math.min(1000*2**(this.consecutiveScanFailures-1),60000)
+        frontierLogLine(`dispatch frontier scan failed (consecutive ${this.consecutiveScanFailures})`)
+      }
+    } }
     finally {this.scanning=false;if(this.dirty&&!this.closed)this.wake()}
   }
   private async scan(){
@@ -348,7 +401,7 @@ export class NativeDispatchFrontier {
       const id=task.key?.taskId
       const declaration=plan.payload.entries.find((e:any)=>e.preparationId===projected.preparationId&&e.startId===projected.startId)
       const last=typeof id==="string"?this.lastScan.get(id):undefined
-      if(typeof id!=="string"||!declaration||this.inflight.has(id)||
+      if(typeof id!=="string"||!declaration||this.inflight.has(id)||this.heldTasks.has(id)||
         (last?.basis===basis&&Date.now()-last.at<this.pollMillis))continue
       const admissionSelection=projected.closedJSON?parse(parse(projected.closedJSON).selectionJSON):selection
       try{await this.admission?.task(admissionSelection.task,signal)}
@@ -418,7 +471,7 @@ export class NativeDispatchFrontier {
           }
           if(closed.kind==="settled"&&closed.outcome?.kind==="success"&&
             (closed.identity?.operation!==closure.operation||closed.identity?.projectId!==closure.projectId||closed.identity?.requestKey!==closure.requestKey))nativeUnavailable()
-        })().catch(e=>{if(!this.closed)this.failure=e}).finally(()=>{this.inflight.delete(id);this.wake()})
+        })().then(()=>{if(!this.closed)this.noteTaskProgress(id)}).catch(e=>{if(!this.closed)this.noteTaskFailure(id,e)}).finally(()=>{this.inflight.delete(id);this.wake()})
         this.inflight.set(id,operation)
         continue
       }
@@ -482,12 +535,36 @@ export class NativeDispatchFrontier {
             const result=await this.initial.runController(contextJSON({assignment:prepared.assignmentSelector,binding:prepared.binding}),startId,signal)
             if(result?.phase==="active-admission-confirmed")this.reconciledStarts.add(startId)
           }
-      })().catch(e=>{if(!this.closed)this.failure=e}).finally(()=>{this.inflight.delete(id);this.wake()})
+      })().then(()=>{if(!this.closed)this.noteTaskProgress(id)}).catch(e=>{if(!this.closed)this.noteTaskFailure(id,e)}).finally(()=>{this.inflight.delete(id);this.wake()})
       this.inflight.set(id,operation)
     }
   }
+  /** P2 budget: five consecutive failed executions stop re-executing the task and surface it as
+   * an explicit hold (durable custody record + recovery_status + one log line). Progress — any
+   * completion without a thrown client failure, including a server held phase — resets the count. */
+  private noteTaskFailure(taskId:string,error:unknown){
+    this.failure=error;this.lastFailureAt=Date.now()
+    const count=(this.taskFailures.get(taskId)??0)+1;this.taskFailures.set(taskId,count)
+    if(count<5||this.heldTasks.has(taskId))return
+    const code=failureCode(error),at=Date.now()
+    this.heldTasks.set(taskId,{code,at})
+    const raw=contextJSON({formatVersion:1,taskId,planId:this.planId,consecutiveFailures:count,code,at:new Date(at).toISOString(),
+      message:redactedBounded(error)})
+    void (async()=>{
+      try{
+        await this.custody.initialize()
+        if(await this.custody.read("frontier-task-hold",taskId)===undefined)
+          await this.custody.retain("frontier-task-hold",taskId,raw)
+      }catch{/* the in-memory hold and status surfacing remain authoritative */}
+    })()
+    frontierLogLine(`dispatch frontier held task ${taskId} after ${count} consecutive failed preparations`)
+  }
+  private noteTaskProgress(taskId:string){
+    this.taskFailures.delete(taskId)
+  }
   async close(){
     this.closed=true;this.dirty=false;if(this.timer)clearInterval(this.timer);this.timer=undefined
+    if(this.backoffTimer){clearTimeout(this.backoffTimer);this.backoffTimer=undefined}
     this.controller.abort()
     await Promise.allSettled([this.scanCompletion])
     await Promise.allSettled([...this.inflight.values()])

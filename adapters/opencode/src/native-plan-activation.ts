@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { LinuxNativeCustody } from "./native-runtime-custody.js"
-import { closedObject, nativeUnavailable, uuidPattern } from "./native-runtime-client.js"
+import { closedObject, nativeUnavailable, uuidPattern, NativeRuntimeReadHold } from "./native-runtime-client.js"
 import { exactJSON } from "./strict-json.js"
 import type { LaunchAdmission } from "./native-launch-admission.js"
 import { OwnerOrderHold } from "./native-owner-order.js"
 
-type Frontier=Readonly<{start():void;wake():void;close():Promise<void>}>
+type Frontier=Readonly<{start():void;wake():void;close():Promise<void>;lastFailure?:unknown;
+  observation?:{failureCount:number;lastFailureAt:number|undefined;heldTasks:ReadonlyArray<{taskId:string;code:string|null;at:number}>}}>
 /** Activation selects an existing canonical plan, never a model-supplied ready flag or bootstrap
  * path. Frontier effects retain their own service qualification/authority/original-effect gates. */
 export class CanonicalDispatchActivation {
@@ -45,7 +46,22 @@ export class CanonicalDispatchActivation {
       const record=closedObject(exactJSON(entry.raw,nativeUnavailable),["formatVersion","projectId","controllerSessionID","planId"])
       if(record.formatVersion?.value!=="1"||record.projectId!==this.projectId||record.controllerSessionID!==this.controllerSessionID||
         typeof record.planId!=="string"||!uuidPattern.test(record.planId)||await this.custody.read("dispatch-activation",record.planId)!==entry.raw)nativeUnavailable()
-       try{await this.activate(record.planId)}catch(error){if(!(error instanceof OwnerOrderHold))throw error}
+       try{await this.activate(record.planId)}
+       catch(error){
+         if(error instanceof NativeRuntimeReadHold){
+           // P3 (2026-12-29 incident): a saturated-ingress read hold during restore was swallowed
+           // by the caller into an in-memory status only. Retain a durable per-plan hold record
+           // (same append-only pattern as candidate-recovery-hold) and continue restoring other
+           // plans; the 5 s order loop keeps its existing retry role while reads recover. Any
+           // other failure — including revoked canonical authority — stays loud exactly as before
+           // (pinned by the wrong-project/revoked-authority restore test).
+           const hold=JSON.stringify({formatVersion:1,projectId:this.projectId,controllerSessionID:this.controllerSessionID,
+             planId:record.planId,state:"held",stage:"dispatch-restore"})
+           if(await this.custody.read("dispatch-restore-hold",record.planId)===undefined)
+             await this.custody.retain("dispatch-restore-hold",record.planId,hold)
+         }
+         else if(!(error instanceof OwnerOrderHold))throw error
+       }
     }
   }
   async close(){this.closed=true;await this.serial;await Promise.allSettled([...this.active.values()].map(value=>value.close()));this.active.clear()}

@@ -511,27 +511,62 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
           await registry.sourceIdentity(actual.sessionID,actual.signal)
           let launchOrder=null
           try{launchOrder=launchAdmission.order?await readLaunchOrderSummary(launchAdmission.order):null}catch{launchOrder=null}
-          const dispatchFrontiers:Array<{planId:string;held:boolean;code?:string;message:string;note?:string}>=[]
+          const dispatchFrontiers:Array<{planId:string;held:boolean;code?:string;message:string;note?:string;
+            failureCount?:number;lastFailureAt?:string;heldTasks?:Array<{taskId:string;code:string|null;at:string}>}>=[]
           let activeFrontierCount=0
+          const activeFrontierPlans=new Set<string>()
+          const custodyHolds=async()=>{
+            const preparationHeldRecords:Array<{preparationId:string;phase:string;code:string|null;at:string}>=[]
+            const frontierTaskHolds:Array<{taskId:string;code:string|null;at:string}>=[]
+            const dispatchRestoreHolds:Array<{planId:string}>=[]
+            try{
+              for(const entry of (await custody.scan("preparation-held")).slice(-32)){
+                const record=closedObject(exactJSON(entry.raw,nativeUnavailable),["formatVersion","preparationId","phase","kind","outcomeKind","code","at"])
+                preparationHeldRecords.push({preparationId:String(record.preparationId),phase:String(record.phase),
+                  code:typeof record.code==="string"?record.code:null,at:String(record.at)})
+              }
+              for(const entry of (await custody.scan("frontier-task-hold")).slice(-32)){
+                const record=closedObject(exactJSON(entry.raw,nativeUnavailable),["formatVersion","taskId","planId","consecutiveFailures","code","at","message"])
+                frontierTaskHolds.push({taskId:String(record.taskId),code:typeof record.code==="string"?record.code:null,at:String(record.at)})
+              }
+              for(const entry of (await custody.scan("dispatch-restore-hold")).slice(-32)){
+                const record=closedObject(exactJSON(entry.raw,nativeUnavailable),["formatVersion","projectId","controllerSessionID","planId","state","stage"])
+                if(!activeFrontierPlans.has(String(record.planId)))dispatchRestoreHolds.push({planId:String(record.planId)})
+              }
+            }catch{/* best-effort operational observation; never fail the status read */}
+            return {preparationHeldRecords,frontierTaskHolds,dispatchRestoreHolds}
+          }
           try{
             const active=(canonicalDispatch as unknown as {active?:unknown}|undefined)?.active
             if(active instanceof Map){
               activeFrontierCount=active.size
               for(const [planId,frontier] of [...active.entries()].slice(0,32)){
+                activeFrontierPlans.add(String(planId))
                 let failure:unknown
                 try{failure=(frontier as {lastFailure?:unknown}|undefined)?.lastFailure??(frontier as {failure?:unknown}|undefined)?.failure}
                 catch{failure=undefined}
-                if(failure===undefined||failure===null)continue
-                const rawMessage=failure instanceof Error?failure.message:String(failure)
+                const observation=(frontier as {observation?:{failureCount?:unknown;lastFailureAt?:unknown;heldTasks?:unknown}}|undefined)?.observation
+                const observedHeldTasks=Array.isArray(observation?.heldTasks)
+                  ?(observation!.heldTasks as Array<{taskId?:unknown;code?:unknown;at?:unknown}>)
+                    .filter(hold=>typeof hold?.taskId==="string")
+                    .map(hold=>({taskId:String(hold.taskId),code:typeof hold.code==="string"?hold.code:null,
+                      at:new Date(typeof hold.at==="number"?hold.at:Date.now()).toISOString()})):[]
+                const failureCount=typeof observation?.failureCount==="number"?observation.failureCount:undefined
+                const lastFailureAt=typeof observation?.lastFailureAt==="number"?new Date(observation.lastFailureAt).toISOString():undefined
+                if((failure===undefined||failure===null)&&!observedHeldTasks.length&&failureCount===undefined)continue
+                const rawMessage=failure instanceof Error?failure.message:String(failure??"held tasks after consecutive failed preparations")
                 const cleanMessage=rawMessage.replace(/wh1\.[A-Za-z0-9._-]+/g,"[redacted]").replace(/[\r\n\t]+/g," ").slice(0,220)
                 const rawCode=(failure as {code?:unknown}|null)?.code
                 const code=typeof rawCode==="string"&&/^[A-Z][A-Z0-9_]{1,63}$/.test(rawCode)?rawCode:undefined
-                const generic=rawMessage==="native runtime unavailable or forbidden"
+                const generic=failure!==undefined&&failure!==null&&rawMessage==="native runtime unavailable or forbidden"
                 dispatchFrontiers.push({planId:String(planId),held:true,...(code?{code}:{}),message:cleanMessage,
+                  ...(failureCount!==undefined?{failureCount}:{}),...(lastFailureAt!==undefined?{lastFailureAt}:{}),
+                  ...(observedHeldTasks.length?{heldTasks:observedHeldTasks}:{}),
                   ...(generic?{note:"Adapter generic nativeUnavailable() refusal in worker launch before native session creation. It is NOT an owner launch-order choice refusal; reconcile execution deployment provisioning (provider baseURL format: http: or https: URL without credentials, query or fragment, and exact match with the model request baseURL; model/profile/compaction policy match) and check prerequisites via authorized reads."}:{})})
               }
             }
           }catch{/* best-effort operational observation; never fail the status read */}
+          const holds=await custodyHolds()
           const launchOrderMessage=!launchOrder
             ?"Launch-order selection state unavailable; do not assume the owner has or has not chosen without further authorized reads."
             :launchOrder.selected
@@ -539,6 +574,8 @@ export function addPlannerCycleTools(editor: CycleToolEditor, deps: PlannerCycle
               :"The current launch-order proposal is not selected by the owner yet. Never submit a choice yourself; if the owner asks to open the panel, use writhelm_open_approval with its proposalId."
           return {content:contextJSON({continuation:roles.recoveryStatus(actual.sessionID),
             launchOrder,launchOrderMessage,orderStatus:c.orderStatus??null,activeFrontierCount,dispatchFrontiers,
+            preparationHeldRecords:holds.preparationHeldRecords,frontierTaskHolds:holds.frontierTaskHolds,
+            dispatchRestoreHolds:holds.dispatchRestoreHolds,
             preparationHeldReason:c.preparationHeldReason??null,
             selectedWorkerObservation:c.workerRecoveryState,plannerWaitHold:plannerWait?.lastFailure??null,
             workerRecoveryStage:c.workerRecoveryStage,
