@@ -486,6 +486,26 @@ test("planner pending redemption settles exactly once per session and expires on
   }finally{clearSessionRedemptions()}
 })
 
+test("the bounded redemption wait never ends before the entry's own expiry timer",async()=>{
+  // Regression pin (H1-TIMING-FLAKE-ROOT-CAUSE-001, measured 2026-12-30): expiresAt and the
+  // wait budget are wall-clock ms while timer buckets use loop time with ceil; a wall-ms tick
+  // between them could round the sleep one ms early, so the SECOND call still saw the live
+  // entry (~1.1-1.5% of executions — the rotating full-suite flake; evidence in
+  // .private/flake-root-cause-2026-12-30). The +1ms guard in awaitSessionRedemption keeps the
+  // sleep's bucket equal-or-later than the entry's cap timer. This hammer repeats the exact
+  // failing pattern; a batch this size flipped ~5-6 times before the guard.
+  clearSessionRedemptions()
+  try{
+    for(let trial=0;trial<500;trial++){
+      const sessionID=`ses_redeem_race_${trial}`
+      beginSessionRedemption(sessionID,5)
+      assert.equal(await awaitSessionRedemption(sessionID,60000),true)
+      assert.equal(await awaitSessionRedemption(sessionID,60000),false,
+        `trial ${trial}: the wait exposed a live entry after the entry's own budget elapsed`)
+    }
+  }finally{clearSessionRedemptions()}
+})
+
 test("planner pending redemption dissolves at the no-caller grace and survives it once the redeem RPC arrives",async()=>{
   clearSessionRedemptions()
   try{

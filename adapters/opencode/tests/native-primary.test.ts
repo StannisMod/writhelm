@@ -270,6 +270,11 @@ test("UI New session uses the active native location and checks but never claims
       ui:{router:{current:()=>({type:"session",sessionID:"ses_active"}),navigate:()=>{}},toast:{show:()=>{}}},
     } as unknown as Parameters<typeof registerAutomaticClientUI>[0]
     const lifecycle=registerAutomaticClientUI(context,()=>{})
+    // The restored-route registration is its own concurrent chain (one Service.discover probe
+    // each). Awaiting it before the explicit New session is the only deterministic order:
+    // measured 2026-12-30 (.private/flake-root-cause-2026-12-30), unawaited, the first-issued
+    // loopback probe completes second ~4.5% of the time and this assert saw 1 registration.
+    await lifecycle.initial
     await lifecycle.create()
     assert.equal(created,1)
     assert.equal(key,"automatic-session-intent-v1-"+createHash("sha256").update(active.directory).digest("hex"))
@@ -277,7 +282,7 @@ test("UI New session uses the active native location and checks but never claims
     // New session then registers the freshly minted chat. Both name only this UI's own serve.
     assert.equal(registers.length,2)
     for(const observed of registers)assert.deepEqual(observed.serve,env.serve)
-    assert.deepEqual(registers.map(observed=>observed.session.id).sort(),["ses_active",minted[0]].sort())
+    assert.deepEqual(registers.map(observed=>observed.session.id),["ses_active",minted[0]])
     for(const observed of registers)assert.deepEqual(observed.session.directory,active.directory)
     lifecycle.close()
   } finally { await env.restore() }

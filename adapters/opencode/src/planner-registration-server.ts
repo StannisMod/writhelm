@@ -452,9 +452,21 @@ export function settleSessionRedemption(sessionID:string):void{
 export async function awaitSessionRedemption(sessionID:string,capMillis:number):Promise<boolean>{
   const entry=pendingRedemptions.get(sessionID)
   if(entry===undefined)return false
-  const remaining=Math.max(0,Math.min(capMillis,entry.expiresAt-Date.now()))
-  await Promise.race([entry.settled,new Promise<void>(resolve=>setTimeout(resolve,remaining))])
-  return true
+  const callerDeadline=Date.now()+capMillis
+  for(;;){
+    const remaining=Math.max(0,Math.min(entry.expiresAt,callerDeadline)-Date.now())
+    // Self-correcting wait (H1-TIMING-FLAKE-ROOT-CAUSE-001, measured 2026-12-30): the budget is
+    // wall-clock ms while Node timer buckets use loop time with ceil and same-duration list
+    // reuse, so a scheduled sleep can be delivered EARLY (a plain +1ms pad closed the rounding
+    // case in isolation but still flipped once at trial 369 of 500 in the full canonical gate;
+    // evidence in .private/flake-root-cause-2026-12-30). Instead of trusting the sleep, the
+    // loop only returns once the entry actually settled, was reaped, or the caller's own cap
+    // arrived; an early-delivered sleep simply re-waits the true remaining budget. The +1ms
+    // pad keeps the common case a single iteration.
+    const winner=await Promise.race([entry.settled.then(()=>0),new Promise<number>(resolve=>setTimeout(()=>resolve(1),remaining+1))])
+    if(winner===0||pendingRedemptions.get(sessionID)!==entry)return true
+    if(Date.now()>=callerDeadline)return true
+  }
 }
 /** Test isolation: drop every pending entry. */
 export function clearSessionRedemptions():void{
