@@ -145,8 +145,19 @@ internal class ServiceTrace private constructor(
             for(part in listOf("private","logs")){
                 current=current.resolve(part)
                 if(!Files.exists(current,LinkOption.NOFOLLOW_LINKS))
-                    Files.createDirectory(current,PosixFilePermissions.asFileAttribute(
-                        PosixFilePermissions.fromString("rwx------")))
+                    try{Files.createDirectory(current,PosixFilePermissions.asFileAttribute(
+                        PosixFilePermissions.fromString("rwx------")))}
+                    // H1-RECOVERY-OWNERSHIP-ONE-OFF-001 (2026-12-31, measured on two retained
+                    // failures): a concurrent launch — recovery racing a normal start, or two
+                    // recoveries — can create this level between the exists-check and the mkdir;
+                    // the loser must adopt the winner's level (created by this same code with the
+                    // same explicit owner-only attribute) instead of dying and killing the whole
+                    // management lifetime, which the trace contract forbids. Only a real
+                    // directory is adoptable; a file or symlink at the path is a genuine
+                    // installation defect and still refuses. No chmod repair, ever.
+                    catch(error:FileAlreadyExistsException){
+                        if(!Files.isDirectory(current,LinkOption.NOFOLLOW_LINKS))throw error
+                    }
             }
             return ServiceTrace(current.resolve(NAME_PREFIX),rotations,maxBytes,debug)
         }
