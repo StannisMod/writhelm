@@ -264,7 +264,7 @@ JUnit XML agree in every captured failure (original one-off: repetition 2 of 3; 
 iter48: repetition 2 of 3; cro-loop2 iter51: repetition 1 of 3 — the last verified by
 parsing `iter51.failed-xml` directly).
 
-### Fix proposals (proposed only — decision scope of this task is none; implementation awaits owner approval)
+### Fix proposals (2026-12-31; owner decision and implementation recorded below)
 
 1. **Product root fix (recommended)**: make `ServiceTrace.open`'s per-level creation
    race-tolerant while preserving E-g-4b (explicit `rwx------` at creation, no chmod
@@ -288,6 +288,67 @@ parsing `iter51.failed-xml` directly).
    release would weaken that property; not proposed.)
 
 Each eliminates the failure mode deterministically; none is a probability reduction.
+
+### Owner decision and product-fix implementation (2027-01-01)
+
+Owner approved proposal 1 in chat: «продуктовый. Коммить, чини, коммить и разворачивай
+изменения на стенде». Proposals 2 (test diagnosability) and 3 (test structural) were NOT
+approved and are NOT implemented.
+
+- Implemented: `ServiceTrace.open` per-level creation is now race-tolerant — the
+  `FileAlreadyExistsException` from `Files.createDirectory` is caught and the level is
+  adopted only if `Files.isDirectory(current,NOFOLLOW_LINKS)`; anything else rethrows.
+  E-g-4b preserved (explicit `rwx------` at creation, no chmod repair; existing levels
+  still never repaired). Commit `656125f9` (pushed).
+- Measured verification:
+  - Targeted Gradle suites (canonical isolated form): `ServiceTraceTest` 7/7,
+    `ConcurrentRecoveryOwnershipTest` 3/3, 0 failures
+    (`gradle-test-servicetrace-fix-targeted.*`).
+  - Full canonical gate: 144 classes, 1945 tests, 0 failures, 0 errors, 3 skipped
+    (`gradle-test-h1ro001-servicetrace-fix-gate.*`, rc=0).
+  - Differential stress (8 CyclicBarrier-synchronized threads × 400 shared-root rounds,
+    `servicetrace-fix-stress.java`): PRE-FIX classes — 1857 escaped
+    `FileAlreadyExistsException`; FIXED classes — 0 escapes, `private/logs` `rwx------`
+    in every round. The kill-window itself is now measured harmless.
+  - jshell behavioral checks (`servicetrace-fix-jshell-check.jsh`): pre-existing real
+    directory levels still adopt via the exists-check; fresh roots still create
+    `rwx------` levels; a symlink at `private/logs` never reaches the new branch
+    (`exists(NOFOLLOW)` is true for the link itself — unchanged pre-existing behavior).
+- Stand deployment (import-001-live-8e481402e429), measured:
+  - New recipe-keyed service install
+    `3d5e071b6f8bb05ee8a3ce977d10ac90c4cfe698a2bd39ac309f215376a68e15` via
+    `.private/artifact-cache.py install` (inputs.json = dist file hashes + source commit
+    656125f9 + base pins; 35 lib jars; server-jar sha `50780335…` matches the built dist
+    byte-for-byte). Plugin/CLI/node stay at their pinned installs — the stand profile
+    already mixed installs (cli `c8b502b2…`, plugin inside the base `8e481402…`
+    install); both are immutable cache entries, untouched.
+  - `installation/writhelm` repointed to the new install (backup
+    `servicetrace-fix-writhelm-wrapper.before`; mode 700 preserved). Sanity before the
+    switch: the NEW wrapper answered `--service-status` against the then-running OLD
+    service (READY, gen e389deb8).
+  - Contract stop via the stand's `stop-service`: rc=0; owner/ready/registration markers
+    gone; CLOSED event + `closed-….json` record written; heartbeat frozen; old process
+    (gen e389deb8, started 2026-12-28) exited cleanly.
+  - Start via the stand's `open-project` (default no-git project): new generation
+    `5c8d53d5` STARTING→READY in 15 s on attempt 1; service PID 3922217 with the ENTIRE
+    classpath from the new install; paired native serve spawned from the pinned CLI;
+    registration present; heartbeat cadence 5 s (seq advancing); trace records the full
+    new-generation STARTING→READY path. The launcher wrapper/TUI tree was terminated
+    after verification; the detached service was measured unaffected (heartbeat kept
+    advancing, status READY). The desktop GUI family was untouched and stayed alive
+    throughout (Dec-28 P71 precedent: the front resumes on its own after a service
+    restart).
+- Observed, NOT caused by this change (different artifact — plugin JS vs server jar; the
+  plugin bytes and its install path are unchanged): the stand TUI reports
+  «writhelm-automatic-client-ui: the presentation composition is unavailable in this
+  host (Missing 'default' export in module …/plugin/build/src/generated/service.cjs)».
+  The TUI host itself renders; no prior TUI-composition receipt exists for this stand,
+  so this is an open stand/plugin question, left for the owner.
+- Follow-up finding (same bug class, NOT fixed — outside the approved scope): raw
+  check-then-`createDirectory` also exists at `LocalH1Runtime.kt:1055` (operational-root
+  `directory()`), `LocalSetup.kt:66,138`, `InstalledImportRuntime.kt:58` and
+  `NativeGit.kt:194`. Concurrency reachability of each needs its own analysis before
+  any fix proposal.
 
 ### Remaining owner decisions from this line (independent of the root cause)
 
