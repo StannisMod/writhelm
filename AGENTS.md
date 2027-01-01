@@ -64,6 +64,34 @@ Read README.md and the document relevant to the assigned task. Do not load all d
 - Follow the approved [launch/recovery contract](docs/contracts/launch-recovery.md). Do not claim
   platform support before its relevant acceptance checks pass.
 
+## Stand surfaces: GUI vs TUI vs service — never conflate them
+
+A live stand has exactly ONE persistent owner-facing surface: the **GUI**, the OpenCode
+desktop application. When the owner reports a problem «in the GUI» / «в GUI», it always
+means this surface, and the evidence must come from it:
+
+- **GUI** — Electron app `<stand>/desktop-bin/ai.opencode` (main/zygote/gpu/renderer
+  processes) rooted at `<stand>/gui-242/` (own `home/ config/ data/ session/`), talking
+  to its own `opencode-cli serve --service` under `gui-242/desktop/cli/<version>/`
+  (find the listener via `ss -ltn`). Evidence: `gui-242/data/opencode/log/opencode.log`
+  (its server log — writhelm RPC calls and their statuses land here) and
+  `gui-242/desktop/logs/<ts>/main.log` + `renderer.log` (writhelm toasts appear as
+  `[writhelm-toast]`). The writhelm plugin DOES compose in the GUI host (measured:
+  success toasts on 2026-12-29).
+- **TUI** — terminal host started only transiently by `<stand>/open-project` or
+  `installation/writhelm` (renders into the launcher's stdout via inheritIO; XDG roots
+  at stand root, so its CLI log is `data/opencode/log/opencode.log`). It dies with its
+  launcher tree and is normally not running. TUI-host plugin composition failures (e.g.
+  the `service.cjs` default-export error) are TUI artifacts and are never the answer to
+  a GUI report.
+- **service** — detached `dev.writhelm.service.AutomaticTestClientService` java child
+  (lifecycle/, heartbeat, `private/logs/service-trace.log`) plus its paired native
+  `opencode serve` child registered in `state/opencode/service.json`. Neither GUI nor TUI.
+
+Rule: for any owner report about the stand UI, gather GUI evidence first
+(`pgrep -af 'ai[.]opencode'`, `gui-242/**` logs). Substituting TUI or service checks for
+a GUI report is a measured, recurring error — do not repeat it.
+
 ## Public repository boundary
 
 Follow [docs/publication.md](docs/publication.md). This repository must never become an export of
