@@ -1,0 +1,123 @@
+# H1-SATELLITE-CLIENT-ADMISSION-001 — admission RPC на спутниковом серве (GUI), v1
+
+Дата: 2027-01-01. Статус: принято владельцем к реализации («Нужно пофиксить сразу для всего
+(и для gui, и для tui)», решение по вопросу фиксa admission в GUI, 2027-01-01).
+
+## Цель
+
+Поверхность import-owner (панель импорта/запуска исполнителя) вызывает
+`ClientAdmission.admitController` на **собственном серве интерфейса**. На десктопе этим сервом
+оказывается спутниковый серв приложения, который по дизайну satellite-ветки никогда не
+выполняет governed-ветку — единственное место, где RPC регистрировался. Требуется: одна
+реализация контракта admission, работающая на обеих поверхностях — GUI (спутник) и TUI
+(натативный серв, governed-ветка, уже работает и не меняется).
+
+## Измеренная причина (receipts: .private/contract-test-audit-001/env-runs/gui-scheduler-fix-root-cause.md)
+
+- Спутниковый серв GUI (sidecar): `admitController` → `rpc.unavailable` (RPC не зарегистрирован),
+  при этом `writhelm-planner-registration` на нём жив — satellite-ветка работает, отсутствует именно
+  admission. Шторм 3.7 запр/сек, 175k+ запросов в одном логе, ноль успехов.
+- Нативный серв: RPC зарегистрирован; но единственная реальная межсервер-попытка
+  (2026-12-29T12:58Z) упала `Session.NotFoundError` — сессия чата живёт на спутнике, делегировать
+  admission на нативный серв нельзя.
+- Все привязки GUI-чатов стенда созданы регистрационным путём (redeem), не admission; тосты
+  успехов в GUI — от approval/order поверхностей. Import-owner в GUI не работал никогда.
+- Честный settle (P1, control-plane-only) на полной инсталляции не применим — цикл ретраев
+  бесконечен (`isRpcUnavailable` совпадает только с `rpc.unavailable`).
+
+## Решение (дизайн)
+
+В `registerRegisteredSessionsRuntime` (спутниковый слой, registered-runtime.ts) регистрируется
+тот же контракт `ClientAdmission` для ровно тех чатов, которыми управляет собственная
+механика спутника:
+
+1. Валидация ввода — дословно как в governed-ветке (`sessionInput`: точная форма `{sessionID}`,
+   `userSessionID`).
+2. Binding из enrollment custody (`registeredSessionBinding`); отсутствие — честный отказ
+   «this chat is not a registered planner» (thrown error → rpc.internal у вызывающего, НЕ
+   retryable absence); транспортный отказ custody — «admission held».
+3. Живая сессия должна совпадать с регистрацией (`plannerLiveBinding` — та же дисциплина, что у
+   E4-гейтов, с тем же open-degradation при недоступности lookup: вызывающая сторона уже
+   проверила сессию своим `verify` до RPC).
+4. Конструкция спутникового worker-context (`ensureContext` = `ensureRegisteredWorkerContext`,
+   B2-механика, уже работающая на стенде) — приведение рантайма, без activation/выдачи
+   credential (registration уже записала binding).
+5. Ответ — тот же закрытый контракт `{kind:"governed-planning", role:"controller", sessionID,
+   projectId}`, который проверяет import-owner.
+6. P1-гейт (добавлен по измерению первого полного прогона): control-plane-only инсталляция
+   (A5, owner approval 2026-12-20) НЕ хостит admission RPC ни на одном серве — регистрация
+   выполняется только при `controlPlaneOnlyInstallation(root, serveDirectory)` = false
+   (валидный bootstrap, чей nativeRegistrationFile существует). Первый suite-прогон поймал
+   нарушение этого контракта (`native-primary.test.ts:1322` ✖ «the control-plane-only plugin
+   load…»); гейт восстанавливает контракт. На стенде гейт открыт: registration-файл
+   `state/opencode/service.json` существует (измерено, 165 байт).
+
+TUI/натативный путь не меняется: governed-ветка регистрирует RPC как раньше; на нативном серве
+satellite-ветка не выполняется. Отказ регистрации RPC деградирует до отсутствия RPC, никогда до
+срыва загрузки плагина (та же дисциплина, что у OwnerOrderRpc).
+
+## Область изменений
+
+- `adapters/opencode/src/registered-runtime.ts` — импорты `ClientAdmission`, `userSessionID`;
+  блок регистрации RPC после OwnerOrderRpc.
+- `adapters/opencode/tests/registered-runtime.test.ts` — два новых теста: admission для
+  registered live chat (точный контракт; unregistered/diverged/невалидный ввод → честные
+  отказы) и withhold на control-plane-only; фикстура `prepare(withBootstrap=true)` теперь
+  пишет registration-файл (полная инсталляция, как на стенде); счетчик RPC 1→2.
+
+Не меняются: governed-ветка, TUI-entry, GUI-бандл (dist), контракт RPC (primary-rpc.ts),
+native serve инсталляция плагина на стенде (его поведение не затронуто — satellite-ветка там
+не выполняется; обновление не развертывается на cache-install, чтобы не перезагружать
+работающий TUI-путь).
+
+## Критерии приёмки
+
+1. `tsc -p tsconfig.json` — 0 ошибок.
+2. Сфокусированные тесты зелёные: `build/tests/{registered-runtime,registered-workers,
+   registered-planning,registered-worker-hotswap,native-primary}.test.js` — 89/89 ✔
+   (свежий `/dev/shm` root 700, `--test-concurrency=1`; лог
+   `gui-satellite-admission-test-focused2.log` — включая P1-тест «the control-plane-only
+   plugin load…» ✔ и оба новых admission-теста ✔).
+3. Канонический node-suite: без новых падений против стабильного fail-set (baseline
+   `baseline-6b8cd1f2-mfjs.log`: 3 падения — native / retention-regression / link-route).
+   Известный дрейф baseline, существовавший до этого фикса: removed=6 — переименования
+   review-display тестов (`72769789`, Dec 27, P65), у каждого есть ✔-эквивалент в added.
+   Первый прогон suite поймал нарушение P1-контракта этим фиксом (1 new-failure) — гейт
+   добавлен, второй прогон должен показать new-failures=[].
+4. Стенд import-001-live — хирургический деплой атомарной записью в `p70-plugin-fix/build/src/
+   registered-runtime.js`: артефакт = текущий файл стенда (baseline Dec 29 18:23, эпоха
+   `a90aeb1c`) + ровно четыре правки фикса (3 импорта + admission-блок с P1-гейтом,
+   байт-в-байт из протестированной сборки репо). НЕ repo HEAD build: тот дополнительно несёт
+   неразвёрнутые на стенде frontier-holds из `6c86abeb` (Dec 30) — вне скоупа этого фикса;
+   проверено измерением: diff(артефакт, repo build) = ровно 3 frontier-хунки и ничего больше.
+   Артефакт
+   `.private/contract-test-audit-001/env-runs/gui-satellite-admission-deploy-registered-runtime.js`
+   (sha256 94274b7799ad6ba0…), `node --check` OK, оба admission-теста прогнаны против
+   стендо-подобного дерева (сборка стенда + патч, текущие тесты): ✔ 2/2.
+   - пробник `admitController` с невалидным вводом → `rpc.invalid_input` (RPC зарегистрирован),
+     не `rpc.unavailable`;
+   - шторм 400 прекращается: 200 и контракт при зарегистрированном чате, либо честный отказ
+     без ретраев (importOwner ретраит только `rpc.unavailable` — измерено, presentation-core:179);
+   - TUI-путь не затронут: натативный серв не перезагружался, его плагин (cache-install) не менялся;
+   governed-ветка не вызывает satellite-runtime (единственный вызов `registerSatelliteRegisteredRuntime`
+   — primary-server.ts:113, спутниковая ветка; измерено grep).
+
+## Receipts
+
+- `.private/contract-test-audit-001/env-runs/gui-scheduler-fix-root-cause.md` — измеренная
+  корневая причина.
+- `.private/contract-test-audit-001/env-runs/gui-scheduler-fix-rpc-probes.txt` — RPC-пробники
+  до фикса.
+- `.private/contract-test-audit-001/env-runs/gui-satellite-admission-test-focused.log` —
+  первый сфокусированный прогон (43/43, до P1-гейта).
+- `.private/contract-test-audit-001/env-runs/gui-satellite-admission-test-suite.log` —
+  первый канонический suite: поймал нарушение P1-контракта (1 new-failure) — доказательство,
+  что верификация работала.
+- `.private/contract-test-audit-001/env-runs/gui-satellite-admission-test-focused2.log` —
+  сфокусированный прогон с гейтом (89/89 ✔, включая P1-тест).
+- `.private/contract-test-audit-001/env-runs/gui-satellite-admission-test-suite2.log` —
+  канонический node-suite с гейтом.
+- `.private/contract-test-audit-001/env-runs/gui-satellite-admission-deploy-registered-runtime.js` —
+  хирургический деплой-артефакт с P1-гейтом (sha256 94274b7799ad6ba0…).
+- Далее (после деплоя): пробники после фикса и замеры шторма
+  `gui-satellite-admission-deploy-receipt.txt`.
