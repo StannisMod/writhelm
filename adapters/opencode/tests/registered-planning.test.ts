@@ -26,8 +26,9 @@ import { ApprovalDelivery } from "../src/approval-delivery.js"
 import { NativeOwnerOrder } from "../src/native-owner-order.js"
 import { OrderOpenDelivery, openOrderPanelByTarget } from "../src/order-open-delivery.js"
 import { contextJSON } from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
-const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+const base =nativeTestRoot()
 
 const id = (n: number) => `00000000-0000-4000-a000-${n.toString(16).padStart(12, "0")}`
 const token = (storeId: string, credentialId: string) => `wh1.${storeId}.${credentialId}.${randomBytes(32).toString("base64url")}`

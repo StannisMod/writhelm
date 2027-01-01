@@ -24,12 +24,13 @@ import { OrderOpenDelivery } from "../src/order-open-delivery.js"
 import { NativeLaunchAdmission } from "../src/native-launch-admission.js"
 import type { NativeCredentialRegistry } from "../src/native-credentials.js"
 import { contextJSON } from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const require=createRequire(import.meta.url),id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
 const sha=(raw:string)=>createHash("sha256").update(raw).digest("hex")
 const pause=()=>new Promise(resolve=>setImmediate(resolve))
 test("built owner panel requires explicit exact native selection; same persisted choice admits/restores launch scope",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"owner-ui-")),work=path.join(area,"work"),root=path.join(area,"private")
   await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
   const session={key:"sidecar\nses_owner_ui",id:"ses_owner_ui",server:{id:"sidecar"},directory:work,project:{worktree:work}}
@@ -140,7 +141,7 @@ test("built owner panel requires explicit exact native selection; same persisted
 })
 
 test("built GUI opens an already-selected order panel only on explicit open intent, acks once and never reopens after manual close",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"owner-open-intent-ui-")),work=path.join(area,"work"),root=path.join(area,"private")
   await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
   const session={key:"sidecar\nses_owner_open_intent",id:"ses_owner_open_intent",server:{id:"sidecar"},directory:work,project:{worktree:work}}
@@ -245,7 +246,7 @@ test("built GUI opens an already-selected order panel only on explicit open inte
 })
 
 test("P71 already-selected order panel offers service launch; bridge validates CAS and wakes the serve-side order RPC exactly once",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"owner-launch-ui-")),work=path.join(area,"work"),root=path.join(area,"private")
   await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
   const session={key:"sidecar\nses_owner_launch_ui",id:"ses_owner_launch_ui",server:{id:"sidecar"},directory:work,project:{worktree:work}}
@@ -354,7 +355,7 @@ test("P71 already-selected order panel offers service launch; bridge validates C
 })
 
 test("P72 selected order panel renders the live implementation status block from the serve status RPC",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"owner-status-ui-")),work=path.join(area,"work"),root=path.join(area,"private")
   await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
   const session={key:"sidecar\nses_owner_status_ui",id:"ses_owner_status_ui",server:{id:"sidecar"},directory:work,project:{worktree:work}}

@@ -17,6 +17,7 @@ import { NativePassiveWorkers } from "../src/native-passive-worker.js"
 import { receiverCreatePermissions } from "../src/native-initial.js"
 import { NativeResultRetention, NativeCandidateAssembly, NativeCandidateTests, runCandidateChecks, advanceCandidateDelivery } from "../src/native-result-retention.js"
 import { listenNativeTransport } from "../src/native-transport.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
 test("reservation source proof reads only the exact retained input ref without creating a receiver or retention effect",async()=>{
@@ -168,7 +169,7 @@ test("candidate objects preserve unrelated work and publication uses exact candi
   assert.equal(await checks.readyForReview(candidate,id(412)),false)
 })
 async function fixture(splitHost=false){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"passive-")),source=path.join(root,"source"),parent=path.join(root,"areas")
   await fs.mkdir(source);await fs.mkdir(parent,{mode:0o700})
   git(source,"init","-b","main");await fs.writeFile(path.join(source,"score.txt"),"score=0\n")

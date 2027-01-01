@@ -17,6 +17,7 @@ import path from "node:path"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {contextJSON} from "../src/native-context-codec.js"
 import {NativeControllerRestoration} from "../src/native-controller-restoration.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 test("session-scoped extraction ignores another profile but rejects its own uncorrelated generation",async()=>{
   const hooks=new Map<string,Array<(event:any)=>Effect.Effect<any,any,any>>>()
@@ -119,7 +120,7 @@ test("dispatcher references close with Scope; missing/replaced runtime and uncor
 })
 
 test("automatic controller context is chat-bound, holds absent profiles/foreign identities and closes with its host Scope",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"automatic-controller-context-"))
   const root=path.join(area,"private"),workRoot=path.join(area,"source")
   await fs.mkdir(workRoot);await fs.mkdir(root,{mode:0o700})

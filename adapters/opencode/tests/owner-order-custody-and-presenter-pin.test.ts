@@ -23,6 +23,7 @@ import { NativeOwnerOrder, OwnerOrderHold } from "../src/native-owner-order.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { ReviewDraftStore, type DraftScope } from "../src/review-drafts.js"
 import { contextJSON } from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id = (n: number) => `00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
 const held = (code: string) => (e: unknown) => e instanceof OwnerOrderHold && e.code === code
@@ -35,7 +36,7 @@ const selection = (proposalId = id(9)) => ({ proposalId, planRefJSON: planRef,
   tasks: [{ taskJSON: taskRef(4), after: [] }, { taskJSON: taskRef(5), after: [id(4)] }] })
 
 async function orderFixture() {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base, "explicit protected Linux test root required")
+  const base =nativeTestRoot()
   const root = await fs.mkdtemp(path.join(base, "owner-order-pin-"))
   const work = path.join(root, "work"); await fs.mkdir(work, { mode: 0o700 })
   const custodyRoot = path.join(root, "order")
@@ -126,7 +127,7 @@ const bundleItemId = bundleData.request.payload.packet.items[0].id
 
 /** Real Linux protected profile files with a synthetic credential; loopback service stub. */
 async function presenterFixture() {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base, "explicit protected Linux test root required")
+  const base =nativeTestRoot()
   const temp = await fs.mkdtemp(path.join(base, "presenter-pin-"))
   const projectDirectory = path.join(temp, "project"); await fs.mkdir(projectDirectory, { mode: 0o700 })
   const session: Session = { key: "sidecar\nsynthetic", id: "synthetic", server: "sidecar",
@@ -238,7 +239,7 @@ test("API-06 pin: changes-required carries nonblank comments under exact item ID
 
 test("API-06 pin: a changed request or packet isolates the locally prepared draft answer on real custody", async t => {
   if (process.platform !== "linux") return t.skip("Linux custody adapter")
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base, "explicit protected Linux test root required")
+  const base =nativeTestRoot()
   const root = await fs.mkdtemp(path.join(base, "draft-pin-"))
   try {
     const work = path.join(root, "work"); await fs.mkdir(work, { mode: 0o700 })

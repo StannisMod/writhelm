@@ -18,9 +18,10 @@ import { NativeCandidateReviewLifecycle } from "../src/native-candidate-review.j
 import { restoreRetainedWorkerSessions } from "../src/native-worker-coordinator.js"
 import { LinuxGitWitness } from "../src/linux-git-witness.js"
 import { contextJSON } from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const run = promisify(execFile)
-const base = process.env.WRITHELM_NATIVE_TEST_ROOT!
+const base =nativeTestRoot()
 assert.ok(base, "WRITHELM_NATIVE_TEST_ROOT must be provided for the execution-isolation contract pins")
 const hex64 = (raw: string) => createHash("sha256").update(raw, "utf8").digest("hex")
 const uuid = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`

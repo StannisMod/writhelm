@@ -15,6 +15,7 @@ import { registerTuiPresentation, type TuiPresentation } from "../src/tui-presen
 import entry from "../src/primary-tui.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { ImportPresentation, PlannerRegistrationIpc } from "../src/contracts.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 /** Bounded wait for a positive condition (the gui-planner-registration measurement
  * discipline: positive claims wait for their condition; negative claims wait a real-time
@@ -56,7 +57,7 @@ interface TuiFixtureOptions {
  * appearing or clearing with zero polling) are real effect re-runs, not manual
  * re-invocations. */
 const tuiFixture = (options: TuiFixtureOptions) => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const sessions: SessionFixture[] = (options.sessions ?? []).map(session => ({ ...session }))
   const projects = options.projects ?? []
   const workDirectory = options.location?.directory ?? projects[0]?.canonical ?? "/synthetic/tui-work"
@@ -266,7 +267,7 @@ const tuiFixture = (options: TuiFixtureOptions) => {
  * pattern): a valid trusted bootstrap whose named native registration file is exactly
  * ENOENT — the marker that names this installation control-plane-only. */
 const controlPlaneOnlyRoot = async (serveDirectory: string) => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-cpo-"))
   const root = path.join(area, "primary")
   await fs.mkdir(root, { mode: 0o700 })
@@ -327,7 +328,7 @@ test("fail-closed through the default entry: the host's own session.new stays th
 })
 
 test("P2 on a stub context: session.created redemption projects registration.<sesID> into the TUI store with zero polls", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-p2-"))
   const projectDirectory = path.join(area, "project")
   await fs.mkdir(projectDirectory)
@@ -369,7 +370,7 @@ test("P2 on a stub context: session.created redemption projects registration.<se
 })
 
 test("a refused redemption surfaces the persistent banner; downgrade writes the store and a resolved retry clears it", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-banner-"))
   const projectDirectory = path.join(area, "project")
   await fs.mkdir(projectDirectory)
@@ -431,7 +432,7 @@ test("a refused redemption surfaces the persistent banner; downgrade writes the 
 })
 
 test("the seam serves the per-contract facades over the in-process dispatch (the T3 seam)", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-seam-"))
   const projectDirectory = path.join(area, "project")
   await fs.mkdir(projectDirectory)
@@ -481,7 +482,7 @@ test("the seam serves the per-contract facades over the in-process dispatch (the
 })
 
 test("admitController=0 on a control-plane-only stub while the service is down: the import surface settles honestly", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-cpo-flow-"))
   const serveDirectory = path.join(area, "serve")
   await fs.mkdir(serveDirectory, { mode: 0o700 })
@@ -513,7 +514,7 @@ test("admitController=0 on a control-plane-only stub while the service is down: 
 })
 
 test("the offer is a modal DialogSelect shown exactly once per session key, availability-gated", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-offer-"))
   const projectDirectory = path.join(area, "project")
   await fs.mkdir(projectDirectory)
@@ -583,7 +584,7 @@ test("the offer is a modal DialogSelect shown exactly once per session key, avai
 })
 
 test("no offer without an available installation and no offer for a chat created before this process", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-offer-gates-"))
   const projectDirectory = path.join(area, "project")
   await fs.mkdir(projectDirectory)
@@ -623,7 +624,7 @@ test("no offer without an available installation and no offer for a chat created
 })
 
 test("a restored chat's failed startup registration softens through the redemption retry that records the outcome", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-restored-"))
   const projectDirectory = path.join(area, "project")
   await fs.mkdir(projectDirectory)
@@ -654,7 +655,7 @@ test("a restored chat's failed startup registration softens through the redempti
 })
 
 test("the default entry composes the soft model: a failed registration navigates to the ordinary chat and the banner takes over", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "tui-default-"))
   const projectDirectory = path.join(area, "project")
   await fs.mkdir(projectDirectory)

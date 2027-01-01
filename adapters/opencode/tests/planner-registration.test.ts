@@ -14,8 +14,9 @@ import { plannerRegistrationInput, registerPlannerSession, plannerProjectInput, 
   redeemPlannerSession, beginSessionRedemption, markSessionRedemptionStarted, settleSessionRedemption,
   awaitSessionRedemption, clearSessionRedemptions, serviceHealthSnapshot, resetServiceHealth,
   probeServiceHealth, registerPlannerRegistrationRpc, controlPlaneOnlyInstallation } from "../src/planner-registration-server.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
-const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+const base=nativeTestRoot()
 
 interface ServiceCall {url:string;proof:string|undefined;authorization:string|undefined;body:unknown}
 

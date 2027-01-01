@@ -8,12 +8,13 @@ import * as fs from "node:fs/promises"
 import path from "node:path"
 import { NativeSessionCreation } from "../src/native-session-creation.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 type Observed=Readonly<{id:string;location:Readonly<{directory:string}>;parentID?:string;fork?:unknown;revert?:unknown;
   permissions?:ReadonlyArray<{action:string;resource:string;effect:"allow"|"ask"|"deny"}>}>
 
 async function fixture(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"chat-creation-")),directory=path.join(area,"work")
   await fs.mkdir(directory)
   const root=path.join(area,"creations"),custody=new LinuxNativeCustody(root,[directory])

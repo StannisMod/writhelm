@@ -39,7 +39,7 @@ function findToolchainRoot():string|undefined{
 }
 
 const W:string|undefined=findToolchainRoot()
-const base = process.env.WRITHELM_NATIVE_TEST_ROOT!;assert.ok(base,"explicit protected Linux test root required")
+const base =nativeTestRoot()
 
 /** ONE master staged copy for the whole test file (no 126 MiB copy per test). Permissions normalized
  * on the COPY only. A deterministic broken 54-byte bin/npm shim (referencing nonexistent ../lib/cli.js)
@@ -255,6 +255,7 @@ const createHashHex=(value:string)=>{
   return requireCreateHash(value)
 }
 import {createHash as nodeCreateHash} from "node:crypto"
+import {nativeTestRoot} from "./native-test-root.js"
 const requireCreateHash=(value:string)=>nodeCreateHash("sha256").update(value).digest("hex")
 
 test("AC4: pin still rejects group-writable node/npm (mode & 0o022 != 0) before execution and npm discovery error gives owner guidance",async(t)=>{

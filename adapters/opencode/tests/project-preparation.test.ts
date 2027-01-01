@@ -31,6 +31,7 @@ import {OwnerOrderHold,NativeOwnerOrder} from "../src/native-owner-order.js"
 import {OrderOpenDelivery} from "../src/order-open-delivery.js"
 import type {NativeCredentialRegistry} from "../src/native-credentials.js"
 import type {ProjectCheckProfile} from "../src/native-project-checks.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const scope:PreparationScope={storeId:randomUUID(),projectId:randomUUID(),controllerId:randomUUID(),sessionID:"ses_preparation_unit",root:"/unused/private",
   workRoot:"/unused/source",worktreeParent:"/unused/areas",repositoryId:randomUUID()}
@@ -159,7 +160,7 @@ test("known admission rate limit retries exact graph bytes, never a new operatio
   assert.equal(unknownCalls,1)
 })
 async function fixture(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base,"explicit protected Linux test root required")
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"project-preparation-unit-")),workRoot=path.join(root,"source"),worktreeParent=path.join(root,"areas")
   await fs.mkdir(workRoot);await fs.mkdir(worktreeParent)
   const call=promisify(execFile)
@@ -710,7 +711,7 @@ test("cycle recovery_status reads live workerRecovery fields from getContext",as
 })
 
 test("cycle request_launch_order openOnly reopens existing order without new proposal and recovery_status exposes launchOrder and dispatchFrontiers",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"cycle-order-open-")),work=path.join(area,"work")
   await fs.mkdir(work,{mode:0o700})
   const orderCustody=new LinuxNativeCustody(path.join(area,"owner-orders"),[work])
@@ -947,7 +948,7 @@ test("cycle preparation tools delegate work, knowledge, input and signal from pe
 })
 
 async function nonGitFixture(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base,"explicit protected Linux test root required")
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"project-preparation-nogit-")),workRoot=path.join(root,"source"),worktreeParent=path.join(root,"areas")
   await fs.mkdir(workRoot);await fs.mkdir(worktreeParent)
   const call=promisify(execFile)

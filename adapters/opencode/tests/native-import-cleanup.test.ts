@@ -12,6 +12,7 @@ import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {loadNativeImportCleanup,type PreparedImportCleanup} from "../src/native-import-cleanup.js"
 import type {NativeImportGit} from "../src/native-import-git.js"
 import {listenNativeTransport} from "../src/native-transport.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const exec=promisify(execFile)
 const hash=(bytes:Uint8Array)=>createHash("sha256").update(bytes).digest("hex")
@@ -21,7 +22,7 @@ const text=(s:string)=>Buffer.concat([number(Buffer.byteLength(s)),Buffer.from(s
 const blob=(b:Buffer)=>Buffer.concat([number(b.length),b])
 
 async function fixture(crash=false) {
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT
+  const base=nativeTestRoot()
   assert.ok(base,"explicit protected Linux test root required")
   const root=await fs.mkdtemp(path.join(base,"cleanup-control-"))
   const source=path.join(root,"source"),recovery=path.join(root,"recovery"),originals=path.join(root,"originals")
@@ -100,7 +101,7 @@ test("private control executes canonical prepared mixed cleanup and retains immu
   }finally{await t.listener.close()}
 })
 test("cleanup bootstrap records are digest-keyed; the newest valid record is selected",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT
+  const base=nativeTestRoot()
   assert.ok(base,"explicit protected Linux test root required")
   const root=await fs.mkdtemp(path.join(base,"cleanup-bootstrap-"))
   const source=path.join(root,"source"),originals=path.join(root,"originals"),recovery=path.join(root,"recovery")

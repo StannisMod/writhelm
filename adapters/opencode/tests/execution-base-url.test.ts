@@ -18,6 +18,7 @@ import {ProjectPreparation,preparationIdentity,type PreparationScope} from "../s
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {LinuxGitWitness} from "../src/linux-git-witness.js"
 import {contextJSON} from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const internalHttp = "http://litellm.appfactory-system.k8s.maaip.selectel.org/v1"
 const acceptedBaseURLs:ReadonlyArray<string|null>=[null,"https://api.example.com/v1",internalHttp,"http://127.0.0.1:18321/v1","http://[::1]:18321/v1"]
@@ -110,7 +111,7 @@ test("NativeContextExtraction constructor uses the same validator and never mask
 })
 
 test("native-initial provision, prepare and admitModel accept internal http baseURL and enforce exact event.baseURL match",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"exec-baseurl-initial-")),work=path.join(root,"work");await fs.mkdir(work)
   const instructions:Array<{key:string;value:string}>=[]
   const hooks=new Map<string,(e:any)=>Promise<void>>()
@@ -197,7 +198,7 @@ test("NativeContextExtraction real Effect model.request hook binds http baseURL 
 })
 
 test("prepare_project executionDeployment held reason preserves specific code, redacts wh1.*, keeps compaction code and accepts internal http",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"exec-baseurl-prep-")),workRoot=path.join(area,"source"),worktreeParent=path.join(area,"areas")
   await fs.mkdir(workRoot);await fs.mkdir(worktreeParent)
   const call=promisify(execFile)

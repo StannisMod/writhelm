@@ -11,10 +11,11 @@ import {createServer} from "node:net"
 import {listenNativeTransport} from "../src/native-transport.js"
 import {NativeImportGit,importGitContext,type ImportGitPlan} from "../src/native-import-git.js"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
+import {nativeTestRoot} from "./native-test-root.js"
 const exec=promisify(execFile)
 const hash=(b:string|Uint8Array)=>createHash("sha256").update(b).digest("hex")
 async function fixture(dirtyOwned=false,algorithm="sha1",nested=false){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"import-git-")),repository=path.join(root,"source")
   await fs.mkdir(repository,{mode:0o700})
   const source=nested?path.join(repository,"docs"):repository

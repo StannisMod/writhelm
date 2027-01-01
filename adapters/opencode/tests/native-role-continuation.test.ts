@@ -8,6 +8,7 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const sessionID="ses_role"
 const initial=():RoleProgress=>({assignmentId:"00000000-0000-0000-0000-000000000001",executionGeneration:"0",
@@ -305,7 +306,7 @@ test("register keeps the single idle hook and its dispose closes continuation st
 })
 
 test("unknown dispatch remains held in real protected custody after reopen and canonical progress",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"role-continuation-")),work=path.join(root,"work")
   await fs.mkdir(work)
   const target=path.join(root,"private")
@@ -319,7 +320,7 @@ test("unknown dispatch remains held in real protected custody after reopen and c
   assert.equal(await restored.idle(idle),"dispatch-unknown");assert.equal(sends,1)
 })
 test("real custody serializes competing retries only after durable definitive non-send evidence",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"role-non-send-")),work=path.join(root,"work")
   await fs.mkdir(work)
   const target=path.join(root,"private"),first=new LinuxNativeCustody(target,[work]);await first.initialize()
@@ -344,7 +345,7 @@ test("real custody serializes competing retries only after durable definitive no
 })
 
 test("executed:false ECONNRESET after a fsynced effect never grants non-send retry on two recoveries",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"role-started-effect-")),work=path.join(root,"work")
   await fs.mkdir(work)
   const target=path.join(root,"private"),effectFile=path.join(root,"effect.jsonl")

@@ -10,6 +10,7 @@ import {contextJSON} from "../src/native-context-codec.js"
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import {spawnSync} from "node:child_process"
+import {nativeTestRoot} from "./native-test-root.js"
 const id="00000000-0000-0000-0000-000000000001"
 const scope={storeId:id,projectId:id,sessionID:"ses_language_fixture",requestId:id,requestDigest:"a".repeat(64),packetDigest:"b".repeat(64)}
 const packet={items:[{id}],presentations:[{language:"ru",sourceLanguage:"en",items:[{itemId:id,title:"Правило",text:"Полный текст."}]}]}
@@ -49,7 +50,7 @@ test("source declaration is immutable, exact-chat/version bound and contains no 
   assert.equal(await store.interfaceLanguage(scope.storeId,scope.projectId,"ses_other"),undefined)
 })
 test("trusted stdin provisioning binds the original bootstrap and cannot rewrite a language declaration",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"display-declaration-")),root=path.join(area,"private"),work=path.join(area,"work")
   await fs.mkdir(root,{mode:0o700});await fs.mkdir(work)
   const bootstrap=new LinuxNativeCustody(path.join(root,"bootstrap"),[work]);await bootstrap.initialize()
@@ -66,7 +67,7 @@ test("trusted stdin provisioning binds the original bootstrap and cannot rewrite
   assert.equal(await bootstrap.read("automatic-bootstrap","current"),original)
 })
 test("WF-12 source declaration bytes carrying a foreign chat scope under another scope key refuse on real LinuxNativeCustody",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"display-scope-foreign-")),root=path.join(area,"private"),work=path.join(area,"work")
   await fs.mkdir(root,{mode:0o700});await fs.mkdir(work)
   const custody=new LinuxNativeCustody(path.join(root,"display"),[work]);await custody.initialize()

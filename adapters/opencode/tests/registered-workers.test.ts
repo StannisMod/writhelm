@@ -22,8 +22,9 @@ import { controllerNativeCustodyDir, migrateLegacySatelliteCustody, recoverRegis
   registeredStatus, satelliteRegisteredAssignment, waitForSatelliteWorkerContext } from "../src/registered-workers.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { boundedWorkChannel, LinuxWorkRequestCustody, type NativeWorkCredentialResolver } from "../src/connected-tools.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
-const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+const base =nativeTestRoot()
 
 const id = (n: number) => `00000000-0000-4000-a000-${n.toString(16).padStart(12, "0")}`
 const token = (storeId: string, credentialId: string) => `wh1.${storeId}.${credentialId}.${randomBytes(32).toString("base64url")}`

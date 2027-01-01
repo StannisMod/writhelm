@@ -13,6 +13,7 @@ import { planningKnowledgeReads, registerConnectedWorkTools } from "../src/conne
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
 const project=id(2),session="ses_read_projection",signal=new AbortController().signal
@@ -92,7 +93,7 @@ test("rate retry never refreshes denied sources, loops indefinitely or ignores c
 })
 
 test("real protected reference files reopen without source cache or process-local token maps",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await mkdtemp(path.join(base,"read-reference-")),work=path.join(root,"work")
   await mkdir(work)
   const target=path.join(root,"references"),f=harness(),material=fixture.data.materials[0]

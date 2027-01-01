@@ -10,10 +10,11 @@ import {execFile} from "node:child_process"
 import {promisify} from "node:util"
 import {OpenCode} from "@opencode/client"
 import {Service} from "@opencode/client/service"
+import {nativeTestRoot} from "./native-test-root.js"
 
 test("pinned native HTTP hook refuses exhausted budget before loopback provider dispatch",
   {skip:!process.env.WRITHELM_NATIVE_CLI,timeout:120000},async()=>{
-    const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+    const base=nativeTestRoot()
     const root=await fs.mkdtemp(path.join(base,"native-budget-")),work=path.join(root,"project"),plugin=path.join(root,"plugin")
     for(const directory of [work,plugin,...["home","config/opencode","data","state/opencode","cache","runtime"].map(p=>path.join(root,p))])
       await fs.mkdir(directory,{recursive:true,mode:0o700})

@@ -7,9 +7,10 @@ import { createHash } from "node:crypto"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { LinuxWorkRequestCustody } from "../src/connected-tools.js"
 import { prepareNativePeerProofs } from "../src/native-bootstrap-secrets.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 test("Linux custody requires initialization, retains originals and checks links/permissions on reopen", async () => {
-  const configured = process.env.WRITHELM_NATIVE_TEST_ROOT
+  const configured =nativeTestRoot()
   assert.ok(configured)
   await fs.mkdir(configured, { recursive: true })
   const area = await fs.mkdtemp(path.join(configured, "native-custody-"))
@@ -62,7 +63,7 @@ test("Linux custody requires initialization, retains originals and checks links/
 })
 
 test("one custody instance serializes concurrent witnesses without weakening the cross-instance filesystem lock",async()=>{
-  const configured=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(configured)
+  const configured=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(configured,"native-write-")),work=path.join(area,"work"),root=path.join(area,"private")
   await fs.mkdir(work)
   const custody=new LinuxNativeCustody(root,[work]);await custody.initialize()
@@ -76,7 +77,7 @@ test("one custody instance serializes concurrent witnesses without weakening the
 })
 
 test("a foreign diagnostic probe blocks cursor publication without erasing existing observations",async()=>{
-  const configured=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(configured)
+  const configured=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(configured,"diagnostic-probe-")),work=path.join(area,"work")
   await fs.mkdir(work)
   const root=path.join(area,"diagnostics"),custody=new LinuxNativeCustody(root,[work]);await custody.initialize()

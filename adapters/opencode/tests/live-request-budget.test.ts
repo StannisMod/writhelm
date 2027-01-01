@@ -5,6 +5,7 @@ import {LiveRequestBudget} from "./live-request-budget.js"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import * as fs from "node:fs/promises"
 import path from "node:path"
+import {nativeTestRoot} from "./native-test-root.js"
 const policy={allowanceId:"H1-CLOSE-REMAINING-001-v1",limit:20,providerID:"synthetic",modelID:"offline"}
 const input={sessionID:"ses_budget",model:{providerID:"synthetic",id:"offline"},kind:"primary"}
 function fixture(){
@@ -44,7 +45,7 @@ test("a frozen effort refuses missing or changed variants and cannot be widened 
   await assert.rejects(()=>new LiveRequestBudget(store,policy).claim(input,"http"),/collision/)
 })
 test("independent protected custody instances share one non-refundable allowance",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"live-budget-")),work=path.join(root,"work")
   await fs.mkdir(work)
   const one=new LinuxNativeCustody(path.join(root,"private"),[work]),two=new LinuxNativeCustody(path.join(root,"private"),[work])

@@ -12,8 +12,9 @@ import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {LinuxWorkRequestCustody} from "../src/connected-tools.js"
 import {openProtected,type ProtectedFiles} from "../src/protected.js"
 import {credential,verifier} from "../src/helper.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
-const base=process.env.WRITHELM_NATIVE_TEST_ROOT!
+const base=nativeTestRoot()
 assert.ok(base,"explicit protected Linux test root required (WRITHELM_NATIVE_TEST_ROOT)")
 
 /** Exact refusal raised by nativeUnavailable() in native-runtime-client.ts. */

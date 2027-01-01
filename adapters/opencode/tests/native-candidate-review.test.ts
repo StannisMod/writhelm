@@ -7,10 +7,11 @@ import path from "node:path"
 import { createHash } from "node:crypto"
 import { NativeCandidateReviewLifecycle } from "../src/native-candidate-review.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const project="10000000-0000-4000-8000-000000000001",review="10000000-0000-4000-8000-000000000002",assignment="10000000-0000-4000-8000-000000000003"
 async function fixture(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"review-lifecycle-")),source=path.join(root,"source");await fs.mkdir(source)
   const custody=new LinuxNativeCustody(path.join(root,"native"),[source]);await custody.initialize()
   const ticket={formatVersion:1,projectId:project,reviewId:review,contextId:review,assignment:{assignmentId:assignment,generation:0},

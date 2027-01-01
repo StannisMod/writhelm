@@ -17,6 +17,7 @@ import { Inputs, reply, type Session, type Reply } from "../src/contracts.js"
 import { contextJSON } from "../src/native-context-codec.js"
 import {httpImport} from "../src/wire.js"
 import { approvalReference, type ExactLink } from "../src/link.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const fixtureRaw=await fs.readFile(new URL("../../tests/fixtures/bundle.json",import.meta.url),"utf8")
 const request=JSON.parse(fixtureRaw).data.request
@@ -58,7 +59,7 @@ test("import transport never retries commands, authority failures, other errors 
   assert.equal(calls,1)
 })
 async function fixture(bundleRaw=fixtureRaw){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"approval-")),root=path.join(area,"private"),work=path.join(area,"project")
   await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
   const session=(name:string):Session=>({key:`sidecar\nses_${name}`,id:`ses_${name}`,server:"sidecar",directory:work,projectRoot:work})

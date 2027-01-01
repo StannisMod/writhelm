@@ -114,3 +114,27 @@ PanelSurfaceChild (bogus root) — exit=2 и stdout «armed» неизменны
 `catch(_:Exception)` не ловит Error — NoClassDefFoundError улетает в JVM-обработчик.
 Targeted Gradle: **26 тестов, 0 падений, exit 0**. Ресипт:
 `followups001-diag-fix-receipt.txt`.
+
+## Исполнение пунктов 3+4 — самосоздаваемые корни /dev/shm (2027-01-02, всё измерено)
+
+Пункт 3: сеттера `WRITHELM_NATIVE_TEST_ROOT` в репо нет (корень подаёт запускающий; прошлые
+прогоны подавали `/tmp/…`), конвенция — свежие `/dev/shm` 700 (H1-TUI-PARITY :82-83,185-190).
+По оговорке таски пункт слит с пунктом 4: дефолт закреплён за /dev/shm конструктивно.
+
+Пункт 4: новый `tests/native-test-root.ts` — явный env всегда побеждает (каноническая форма
+раннера неизменна); без env каждый тест-процесс самосоздаёт свой свежий корень
+(`mkdtemp` /dev/shm, 0700), публикует его обратно в `process.env` (дети с
+`{...process.env}` делят тот же корень, как и раньше) и убирает за собой на exit
+(раннерский корень не трогается); не-Linux без env — явная ошибка, не тихий /tmp-fallback.
+Механика: 123 строки-читателя в 54 файлах (включая 6 файлов с именем `baseRoot`); оба
+`WRITHELM_NATIVE_CLI`-файла уже скипаются без env. Найдены и починены при правке: импорт,
+попавший в многострочные import (planner-registration, owner-model-selection) и в
+template-literal дочернего скрипта (import-panel — маркер перенесён в module scope,
+шаблонный ребёнок корень получает подстановкой/env, не чтением).
+
+Измерения: `tsc6` 0 ошибок; **suite без единого WRITHELM_-env** — проходит, fail-set ровно
+стабильные 3, новых падений нет, CLI-тесты скипаются, `/dev/shm` чист до и после
+(самосозданные корни удаляются); **канонический suite с env** — fail-set 3==3,
+new-failures=[], healed=[], flips=0 против baseline (GATE: FAIL — только известный
+предсуществующий дрейф review-display-переименований из `72769789`). Ресипт:
+`followups001-testroots-receipt.txt`, логи `followups001-{noenv,canonical}-suite.log`.

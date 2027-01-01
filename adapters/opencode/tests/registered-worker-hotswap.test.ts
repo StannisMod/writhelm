@@ -19,12 +19,13 @@ import * as baseRw from "../src/registered-workers.js"
 import type {RegisteredWorkerContext,RegisteredWorkerDelegates} from "../src/registered-workers.js"
 import type {CandidateDeliveryProfile} from "../src/native-result-retention.js"
 import {contextJSON} from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 type RwModule=typeof import("../src/registered-workers.js")
 
 test("AC6 hot-swap: two module generations share globalThis context, rebind provisionExecution/canonicalCandidate/prepare_checks to gen2, with zero custody/permission writes and zero timers",async t=>{
   if(process.platform!=="linux")return t.skip("Linux hot-swap custody test")
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
 
   // Fresh ESM module instances via query strings = two real evaluations of registered-workers.ts in one process.
   const importGen=async(tag:string):Promise<RwModule>=>

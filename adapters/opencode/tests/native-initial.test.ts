@@ -22,10 +22,11 @@ import { contextJSON } from "../src/native-context-codec.js"
 import { listenNativeTransport } from "../src/native-transport.js"
 import { createServer } from "node:net"
 import { provisionExecutionDeployment } from "../src/primary-bootstrap.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
 async function fixture(template="executor-v1",serviceRechecksAccess=false,armBeforeDispatch=false,assignedReceiver=false,nativePermissionClient?:OpenCodeClient,legacyDenyAll=false,staged=false,generation=0,nativeVersion="2.2.5",reconcileHeld?:(sessionID:string)=>Promise<void>){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"initial-")),work=path.join(root,"work");await fs.mkdir(work)
   const hooks=new Map<string,(e:any)=>Promise<void>>(),instructions:Array<{key:string;value:string}>=[],messages:any[]=[]
   const binding={family:"assignment-bindings",key:{projectId:id(1),assignmentId:id(2),generation},digest:"a".repeat(64)}
@@ -1188,7 +1189,7 @@ test("active native monetary metadata stays opaque and is not forced into canoni
 })
 
 test("initial driver preserves an Int64 replacement generation instead of rewriting it to zero",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"initial-driver-generation-")),work=path.join(area,"work");await fs.mkdir(work)
   const projectId=id(1),key={projectId,id:id(2)},profile={projectId,profileId:id(6),revision:0}
   const bindingRaw=`{"family":"assignment-bindings","key":{"projectId":"${projectId}","assignmentId":"${key.id}","generation":9223372036854775807},"digest":"${"a".repeat(64)}"}`

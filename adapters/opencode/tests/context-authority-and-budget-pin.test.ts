@@ -20,6 +20,7 @@ import { contextJSON } from "../src/native-context-codec.js"
 import { exactJSON } from "../src/strict-json.js"
 import * as fs from "node:fs/promises"
 import path from "node:path"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const nativeRefusal = (error: unknown): boolean =>
   error instanceof Error && error.message === "native runtime unavailable or forbidden"
@@ -125,7 +126,7 @@ test("CT-10 controller-scope admission refuses a session that is not the current
 })
 
 test("CT-02 and CT-07 continuation packet exactly filling the byte envelope is retained complete; one byte more refuses without truncation", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(base, "pin-byte-envelope-"))
   try {
     const work = path.join(area, "work"); await fs.mkdir(work, { mode: 0o700 })

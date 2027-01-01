@@ -9,6 +9,7 @@ import { Schema } from "effect"
 import { Inputs, DraftInputs, MAX_REVIEW_COMMENTS } from "../src/contracts.js"
 import { randomUUID } from "node:crypto"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import {nativeTestRoot} from "./native-test-root.js"
 const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
 const scope:DraftScope={storeId:"store",projectId:"project",controllerId:"controller",sessionID:"ses_draft",
   requestId:"request",requestDigest:"a".repeat(64),packetDigest:"b".repeat(64)}
@@ -55,7 +56,7 @@ test("unknown/duplicate anchors, invalid UTF-8 and excess bytes refuse without a
   assert.equal((await store.load(scope,items)).digest,saved.digest)
 })
 test("actual protected files reopen exact multiline draft without a canonical command or source cache",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"review-drafts-")),work=path.join(root,"work")
   await fs.mkdir(work)
   const files=new LinuxNativeCustody(path.join(root,"private"),[work]);await files.initialize()

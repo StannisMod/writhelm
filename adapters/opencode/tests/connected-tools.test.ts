@@ -9,6 +9,7 @@ import { boundedWorkChannel, boundedDispatchAttemptChannel, LinuxWorkRequestCust
 import { exactJSON } from "../src/strict-json.js"
 import { OwnerOrderHold } from "../src/native-owner-order.js"
 import {NativeRuntimeReadHold} from "../src/native-runtime-client.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 type MockTool = { name: string; execute(input: unknown, actual: ToolContext): Promise<{ content?: unknown }> }
 test("native context selector uses only actual assignment scope and cannot select another session or issue a canonical command",async()=>{
@@ -96,7 +97,7 @@ test("operation help specializes only the requesting chat's work schema; typed e
   }finally{await registered.dispose()}
 })
 test("raw launch-command preflight runs on retained originals including replay before HTTP effects",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"launch-command-")),work=path.join(root,"work");await fs.mkdir(work)
   const custody=new LinuxWorkRequestCustody(path.join(root,"requests"),[work])
   const project="00000000-0000-0000-0000-000000000002",key="00000000-0000-0000-0000-000000000003"
@@ -134,7 +135,7 @@ test("bound malformed work listing reports its contract while unbound reads rema
   assert.equal(JSON.parse(String(denied.content)).code,"WORK_UNAVAILABLE_OR_FORBIDDEN")
 })
 test("MOCK native tool uses actual ToolContext, exact Int64 request bytes, protected original custody and no owner/actor argument", async () => {
-  const configured = process.env.WRITHELM_NATIVE_TEST_ROOT
+  const configured =nativeTestRoot()
   assert.ok(configured); await fs.mkdir(configured, { recursive: true })
   const root = await fs.mkdtemp(path.join(configured, "work-tools-")), work = path.join(root, "work")
   await fs.mkdir(work)

@@ -29,6 +29,7 @@ import {
   NativeOwnerModelSelection, OwnerModelHold, OWNER_MODEL_MESSAGES, applyOwnerModelPreference,
   buildOwnerModelPanelState, selectOwnerModelPreference, type OwnerModelChoice, type OwnerModelPorts,
 } from "../src/owner-model-selection.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`
 const hash = (raw: string) => createHash("sha256").update(raw, "utf8").digest("hex")
@@ -318,7 +319,7 @@ function miniService(origin: string, storeId: string, projectId: string, control
 
 /** Build a realistic 2-task prepared graph in mini store + <deploymentRoot> custody. */
 async function buildPreparedFixture() {
-  const baseRoot = process.env.WRITHELM_NATIVE_TEST_ROOT
+  const baseRoot =nativeTestRoot()
   assert.ok(baseRoot)
   const area = await fs.mkdtemp(path.join(baseRoot, "owner-model-"))
   await fs.chmod(area, 0o700)
@@ -461,7 +462,7 @@ async function buildPreparedFixture() {
 }
 
 test("NativeOwnerModelSelection persists across cold reopen, enforces CAS and content-addressed decisions", async () => {
-  const baseRoot = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(baseRoot)
+  const baseRoot =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(baseRoot, "model-store-")); await fs.chmod(area, 0o700)
   const forbidden = [path.join(area, "work")]; await fs.mkdir(forbidden[0]!, { mode: 0o700 })
   const scope = { storeId: id(1), projectId: id(2), controllerId: id(3), sessionID: "ses_store_cold" }
@@ -940,7 +941,7 @@ test("ownerOrderPanel renders global + per-task model selectors with capability 
 
 /** Shared server/custody fixture for full single-bridge presentation-core integration tests. */
 async function buildBridgeEnv(opts: { locatorKind: "registered-controller" | "automatic-worker-runtime" }) {
-  const baseRoot = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(baseRoot)
+  const baseRoot =nativeTestRoot()
   const area = await fs.mkdtemp(path.join(baseRoot, "bridge-model-")); await fs.chmod(area, 0o700)
   const root = path.join(area, "private"); await fs.mkdir(root, { mode: 0o700 })
   const work = path.join(area, "work"); await fs.mkdir(work, { mode: 0o700 })

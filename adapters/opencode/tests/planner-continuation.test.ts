@@ -25,8 +25,9 @@ import { observeNativeContinuationAdmission } from "../src/native-role-continuat
 import { createPresentationCore } from "../src/presentation-core.js"
 import type { PresentationPorts, StoragePort } from "../src/presentation-ports.js"
 import { contextJSON } from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
-const base = process.env.WRITHELM_NATIVE_TEST_ROOT
+const base =nativeTestRoot()
 assert.ok(base, "WRITHELM_NATIVE_TEST_ROOT is required")
 
 const bundleRaw = await fs.readFile(new URL("../../tests/fixtures/bundle.json", import.meta.url), "utf8")

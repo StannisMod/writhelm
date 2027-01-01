@@ -17,6 +17,7 @@ import { receiverCreatePermissions } from "../src/native-initial.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { LinuxGitWitness } from "../src/linux-git-witness.js"
 import { contextJSON } from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const selected = { providerID: "synthetic", id: "no-call" }
 const baseScope: PreparationScope = { storeId: randomUUID(), projectId: randomUUID(), controllerId: randomUUID(),
@@ -33,7 +34,7 @@ const hash = (raw: string) => createHash("sha256").update(raw).digest("hex")
 /** Real temp root, real Git witness and real custody; only the service channel and the native
  * model inventory are stubs. `existing` initializes a repository with one committed owner file. */
 async function pinFixture(sessionID: string, existing: boolean) {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base, "explicit protected Linux test root required")
+  const base =nativeTestRoot()
   const root = await fs.mkdtemp(path.join(base, "project-preparation-pin-"))
   const workRoot = path.join(root, "source"), worktreeParent = path.join(root, "areas")
   await fs.mkdir(workRoot, { mode: 0o700 }); await fs.mkdir(worktreeParent, { mode: 0o700 })

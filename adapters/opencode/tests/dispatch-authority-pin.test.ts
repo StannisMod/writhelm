@@ -31,9 +31,10 @@ import { servicePanel } from "../src/service-panel.js"
 import { workPanel } from "../src/work-panel.js"
 import { reply, type Session } from "../src/contracts.js"
 import { contextJSON } from "../src/native-context-codec.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const run = promisify(execFile)
-const base = process.env.WRITHELM_NATIVE_TEST_ROOT!
+const base =nativeTestRoot()
 assert.ok(base, "WRITHELM_NATIVE_TEST_ROOT must be provided for the dispatch-authority contract pins")
 const uuid = (n: number): `${string}-${string}-${string}-${string}-${string}` =>
   `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`

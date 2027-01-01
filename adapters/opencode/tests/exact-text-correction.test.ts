@@ -9,6 +9,7 @@ import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import * as fs from "node:fs/promises"
 import path from "node:path"
 import os from "node:os"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const hash=(text:string)=>createHash("sha256").update(text).digest("hex")
 const apply=(beforeText:string,patch:string,path="src/counter.ts")=>prepareExactTextCorrection({path,mode:"100644",beforeText,beforeDigest:hash(beforeText),patch})
@@ -129,7 +130,7 @@ test("retention failure and revocation after retention perform no writes",{skip:
   })
 })
 test("protected custody retains exact operation before writing and never reauthorizes an existing manifest",{skip:process.platform!=="linux"},async()=>{
-  const configured=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(configured)
+  const configured=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(configured,"text-effect-")),work=path.join(area,"work"),privateRoot=path.join(area,"private")
   await fs.mkdir(work);await fs.mkdir(path.join(work,"src"))
   const target=path.join(work,"src/counter.ts");await fs.writeFile(target,"old\n",{mode:0o644})
@@ -154,7 +155,7 @@ test("protected custody retains exact operation before writing and never reautho
   await assert.rejects(readRetainedExactTextEffect(reopened,operation))
 })
 test("a partially retained original remains held instead of completing or dispatching on retry",{skip:process.platform!=="linux"},async()=>{
-  const configured=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(configured)
+  const configured=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(configured,"text-partial-")),work=path.join(area,"work")
   await fs.mkdir(work);await fs.mkdir(path.join(work,"src"))
   const target=path.join(work,"src/counter.ts");await fs.writeFile(target,"old\n",{mode:0o644})
@@ -174,7 +175,7 @@ test("a partially retained original remains held instead of completing or dispat
   assert.equal(await fs.readFile(target,"utf8"),"old\n")
 })
 test("an incomplete or noncanonical manifest refuses instead of becoming absent or readable",{skip:process.platform!=="linux"},async()=>{
-  const configured=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(configured)
+  const configured=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(configured,"text-invalid-manifest-")),work=path.join(area,"work")
   await fs.mkdir(work)
   const missing=new LinuxNativeCustody(path.join(area,"missing"),[work]);await missing.initialize()
@@ -186,7 +187,7 @@ test("an incomplete or noncanonical manifest refuses instead of becoming absent 
   await assert.rejects(readRetainedExactTextEffect(malformed,operation))
 })
 test("protected effect custody round-trips bounded multichunk UTF-8 without weakening entry limits",{skip:process.platform!=="linux"},async()=>{
-  const configured=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(configured)
+  const configured=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(configured,"text-chunks-")),work=path.join(area,"work")
   await fs.mkdir(work);await fs.mkdir(path.join(work,"src"))
   const before="я".repeat(150000)+"\n",after="x".repeat(300000)+"\n"

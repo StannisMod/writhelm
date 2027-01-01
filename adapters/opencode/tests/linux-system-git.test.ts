@@ -8,9 +8,10 @@ import {promisify} from "node:util"
 import {GitCompatibilityError,observeSystemGit} from "../src/linux-system-git.js"
 import {LinuxGitWitness,resolveSatelliteGitExecutable} from "../src/linux-git-witness.js"
 import {randomUUID,createHash} from "node:crypto"
+import {nativeTestRoot} from "./native-test-root.js"
 
 test("Linux capability cache admits compatible changed builds and refuses missing/incompatible replacements",async()=>{
-  const root=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(root)
+  const root=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(root,"system-git-")),file=path.join(area,"git")
   const write=async(version:string,bad=false)=>{
     await fs.writeFile(file,`#!/bin/sh\nif [ "$1" = --version ]; then echo 'git version ${version}'; exit 0; fi\n`+
@@ -32,7 +33,7 @@ test("Linux capability cache admits compatible changed builds and refuses missin
     e instanceof GitCompatibilityError&&e.code==="GIT_UNAVAILABLE")
 })
 test("legacy executable digest does not block a real exact-object Git witness",async()=>{
-  const root=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(root)
+  const root=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(root,"legacy-git-witness-")),run=promisify(execFile)
   const git=async(args:string[],input?:string)=>{
     assert.equal(input,undefined)
@@ -67,7 +68,7 @@ async function realGitRepo(area:string){
 
 test("Flatpak fallback witness: (a) capable pin first, (b) /app/bin equivalent selected and used exclusively for qualify/verify",async t=>{
   if(process.platform!=="linux")return t.skip("Linux git adapter")
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"flatpak-git-resolve-")),signal=AbortSignal.timeout(20000)
   const gitReal=await fs.realpath("/usr/bin/git")
   const pinnedCapable={path:gitReal,sha256:createHash("sha256").update(await fs.readFile(gitReal)).digest("hex")}
@@ -118,7 +119,7 @@ test("Flatpak fallback witness: (a) capable pin first, (b) /app/bin equivalent s
 
 test("Flatpak fallback witness: (c) outside Flatpak refusal is GIT_UNAVAILABLE with no fallback and no PATH hunting",async t=>{
   if(process.platform!=="linux")return t.skip("Linux git adapter")
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"nonflatpak-git-resolve-")),signal=AbortSignal.timeout(15000)
   const gitReal=await fs.realpath("/usr/bin/git")
   const fallbackGit=path.join(area,"app","bin","git");await fs.mkdir(path.dirname(fallbackGit),{recursive:true})

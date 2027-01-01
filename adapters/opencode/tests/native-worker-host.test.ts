@@ -10,9 +10,10 @@ import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import type {NativeWorkerHostProfile} from "../src/native-runtime-client.js"
 import {NativeWorkerMachineClient} from "../src/native-worker-coordinator.js"
 import {createHash} from "node:crypto"
+import {nativeTestRoot} from "./native-test-root.js"
 
 test("unassigned worker startup has its own identity but cannot enroll a planner or execute any native boundary",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"worker-host-bootstrap-")),work=path.join(area,"source"),root=path.join(area,"worker")
   await fs.mkdir(work,{mode:0o700});await fs.mkdir(root,{mode:0o700})
   const probe=createServer();await new Promise<void>(resolve=>probe.listen(0,"127.0.0.1",resolve))

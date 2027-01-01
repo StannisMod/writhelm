@@ -22,7 +22,7 @@ import { AutomaticEnrollmentClient, provisionAutomaticPrimary, provisionAutomati
 import { contextJSON } from "../src/native-context-codec.js"
 
 test("production worker locator holds unbound receivers without enrollment and ignores another native project",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"worker-locator-")),root=path.join(area,"runtime")
   const source=path.join(area,"source"),work=path.join(area,"worker")
   await fs.mkdir(source);await fs.mkdir(work);await fs.mkdir(root,{mode:0o700})
@@ -70,7 +70,7 @@ import {LinuxWorkRequestCustody} from "../src/connected-tools.js"
 
 test("worker-location resolves exact next-generation custody, refuses revoked generation zero and never invents a launch witness",async()=>{
   const {createServer}=await import("node:http")
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"next-generation-locator-")),root=path.join(area,"private")
   const source=path.join(area,"source"),work=path.join(area,"worker")
   await fs.mkdir(root,{mode:0o700});await fs.mkdir(source);await fs.mkdir(work)
@@ -149,12 +149,13 @@ import {ReviewDisplayCustody} from "../src/review-display-custody.js"
 
 const id="00000000-0000-0000-0000-000000000001"
 import * as http from "node:http"
+import {nativeTestRoot} from "./native-test-root.js"
 /** The UI discovers its own serve through the SDK service registration that serve wrote. Unit
  * tests must never read a developer's real XDG state home: every UI-family test points
  * XDG_STATE_HOME at a disposable state home whose registration names a loopback serve the test
  * itself owns, so discovery, probing and credential forwarding are all observed, not assumed. */
 const ownServeEnvironment=async(withRegistration=true)=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const state=await fs.mkdtemp(path.join(base,"tui-own-serve-"))
   const previous=process.env.XDG_STATE_HOME
   process.env.XDG_STATE_HOME=state
@@ -417,7 +418,7 @@ test("a new view cannot adopt or erase an ambiguous legacy per-folder creation",
   lifecycle.close()
 })
 async function executionInstallation(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"execution-provision-")),work=path.join(area,"work")
   await fs.mkdir(work);await fs.writeFile(path.join(work,"owner.txt"),"untouched\n")
   const key={projectId:id,profileId:id,revision:0},profileKeyJSON=contextJSON(key)
@@ -581,7 +582,7 @@ test("trusted execution CLI provisions from stdin in a separate process without 
   assert.equal((await run(f.config)).out,first.out)
 })
 test("trusted automatic provisioning creates a protected reusable bootstrap and refuses conflicting profiles",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"automatic-provision-")),work=path.join(area,"work")
   await fs.mkdir(work)
   const config={root:path.join(area,"private"),forbiddenAreas:[work],storeId:id,
@@ -694,7 +695,7 @@ test("native compatibility ignores process metadata and historical executable pi
     await assert.rejects(linuxHostEpoch({...info,version},origin,digest))
 })
 test("shared custody serializes separate location instances without weakening exclusive records",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"shared-custody-")),work=path.join(root,"work");await fs.mkdir(work)
   const independent=await import(new URL("../src/native-runtime-custody.js?independent-plugin",import.meta.url).href)
   const a=new LinuxNativeCustody(path.join(root,"private"),[work]),b=new independent.LinuxNativeCustody(path.join(root,"private"),[work]) as LinuxNativeCustody
@@ -709,7 +710,7 @@ test("shared custody serializes separate location instances without weakening ex
   assert.equal(await a.read("sample","0"),"0")
 })
 test("native fallback policy compares exact rule fields independently of JSON object key order",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const work=await fs.mkdtemp(path.join(base,"policy-order-")),file=path.join(work,"opencode.json")
   const rules=primaryPolicyStatements.map(rule=>({effect:rule.effect,resource:rule.resource,action:rule.action}))
   await fs.writeFile(file,JSON.stringify({policies:rules}));await requirePrimaryPolicy(work)
@@ -762,7 +763,7 @@ test("shared runtime tools dispatch by session binding not the last registered p
   router.close();await assert.rejects(captured.execute({}, {sessionID:"ses_b"}));await second.dispose()
 })
 test("automatic lifecycle enrolls distinct sessions before context and coalesces creation/prompt races",{timeout:10000},async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"automatic-primary-")),work=path.join(root,"work");await fs.mkdir(work)
   const hooks=new Map<string,(event:any)=>Promise<void>>(),queue:any[]=[]
   let wake:(()=>void)|undefined
@@ -876,7 +877,7 @@ test("package server entrypoint refuses absent trusted bootstrap instead of pres
   finally{if(previous!==undefined)process.env.WRITHELM_PRIMARY_ROOT=previous}
 })
 async function fixture(withApproval=false,strictDisplay=false) {
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"primary-")),work=path.join(root,"work")
   await fs.mkdir(work);await fs.writeFile(path.join(work,"README.md"),"existing project, read-only")
   await installFreshPrimaryPolicy(work)
@@ -1261,7 +1262,7 @@ test("native fallback policy is mandatory and existing project configuration is 
  * protected bootstrap custody through provisionAutomaticPrimary, then observes the detection
  * and the plugin-level branch it selects. No serve, credential or network is claimed. */
 async function satelliteInstallation(registration:"absent"|"malformed"){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"satellite-tolerance-"))
   const work=await fs.mkdtemp(path.join(base,"satellite-work-"))
   const registrationFile=path.join(area,"native-registration.json")

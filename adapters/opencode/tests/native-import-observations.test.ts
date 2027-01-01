@@ -9,6 +9,7 @@ import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {contextJSON} from "../src/native-context-codec.js"
 import {createServer} from "node:net"
 import {listenNativeTransport} from "../src/native-transport.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const scope={projectId:randomUUID(),controllerId:randomUUID(),sessionID:"ses_import_originals"}
 const hash=(raw:string)=>createHash("sha256").update(raw).digest("hex")
@@ -21,7 +22,7 @@ function original(locatorId:string,contextChanges:Record<string,unknown>={},prof
   return contextJSON({formatVersion:1,locatorId,digest:hash(contextJSON(payload)),payload})
 }
 async function fixture(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base,"explicit protected Linux test root required")
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"import-originals-")),source=path.join(root,"source"),privateRoot=path.join(root,"private")
   await fs.mkdir(source)
   const custody=new LinuxNativeCustody(privateRoot,[source]);await custody.initialize()

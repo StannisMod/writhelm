@@ -28,9 +28,10 @@ import { exactJSON } from "../src/strict-json.js"
 import {registerNativeContextDispatcher} from "../src/native-context-dispatch.js"
 import {nativeContextAdmission} from "../src/native-context-reference.js"
 import type {NativeContextRuntime} from "../src/native-runtime.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 test("two-subject reconnect scopes missing source proof and unfamiliar notice across two custody recoveries",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"two-subject-source-"))
   const id=(n:number):`${string}-${string}-${string}-${string}-${string}`=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
   const project=id(1),subjects=[{credential:id(2),session:"ses_source_a",work:path.join(area,"work-a")},
@@ -129,7 +130,7 @@ test("two-subject reconnect scopes missing source proof and unfamiliar notice ac
 })
 
 test("REAL custody staged context publisher preserves exact prefix across cold retry; service is MOCK",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"stage-context-publisher-"))
   const root=path.join(area,"custody"),work=path.join(area,"work")
   await fs.mkdir(work)
@@ -311,7 +312,7 @@ test("controller extraction retains completed results and remaining work without
 
 test("planner and importer no-task continuations survive lost replies and cold restoration without replaying work",async()=>{
  for(const role of ["planner","importer"]){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"controller-no-task-")),work=path.join(area,"work")
   await fs.mkdir(work)
   const custody=new LinuxNativeCustody(path.join(area,"custody"),[work]);await custody.initialize()
@@ -480,7 +481,7 @@ test("CD03 context framing keeps native JSON opaque and matches scalar/control/I
 })
 
 test("REAL scoped HTTP/custody with MOCK Effect-native source: exact cut, pending suffix, current READ and original proof", async () => {
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base)
+  const base =nativeTestRoot()
   await fs.mkdir(base, { recursive: true })
   const area = await fs.mkdtemp(path.join(base, "context-source-")), work = path.join(area, "work")
   await fs.mkdir(work)

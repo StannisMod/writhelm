@@ -6,10 +6,11 @@ import * as fs from "node:fs/promises"
 import path from "node:path"
 import { CanonicalDispatchActivation } from "../src/native-plan-activation.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const project="10000000-0000-4000-8000-000000000001",plan="10000000-0000-4000-8000-000000000002"
 async function fixture(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"dispatch-activation-")),source=path.join(root,"source")
   await fs.mkdir(source)
   const custody=new LinuxNativeCustody(path.join(root,"custody"),[source]);await custody.initialize()

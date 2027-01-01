@@ -10,8 +10,9 @@ import {NativeProjectChecks,type ProjectCheckProfile} from "../src/native-projec
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import type {LinuxGitWitness,GitSnapshot} from "../src/linux-git-witness.js"
 import type {CandidateTestRequest,CandidateTestOutcome} from "../src/native-result-retention.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
-const base=process.env.WRITHELM_NATIVE_TEST_ROOT!
+const base=nativeTestRoot()
 assert.ok(base,"explicit protected Linux test root required (WRITHELM_NATIVE_TEST_ROOT)")
 
 /** Identical single-quote shell escaping to native-project-checks.ts, so command assertions

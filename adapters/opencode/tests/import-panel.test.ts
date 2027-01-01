@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises"
 import path from "node:path"
 import {execFile} from "node:child_process"
 import {promisify} from "node:util"
+import {nativeTestRoot} from "./native-test-root.js"
 const id="00000000-0000-4000-a000-000000000001"
 const session:Session={key:"sidecar\nses_import",id:"ses_import",server:"sidecar",directory:"/synthetic",projectRoot:"/synthetic"}
 const turn=async()=>{for(let i=0;i<8;i++)await new Promise(r=>setImmediate(r))}
@@ -103,7 +104,7 @@ test("Git checkpoint recovery requires its own explicit click and never runs on 
 if(process.env.WRITHELM_ELECTRON)test("real Electron owner IPC rejects foreign windows and stale bindings without owner dispatch",
   {timeout:40000},async()=>{
     assert.equal(process.platform,"linux","This operational fixture is qualified only on Linux/X11")
-    const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+    const base=nativeTestRoot()
     const root=await fs.mkdtemp(path.join(base,"electron-import-owner-"))
     await fs.mkdir(path.join(root,"private"),{mode:0o700});await fs.mkdir(path.join(root,"work"))
     await fs.writeFile(path.join(root,"work","owner.txt"),"preserve unrelated owner bytes\n")

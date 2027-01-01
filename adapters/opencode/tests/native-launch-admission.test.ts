@@ -14,6 +14,7 @@ import { contextJSON } from "../src/native-context-codec.js"
 import { exactJSON } from "../src/strict-json.js"
 import type { NativeCredentialRegistry } from "../src/native-credentials.js"
 import {createHash} from "node:crypto"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id=(n:number)=>`00000000-0000-0000-0000-${n.toString(16).padStart(12,"0")}`
 const project=id(1),sessionID="ses_launch"
@@ -25,7 +26,7 @@ const selection={task,manifest:{family:"input-manifests",key:{projectId:project,
 const initialSelection={assignment:{family:"assignments",key:{projectId:project,id:id(8)},generation:0},
   binding:{family:"assignment-bindings",key:{projectId:project,assignmentId:id(8),generation:0},digest:"b".repeat(64)}}
 async function fixture(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"launch-order-")),work=path.join(root,"work")
   await fs.mkdir(work)
   const custody=new LinuxNativeCustody(path.join(root,"custody"),[work]);await custody.initialize()

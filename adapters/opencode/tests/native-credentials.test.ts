@@ -15,6 +15,7 @@ import { ProtectedNativeBridge } from "../src/native-bridge.js"
 import { ConnectedNativeAdapter } from "../src/connected-native.js"
 import { listenNativeTransport } from "../src/native-transport.js"
 import type { SessionApi } from "@opencode/client/promise/api"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id = "00000000-0000-0000-0000-000000000001"
 const other = "00000000-0000-0000-0000-000000000002"
@@ -32,7 +33,7 @@ test("native read retry exhaustion preserves a sanitized admission hold and orig
 })
 
 test("real local credential transport with MOCK service policy/native session: prepare, bind, reopen, current identity loss", async () => {
-  const configured = process.env.WRITHELM_NATIVE_TEST_ROOT
+  const configured =nativeTestRoot()
   assert.ok(configured)
   await fs.mkdir(configured, { recursive: true })
   const area = await fs.mkdtemp(path.join(configured, "native-registry-")), work = path.join(area, "work")
@@ -366,7 +367,7 @@ test("real local credential transport with MOCK service policy/native session: p
 })
 
 test("memoized verification witness: one identity per unchanged binding, refreshed at effect and failure boundaries",async()=>{
-  const configured = process.env.WRITHELM_NATIVE_TEST_ROOT
+  const configured =nativeTestRoot()
   assert.ok(configured)
   await fs.mkdir(configured, { recursive: true })
   const area = await fs.mkdtemp(path.join(configured, "native-memo-")), work = path.join(area, "work")

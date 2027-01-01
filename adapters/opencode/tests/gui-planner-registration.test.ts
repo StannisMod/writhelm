@@ -20,6 +20,7 @@ import * as rpc from "@opencode/plugin/rpc"
 import { parseHTML } from "linkedom"
 import { reply } from "../src/contracts.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const require=createRequire(import.meta.url)
 const tick=async()=>{for(let n=0;n<12;n++)await new Promise(resolve=>setImmediate(resolve))}
@@ -559,7 +560,7 @@ async function mainProbe(context:{primaryRoot?:string;sidecar?:{url:string;passw
     caller:{window:1,signal:new AbortController().signal},foreign:{window:2,signal:new AbortController().signal}}
 }
 test("main availability reports the installation context honestly and carries no serve material",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-availability-"))
   const cases:Array<{context:Parameters<typeof mainProbe>[0];available:boolean;detail:string}>= [
     {context:{sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}},available:false,detail:"no trusted automatic root"},
@@ -579,7 +580,7 @@ test("main availability reports the installation context honestly and carries no
   }
 })
 test("main availability refuses foreign windows and non-null-bounded input",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-availability-gate-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
   try{
@@ -600,7 +601,7 @@ test("main availability refuses foreign windows and non-null-bounded input",asyn
  * zero admission attempts, zero approval-client hops. A full installation keeps today's
  * path: the identical call proceeds into the approval-client boundary exactly as before. */
 test("a control-plane-only installation settles the import owner surface without any admission attempt",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-control-plane-import-"))
   const chatDirectory=await fs.mkdtemp(path.join(area,"chat-"))
   const root=path.join(area,"primary")
@@ -645,7 +646,7 @@ test("a control-plane-only installation settles the import owner surface without
  * window's status surface reads reactively. The watch's redemption and the explicit
  * registration both write it; a refusal writes its honest state for the persistent choice. */
 test("the main boundary projects every settled redemption outcome into the session's storage key",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-projection-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
   try{
@@ -666,7 +667,7 @@ test("the main boundary projects every settled redemption outcome into the sessi
   }finally{await probe.close()}
 })
 test("a refused redemption projects its honest state for the persistent choice surface",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-projection-refused-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     redeem:()=>{throw Object.assign(new Error("проект не зарегистрирован"),
@@ -688,7 +689,7 @@ test("a refused redemption projects its honest state for the persistent choice s
  * resolves, because the watch's emptiness check reads the filesystem exactly like the
  * window-driven projectOpen hop. */
 test("the project watch retains a new empty unregistered project before its first session",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-project-watch-"))
   const emptyDir=await fs.mkdtemp(path.join(area,"empty-canonical-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
@@ -703,7 +704,7 @@ test("the project watch retains a new empty unregistered project before its firs
   }finally{await probe.close()}
 })
 test("a non-empty project is never asked about and never retained: retention is the offer's consent",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-project-watch-full-"))
   const fullDir=await fs.mkdtemp(path.join(area,"full-canonical-"))
   await fs.writeFile(path.join(fullDir,"existing-work.txt"),"not empty")
@@ -718,7 +719,7 @@ test("a non-empty project is never asked about and never retained: retention is 
   }finally{await probe.close()}
 })
 test("baseline and stale projects are never treated as fresh openings",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-project-watch-baseline-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     projects:[{id:"prj_boot_baseline"}]})
@@ -734,7 +735,7 @@ test("baseline and stale projects are never treated as fresh openings",async()=>
   }finally{await probe.close()}
 })
 test("without the installation's availability the project watch never calls the service",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-project-watch-unavailable-"))
   const probe=await mainProbe({primaryRoot:area})
   try{
@@ -745,7 +746,7 @@ test("without the installation's availability the project watch never calls the 
   }finally{await probe.close()}
 })
 test("a project the service already retains is never re-initialized by the watch",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-project-watch-registered-"))
   const emptyDir=await fs.mkdtemp(path.join(area,"empty-but-registered-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
@@ -765,7 +766,7 @@ test("a project the service already retains is never re-initialized by the watch
  * window, success inside the window ends the attempts, and a session that exhausts the
  * window is never left marked handled, so a durable redelivery attempts it again. */
 test("the session watch retries a visibility-race refusal and redeems inside its window",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-session-race-"))
   let refusals=0
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
@@ -787,7 +788,7 @@ test("the session watch retries a visibility-race refusal and redeems inside its
   }finally{await probe.close()}
 })
 test("a session that exhausts the race window is unmarked: a durable redelivery retries it",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-session-race-exhaust-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     race:{window:400,delay:80},
@@ -813,7 +814,7 @@ test("an undeclared host failure never rides the race window and settles honestl
   // handler failure as {type:"rpc.internal",message:"RPC call failed"} — no refusal text,
   // no code. E-g-7a must treat it as an honest refused outcome (never a silent ordinary
   // chat) and must never mistake it for the visibility race.
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-undeclared-gap-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     race:{window:4000,delay:100},
@@ -838,7 +839,7 @@ test("an undeclared host failure never rides the race window and settles honestl
   }finally{await probe.close()}
 })
 test("an unregistered project stays the ordinary single refusal, never retried",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-session-ordinary-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     race:{window:4000,delay:100},
@@ -856,7 +857,7 @@ test("an unregistered project stays the ordinary single refusal, never retried",
   }finally{await probe.close()}
 })
 test("projectOpen silently retains an empty canonical directory and reports it initialized",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-project-open-ipc-"))
   const emptyDir=await fs.mkdtemp(path.join(area,"empty-"))
   const fullDir=await fs.mkdtemp(path.join(area,"full-"))
@@ -885,7 +886,7 @@ test("projectOpen silently retains an empty canonical directory and reports it i
   }finally{await probe.close()}
 })
 test("projectRegister is the offer's explicit consent and initializes exactly the named project",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-project-register-ipc-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
   try{
@@ -902,7 +903,7 @@ test("projectRegister is the offer's explicit consent and initializes exactly th
  * answer to "is this chat a planner?" that the interface's persistent status surface reads,
  * and the explicit retry that re-drives the same race-windowed redemption the watch used. */
 test("the session status ledger answers the chat's settled redemption state",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-session-status-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     race:{window:400,delay:80},
@@ -946,7 +947,7 @@ test("the session status ledger answers the chat's settled redemption state",asy
   }finally{await probe.close()}
 })
 test("a mid-attempt session answers unknown until its window settles",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-session-pending-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     redeem:()=>new Promise(()=>{})})
@@ -961,7 +962,7 @@ test("a mid-attempt session answers unknown until its window settles",async()=>{
   }finally{await probe.close()}
 })
 test("an explicitly registered session is a settled planner outcome in the ledger",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-session-register-ledger-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
   try{
@@ -975,7 +976,7 @@ test("an explicitly registered session is a settled planner outcome in the ledge
   }finally{await probe.close()}
 })
 test("the explicit redeem retry re-drives the redemption and settles the ledger",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-session-retry-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"},
     redeem:sessionID=>sessionID==="ses_retry_refused"?
@@ -995,7 +996,7 @@ test("the explicit redeem retry re-drives the redemption and settles the ledger"
   }finally{await probe.close()}
 })
 test("the status and retry surfaces refuse foreign windows",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"registration-session-foreign-"))
   const probe=await mainProbe({primaryRoot:area,sidecar:{url:"http://127.0.0.1:18679",password:"pw-123"}})
   try{
@@ -1139,7 +1140,7 @@ test("the service command opens the lifecycle section like every other Writhelm 
 })
 
 test("the service status answers health and the pinned CLI's supervisor facts",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"service-status-"))
   const argvLog=path.join(area,"argv.log")
   const cli=path.join(area,"writhelm-cli-stub")
@@ -1165,7 +1166,7 @@ test("the service status answers health and the pinned CLI's supervisor facts",a
 })
 
 test("the service status stays honest without a configured installation CLI",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"service-status-none-"))
   const probe=await mainProbe({primaryRoot:area,health:{kind:"service-health",state:"unknown"}})
   try{
@@ -1181,7 +1182,7 @@ test("the service status stays honest without a configured installation CLI",asy
 })
 
 test("the service status refuses foreign windows and relative directories",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"service-status-gate-"))
   const probe=await mainProbe({primaryRoot:area})
   try{
@@ -1193,7 +1194,7 @@ test("the service status refuses foreign windows and relative directories",async
 })
 
 test("the service action spawns the pinned CLI with exactly the fixed enum flag and refuses smuggled actions",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"service-action-"))
   const argvLog=path.join(area,"argv.log")
   const cli=path.join(area,"writhelm-cli-stub")
@@ -1213,7 +1214,7 @@ test("the service action spawns the pinned CLI with exactly the fixed enum flag 
 })
 
 test("a failing CLI call is an honest refusal with the failure logged",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"service-action-fail-"))
   const argvLog=path.join(area,"argv.log")
   const cli=path.join(area,"writhelm-cli-stub")

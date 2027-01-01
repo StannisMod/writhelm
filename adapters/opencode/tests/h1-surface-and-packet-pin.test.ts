@@ -20,12 +20,13 @@ import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import { contextJSON } from "../src/native-context-codec.js"
 import nativePrimaryPluginEffect from "../src/primary-server.js"
 import { connectedCommands, connectedReads } from "../src/connected-catalogue.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id = (n: number) => `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`
 
 test("H1-11 pin: planner completion ends in an explicit owner launch-order question, never silent launch or a fake-complete graph", async t => {
   if (process.platform !== "linux") return t.skip("Linux custody adapter")
-  const base = process.env.WRITHELM_NATIVE_TEST_ROOT; assert.ok(base, "explicit protected Linux test root required")
+  const base =nativeTestRoot()
   const root = await fs.mkdtemp(path.join(base, "h1-plan-pin-"))
   try {
     const workArea = path.join(root, "work"); await fs.mkdir(workArea, { mode: 0o700 })

@@ -8,6 +8,7 @@ import { NativeRuntimeClient,ReviewCompatibilityAssessmentRequired,NativeRuntime
 import * as fs from "node:fs/promises"
 import {LinuxNativeCustody} from "../src/native-runtime-custody.js"
 import {resultSubmissionPreflight} from "../src/native-runtime.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const id = "00000000-0000-0000-0000-000000000001"
 const token = `wh1.${id}.${id}.${Buffer.alloc(32, 1).toString("base64url")}`
@@ -15,7 +16,7 @@ const proof = Buffer.alloc(32, 2).toString("base64url")
 const subject = { assignmentId: id, executionGeneration: "9223372036854775807", bindingJSON: "exact retained binding" }
 
 test("result retry after ingress refusal reconciles positive retention read-only; absent/unknown/revoked proofs never redispatch retention",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   for(const state of ["complete","absent","unknown","conflict","revoked","revoked-during-proof"]){
     const root=await fs.mkdtemp(path.join(base,"result-retry-")),work=path.join(root,"work");await fs.mkdir(work)
     const custody=new LinuxNativeCustody(path.join(root,"private"),[work]);await custody.initialize()

@@ -14,9 +14,10 @@ import {Service} from "@opencode/client/service"
 import {scriptedNativeProvider} from "./scripted-native-provider.js"
 import {primaryPermissionRules,primaryPolicyStatements} from "../src/primary-policy.js"
 import {installUnassignedWorkerBootstrap} from "../src/native-worker-host.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 async function nativeScriptedDispatch(releaseAtContext=false,shellProfile?:"primary"|"worker",unassignedWorker=false){
-    const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+    const base=nativeTestRoot()
     const root=await fs.mkdtemp(path.join(base,"native-scripted-")),work=path.join(root,"project"),plugin=path.join(root,"plugin")
     for(const directory of [work,plugin,...["home","config/opencode","data","state/opencode","cache","runtime"].map(p=>path.join(root,p))])
       await fs.mkdir(directory,{recursive:true,mode:0o700})

@@ -16,6 +16,7 @@ import * as fs from "node:fs/promises"
 import path from "node:path"
 import { ApprovalDelivery } from "../src/approval-delivery.js"
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const require=createRequire(import.meta.url)
 const raw=readFileSync(new URL("../../tests/fixtures/bundle.json",import.meta.url),"utf8"),record=JSON.parse(raw).data.request
@@ -166,7 +167,7 @@ test("render acknowledgement loss does not submit, discard or disable a complete
 })
 
 test("rendering selected B never automatically opens retained pending A",async()=>{
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const area=await fs.mkdtemp(path.join(base,"gui-selection-"))
   const work=path.join(area,"work");await fs.mkdir(work)
   const custody=new LinuxNativeCustody(path.join(area,"private"),[work])

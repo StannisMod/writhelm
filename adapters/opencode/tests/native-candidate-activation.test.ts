@@ -8,11 +8,12 @@ import { CanonicalCandidateActivation,CandidateActivationReadHold } from "../src
 import { LinuxNativeCustody } from "../src/native-runtime-custody.js"
 import type { CandidateDeliveryProfile } from "../src/native-result-retention.js"
 import type { GitSnapshot } from "../src/linux-git-witness.js"
+import {nativeTestRoot} from "./native-test-root.js"
 
 const project="10000000-0000-4000-8000-000000000001",plan="10000000-0000-4000-8000-000000000002"
 const reference=JSON.stringify({family:"dispatch-plans",key:{projectId:project,id:plan},digest:"a".repeat(64)})
 async function fixture(){
-  const base=process.env.WRITHELM_NATIVE_TEST_ROOT;assert.ok(base)
+  const base=nativeTestRoot()
   const root=await fs.mkdtemp(path.join(base,"candidate-activation-")),source=path.join(root,"source");await fs.mkdir(source)
   const custody=new LinuxNativeCustody(path.join(root,"custody"),[source]);await custody.initialize()
   const head:GitSnapshot={repositoryId:project,commit:{algorithm:"sha1",hex:"1".repeat(40)},tree:{algorithm:"sha1",hex:"2".repeat(40)},dirtyContentDigest:null,retainedLocatorId:plan}
