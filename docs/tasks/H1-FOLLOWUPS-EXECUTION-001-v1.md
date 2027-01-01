@@ -60,4 +60,38 @@ held gates. Каждый пункт закрывается измерением;
 
 - `.private/contract-test-audit-001/env-runs/gui-satellite-admission-deploy-receipt.txt` —
   пункт 0 (команда пробника, состояние стенда).
-- Далее добавляются по мере исполнения пунктов 1–5.
+- Пункт 1 исполнен (2027-01-02): аудит + фиксы + дифференциальные измерения —
+  `followups001-toctou-fix-receipt.txt` (драйвер `followups001-toctou-stress.java`,
+  логи `followups001-{pre,post}fix-*.log`, targeted-прогон
+  `run-followups001-toctou-fix-targeted.sh` + `gradle-test-followups001-toctou-fix-targeted.*`).
+
+## Исполнение пункта 1 — TOCTOU-аудит (2027-01-02, всё измерено)
+
+Вердикты по четырём местам (доказательства в ресипте):
+
+1. **LocalH1Runtime.directory (:1055) — гонка достижима, пофикшено** (adopt-паттерн 656125f9):
+   живые create-вызовы `open():1128` (operational root на пути запуска) и `:1153`;
+   `secretRecord:1068` проходит только по существующим корням. Дифференциальный замер
+   8×400: пре-фикс **1826** необработанных `FileAlreadyExistsException` из 3200 прибытий;
+   пост-фикс **0** (дважды), режимы `rwx------` сохранены, дефект-отказы (symmlink/файл/
+   небезопасный уровень) идентичны базлайну.
+2. **LocalSetup:66 — не TOCTOU, без фикса**: атомарный `createDirectory` с контрактом
+   «refuses ANY existing target»; конкурент получает чистый «refused» + exit 2.
+3. **LocalSetup:138 — в жизненном цикле недостижима, без фикса**: блок под
+   `instance.lock` tryLock (:106); cross-process — чистый отказ, same-JVM — громкий
+   OFLE без коррупции; lockless-конкурент только LocalSetup CLI (misuse).
+4. **NativeGit:194 — недостижима, без фикса**: эксклюзивный `RuntimeOwner.acquire`
+   до `git.initialize()` (GitCommandStore:739→745) + гейт пустой директории :742
+   отвергает leftover template до достижения места.
+5. **InstalledImportRuntime.retainNative (:58) — контеншн/stale-lock достижим, пофикшено**
+   (типизированный hold, паритет с TS-эталоном `unavailable()`): пре-фикс stale-lock →
+   raw `FileAlreadyExistsException` (перманентный клин после краша держателя — прецедент
+   отключения питания 2026-12-24); пост-фикс → `StoreFault(UNAVAILABLE)`; гонка 8×100:
+   {OK=110, StoreFault=690}, последовательный повтор после победителя всегда OK
+   (SEQ_OK_AFTER=100 — hold ретраебелен, не клин); зелёный путь и контракт
+   идемпотентности неизменны.
+
+Targeted Gradle (изолированная форма): LocalH1SetupTest 16 + RegisteredControllerLocator
+4 + H1ImportCleanupPlans 17 + ServiceTrace 7 + ConcurrentRecoveryOwnership 3 =
+**47 тестов, 0 падений, exit 0**. Коммит фикса: см. git log
+`fix(H1-FOLLOWUPS-EXECUTION-001)`.

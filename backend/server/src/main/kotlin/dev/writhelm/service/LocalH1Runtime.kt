@@ -1052,8 +1052,18 @@ internal class LocalH1Runtime private constructor(val app: H1Application,private
             var current=path.root
             path.forEach { component ->
                 current=current.resolve(component)
-                if(!Files.exists(current,LinkOption.NOFOLLOW_LINKS))Files.createDirectory(current,
-                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+                if(!Files.exists(current,LinkOption.NOFOLLOW_LINKS))try{Files.createDirectory(current,
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))}
+                catch(error:FileAlreadyExistsException){
+                    // A concurrent launch — recovery racing a normal start, or two recoveries — can create
+                    // this level between the exists-check and the mkdir (the exact measured kill-window of
+                    // the ServiceTrace race, 656125f9); the loser must adopt the winner's level, created by
+                    // this same code with the same explicit owner-only attribute, instead of dying and
+                    // killing the launch. Only a real directory is adoptable; anything else at the path is a
+                    // genuine installation defect and still refuses. The per-level owner/mode validation
+                    // below re-refuses insecure or foreign levels. No chmod repair, ever.
+                    if(!Files.isDirectory(current,LinkOption.NOFOLLOW_LINKS))throw error
+                }
                 require(Files.isDirectory(current,LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(current))
                 val owner=Files.getAttribute(current,"unix:uid",LinkOption.NOFOLLOW_LINKS) as Int
                 val mode=Files.getAttribute(current,"unix:mode",LinkOption.NOFOLLOW_LINKS) as Int

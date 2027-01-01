@@ -55,7 +55,15 @@ internal class InstalledImportRuntime(private val root:Path):H1ImportEvidence,H1
         require(bytes.size<=2*1024*1024 && kind.matches(Regex("[a-z][a-z-]{0,31}")))
         LinuxConnectedCustody(directory);privateDirectory(directory)
         val lock=directory.resolve(".native-write-lock")
-        Files.createDirectory(lock,PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+        try{Files.createDirectory(lock,PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))}
+        catch(_:FileAlreadyExistsException){
+            // OS-mutex parity with the TS adapter (native-runtime-custody.ts write): the TS side turns the
+            // same .native-write-lock mkdir conflict into its clean unavailable() hold, while an unhandled
+            // FileAlreadyExistsException would crash the import lane with an untyped error — including the
+            // permanent wedge a crashed holder's leftover lock causes (power-cut precedent 2026-12-24).
+            // Unknown leftovers hold: no adoption (a mutex, not a level), no stale-lock repair, no retry.
+            fail(StoreProblem.UNAVAILABLE)
+        }
         try {
             val target=directory.resolve("$kind-${Digest.of(key.toByteArray()).hex}.json")
             val old=readProtected(target,2*1024*1024)
