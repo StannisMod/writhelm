@@ -24,16 +24,17 @@ import {
   refreshRegisteredWorkerDelegates, ensureRegisteredWorkerDelegatesCurrent, currentRegisteredWorkerDelegates,
   waitForSatelliteWorkerContext, type RegisteredAssignment, type RegisteredWorkerContext
 } from "./registered-workers.js"
-import { projectStatusPlanner, beginSessionRedemption, awaitSessionRedemption } from "./planner-registration-server.js"
+import { controlPlaneOnlyInstallation, projectStatusPlanner, beginSessionRedemption, awaitSessionRedemption } from "./planner-registration-server.js"
 import { hasSatelliteTrustedBootstrap, registerRegisteredPlanningTools } from "./registered-planning.js"
 import { addPlannerCycleTools, type PlannerCycleCallContext } from "./native-runtime.js"
 import { ProjectPreparation, ProjectPreparationHold } from "./project-preparation.js"
 import { retainAndPublishReviewInputs, originalReviewInputJudgment } from "./native-review-inputs.js"
 import { sendContext } from "./native-context-protocol.js"
-import { OwnerOrderRpc } from "./primary-rpc.js"
+import { ClientAdmission, OwnerOrderRpc } from "./primary-rpc.js"
 import { OwnerOrderHold, NativeOwnerOrder } from "./native-owner-order.js"
 import { listWorkRecords } from "./native-launch-admission.js"
 import { readLaunchOrderSummary } from "./order-open-delivery.js"
+import { userSessionID } from "./native-session-creation.js"
 
 /** Task E3 (E-d): the planner gate's bounded wait for a pending redemption. A healthy
  * redemption (main event hop, redeem RPC, service call and binding write) settles within a
@@ -925,6 +926,50 @@ export async function registerRegisteredSessionsRuntime(ctx: Plugin.Context, roo
         registrations.push({ async dispose() { try { if (rpcHandle && typeof rpcHandle.dispose === "function") await rpcHandle.dispose() } catch { /* best-effort RPC teardown */ } } })
       }
     } catch { process.stderr.write("Writhelm owner-order UI RPC unavailable on this serve\n") }
+    // Native-authenticated UI/server admission on the satellite (H1-SATELLITE-CLIENT-ADMISSION-001,
+    // owner approval 2027-01-01: fix both surfaces at once, GUI and TUI). The interface surfaces
+    // call ClientAdmission on their OWN serve, but the governed branch that was its only
+    // registration point runs exclusively on the serve the trusted bootstrap names — a satellite
+    // answered every call with rpc.unavailable, so the import-owner surface retried an admission
+    // that could never appear (measured on import-001-live: 175k+ refused calls, zero successes;
+    // the native serve cannot take them over either — its only cross-serve attempt failed
+    // Session.NotFound because the session lives on the satellite). The satellite answers the
+    // same closed contract for exactly the chats its own machinery governs: a registration
+    // binding that still matches the live session — the same plannerLiveBinding discipline the
+    // E4 gates check per event, with the same open degradation for an unavailable lookup (the
+    // calling surface verified the session through its own caller port before this RPC) — plus
+    // this chat's own satellite worker context. Nothing is activated or issued here:
+    // registration already wrote the binding. Refusals are honestly-labeled thrown errors the
+    // caller treats as hard failures, never retryable absences; a load-time failure degrades to
+    // an absent RPC, never to a failed plugin load.
+    try {
+      // P1 (H1-PLANNER-REGISTRATION-001, owner approval 2026-12-20): a control-plane-only
+      // installation (A5) never hosts the governed admission RPC on any serve — its bootstrap
+      // names a native registration file that never exists, and the import-owner surface
+      // settles honestly there. Only a full installation hosts the satellite admission.
+      if (ctx.rpc && typeof ctx.rpc.register === "function"
+        && !await controlPlaneOnlyInstallation(root, ctx.location.directory)) {
+        const admissionHandle = await ctx.rpc.register(ClientAdmission, {
+          admitController: async (input: unknown) => {
+            if (!input || typeof input !== "object" || Object.keys(input).join(",") !== "sessionID") nativeUnavailable()
+            const sessionID = (input as { sessionID: unknown }).sessionID
+            if (typeof sessionID !== "string" || !userSessionID(sessionID)) nativeUnavailable()
+            let bound: RegisteredSessionBinding | undefined
+            try { bound = await registeredSessionBinding(root, sessionID) }
+            catch { throw new Error("Writhelm admission held: enrollment custody unavailable") }
+            if (bound === undefined) throw new Error("Writhelm admission refused: this chat is not a registered planner")
+            if (await plannerLiveBinding(sessionID, bound) === undefined)
+              throw new Error("Writhelm admission refused: this chat diverged from its registration")
+            await ensureContext(ctx, root, bound)
+            return { kind: "governed-planning", role: "controller", sessionID, projectId: bound.projectId }
+          },
+        })
+        registrations.push({ async dispose() {
+          try { if (admissionHandle && typeof admissionHandle.dispose === "function") await admissionHandle.dispose() }
+          catch { /* best-effort RPC teardown */ }
+        } })
+      }
+    } catch { process.stderr.write("Writhelm client-admission RPC unavailable on this serve\n") }
     // Anti-lying instruction gate: instructions are delivered verbatim if and only if every
     // writhelm_* tool they name was actually registered on this serve.
     const instructionNamedTools = [...new Set([...primaryInstructions.matchAll(/writhelm_[a-z_]+/g)].map(match => match[0]))]

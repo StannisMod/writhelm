@@ -24,7 +24,7 @@ import { contextJSON } from "../src/native-context-codec.js"
 import { NativeOwnerOrder, OwnerOrderHold } from "../src/native-owner-order.js"
 import { NativeLaunchAdmission } from "../src/native-launch-admission.js"
 import { NativePlannerActivity } from "../src/native-planner-progress.js"
-import { OwnerOrderRpc } from "../src/primary-rpc.js"
+import { ClientAdmission, OwnerOrderRpc } from "../src/primary-rpc.js"
 import type { NativeCredentialRegistry } from "../src/native-credentials.js"
 import type { RegisteredWorkerContext } from "../src/registered-workers.js"
 
@@ -94,6 +94,10 @@ const prepare = async (prefix: string, origin: string, withBootstrap = false, co
       nativeRegistrationFile: path.join(area, "registration.json"),
       enrollmentProof: randomBytes(32).toString("base64url"), clientPolicyFile: path.join(area, "policy.json"),
       schemas: { "knowledge-command1": schemaBundle("knowledge-command1"), "knowledge-read1": schemaBundle("knowledge-read1") } }))
+    // A full installation, not control-plane-only (P1): the service has registered its native
+    // serve, so the bootstrap's named registration file exists — existence is exactly what
+    // controlPlaneOnlyInstallation reads, content is irrelevant to the marker.
+    await fs.writeFile(path.join(area, "registration.json"), JSON.stringify({ formatVersion: 1 }))
   }
   return { root, serve, directory, sessionId: session, target, controllerId, origin, storeId, projectId, agentToken, ownerToken }
 }
@@ -307,6 +311,73 @@ test("smuggled executions of cut tools are refused at both E4 execution gates fo
       { sessionID: fixture.sessionId, action: "shell", effect: "allow" }
     await firePermission(diverged)
     assert.equal(diverged.effect, "allow"); assert.equal(diverged.message, undefined)
+  } finally { await runtime.dispose() }
+})
+
+test("the satellite registers ClientAdmission and answers it for exactly registered live chats", async () => {
+  // H1-SATELLITE-CLIENT-ADMISSION-001: the import-owner surface calls ClientAdmission on its
+  // own serve; a satellite previously never registered it, so the surface retried an
+  // admission that could never appear (measured on import-001-live: 175k+ rpc.unavailable
+  // answers, zero successes). The satellite answers the governed branch's closed contract for
+  // exactly the chats its own machinery governs, and refuses every other caller honestly —
+  // never as a retryable absence.
+  const fixture = await prepare("layer-admission", "http://127.0.0.1:18696", true)
+  const double = await harness("layer-serve-admission")
+  double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: undefined, fork: false, revert: false })
+  const ensured: Array<{ root: string; binding: RegisteredSessionBinding }> = []
+  const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root, {
+    ensureWorkerContext: async (_ctx, root, binding) => {
+      ensured.push({ root, binding })
+      return {} as RegisteredWorkerContext
+    },
+  })
+  try {
+    const rpc = double.rpcRegistrations.find(r => r.spec === ClientAdmission)
+    assert.ok(rpc, "ClientAdmission handlers registered on the satellite serve")
+    const admitted = await rpc.handlers.admitController!({ sessionID: fixture.sessionId })
+    assert.deepEqual(admitted, { kind: "governed-planning", role: "controller",
+      sessionID: fixture.sessionId, projectId: fixture.projectId },
+      "the exact closed output contract the governed branch returns")
+    assert.equal(ensured.length, 1, "exactly one worker-context construction for the admitted chat")
+    assert.equal(ensured[0]!.root, fixture.root)
+    assert.equal(ensured[0]!.binding.sessionId, fixture.sessionId)
+    // An unregistered chat is an honest refusal, never a retryable absence.
+    await assert.rejects(rpc.handlers.admitController!({ sessionID: "ses_never_registered_1" }),
+      (error: unknown) => error instanceof Error &&
+        error.message === "Writhelm admission refused: this chat is not a registered planner")
+    // A live session that diverged from its registration — moved or forked — is refused.
+    double.sessions.set(fixture.sessionId, { location: { directory: "/somewhere/else/entirely" }, parentID: undefined, fork: false, revert: false })
+    await assert.rejects(rpc.handlers.admitController!({ sessionID: fixture.sessionId }),
+      (error: unknown) => error instanceof Error &&
+        error.message === "Writhelm admission refused: this chat diverged from its registration")
+    double.sessions.set(fixture.sessionId, { location: { directory: fixture.directory }, parentID: "ses_parent", fork: false, revert: false })
+    await assert.rejects(rpc.handlers.admitController!({ sessionID: fixture.sessionId }),
+      (error: unknown) => error instanceof Error &&
+        error.message === "Writhelm admission refused: this chat diverged from its registration")
+    // Bounded input shape, the same discipline the governed branch enforces.
+    await assert.rejects(rpc.handlers.admitController!({}), /native runtime unavailable or forbidden/)
+    await assert.rejects(rpc.handlers.admitController!({ sessionID: "not_a_session" }), /native runtime unavailable or forbidden/)
+    await assert.rejects(rpc.handlers.admitController!({ sessionID: fixture.sessionId, extra: 1 }), /native runtime unavailable or forbidden/)
+    assert.equal(ensured.length, 1, "refused calls never construct a worker context")
+  } finally { await runtime.dispose() }
+})
+
+test("the satellite withholds ClientAdmission on a control-plane-only installation", async () => {
+  // P1 (owner approval 2026-12-20): no serve of a control-plane-only installation may host
+  // the governed admission RPC — its bootstrap names a native registration file that never
+  // exists, and the import-owner surface settles honestly instead of retrying. The plugin-load
+  // contract is measured in native-primary.test.ts ("the control-plane-only plugin load…").
+  const fixture = await prepare("layer-admission-cpo", "http://127.0.0.1:18697", true)
+  await fs.rm(path.join(path.dirname(fixture.root), "registration.json"))
+  const double = await harness("layer-serve-admission-cpo")
+  const runtime = await registerRegisteredSessionsRuntime(double.ctx, fixture.root, {
+    ensureWorkerContext: async () => { throw new Error("no worker context may be constructed on a control-plane-only serve") },
+  })
+  try {
+    assert.equal(double.rpcRegistrations.find(r => r.spec === ClientAdmission), undefined,
+      "the governed admission surface is not hosted on a control-plane-only serve")
+    assert.ok(double.rpcRegistrations.find(r => r.spec === OwnerOrderRpc),
+      "the owner-order UI RPC stays: P1 withholds admission only")
   } finally { await runtime.dispose() }
 })
 
@@ -807,7 +878,8 @@ test("OwnerOrderRpc view/select/wake verify digests, agent key and CAS without m
 
       const rpc = double.rpcRegistrations.find(r => r.spec === OwnerOrderRpc)
       assert.ok(rpc, "OwnerOrderRpc handlers registered once on ctx.rpc")
-      assert.equal(double.rpcRegistrations.length, 1)
+      assert.equal(double.rpcRegistrations.length, 2,
+        "the satellite serve registers exactly the owner-order UI and client-admission RPCs")
 
       // view returns verified selection + records and used the AGENT bearer token on HTTP.
       const view = asReply(await rpc.handlers.view!({ sessionID: fixture.sessionId }))
