@@ -95,3 +95,22 @@ Targeted Gradle (изолированная форма): LocalH1SetupTest 16 + R
 4 + H1ImportCleanupPlans 17 + ServiceTrace 7 + ConcurrentRecoveryOwnership 3 =
 **47 тестов, 0 падений, exit 0**. Коммит фикса: см. git log
 `fix(H1-FOLLOWUPS-EXECUTION-001)`.
+
+## Исполнение пункта 2 — диагностируемость exitProcess(2) (2027-01-02, всё измерено)
+
+Аудит 6 мест: два уже являются эталоном (`AutomaticClientService:224-231`,
+`LocalH1Runtime:203-210` — без изменений); пофикшено 4: `LocalSetup:75-78` (причина в
+stderr, stdout-JSON «refused» — нетронутый wire-контракт), `LocalH1Runtime:78` (класс +
+фреймы к сообщению), оба тест-драйвера `ServicePanelSurfaceTest:30` и
+`ConcurrentRecoveryOwnershipTest:44` (последний — ровно предписание recovery-дока
+:280-284). Паттерн: класс исключения + топ-writhelm-фреймы в stderr; сырые
+сообщения/причины не печатаются (правило credential-bearing payloads,
+`LocalH1Runtime:205-206`).
+
+Дифференциальные замеры пробниками: LocalSetup (пустой stdin) — exit=2 и stdout JSON
+байт-в-байт до/после, stderr 0 байт → `CodecFault` + 6 фреймов до `LocalSetup.kt:28`;
+PanelSurfaceChild (bogus root) — exit=2 и stdout «armed» неизменны, stderr 0 байт →
+`IllegalStateException` + `ServicePanelSurfaceTest.kt:28`. Отмечена граница (вне скоупа):
+`catch(_:Exception)` не ловит Error — NoClassDefFoundError улетает в JVM-обработчик.
+Targeted Gradle: **26 тестов, 0 падений, exit 0**. Ресипт:
+`followups001-diag-fix-receipt.txt`.

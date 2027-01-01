@@ -75,7 +75,17 @@ object AutomaticTestClientInstall {
                 if(extended)deployments=f.getValue("executionDeployments").list()
                 require(f.getValue("formatVersion").long()==1L);f.getValue("policies").list()}else emptyList()
             println(install(profile,paths[5],policies,deployments))
-        }catch(_:Exception){System.err.println("Writhelm test-client installation held; existing installation was not reset");kotlin.system.exitProcess(2)}
+        }catch(e:Exception){
+            System.err.println("Writhelm test-client installation held; existing installation was not reset")
+            // Product-wrapper diagnosability (AutomaticClientService.kt:224-231): class + top
+            // writhelm frames; raw messages/causes stay unprinted (credential-bearing payloads,
+            // LocalH1Runtime.kt:205-206).
+            System.err.println("Installation hold: ${e.javaClass.name}")
+            e.stackTrace.filter{it.className.startsWith("dev.writhelm.")}.take(6).forEach {
+                System.err.println("Hold at ${it.fileName}:${it.lineNumber}")
+            }
+            kotlin.system.exitProcess(2)
+        }
     }
     /** Retained install-profile record bytes. The default keeps the exact legacy six-field shape
      * and byte order; the opt-in mode appends controlPlaneOnly=true as its only extension. */

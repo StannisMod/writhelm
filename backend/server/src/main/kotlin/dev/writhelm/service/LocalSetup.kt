@@ -72,7 +72,15 @@ object LocalSetup {
                 else -> error("unsupported")
             }
             System.out.write(StrictJson.encode(obj("formatVersion" to num(1),"kind" to str(if(mode in setOf("initialize","initialize-h1"))"initialized" else "verified"),"storeId" to uuid(store))))
-        } catch(_: Exception) {
+        } catch(e: Exception) {
+            // Product-wrapper diagnosability (AutomaticClientService.kt:224-231): the refusal
+            // reason reaches stderr as the exception class plus top writhelm frames before the
+            // exit; raw messages/causes stay unprinted (credential-bearing payloads,
+            // LocalH1Runtime.kt:205-206). The stdout JSON is the unchanged wire contract.
+            System.err.println("LocalSetup refused: ${e.javaClass.name}")
+            e.stackTrace.filter{it.className.startsWith("dev.writhelm.")}.take(6).forEach {
+                System.err.println("Refusal at ${it.fileName}:${it.lineNumber}")
+            }
             System.out.write(StrictJson.encode(obj("formatVersion" to num(1),"kind" to str("refused"))))
             kotlin.system.exitProcess(2)
         }

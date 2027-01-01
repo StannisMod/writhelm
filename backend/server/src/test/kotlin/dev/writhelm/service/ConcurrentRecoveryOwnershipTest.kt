@@ -41,7 +41,17 @@ object RecoveryOwnershipChild {
                 check(System.`in`.read()==1)
                 LinuxSupervisedClient.run(profile,args[0]=="recover")
             }
-        }catch(_:Exception){kotlin.system.exitProcess(2)}
+        }catch(e:Exception){
+            // Product-wrapper diagnosability (AutomaticClientService.kt:224-231), prescribed for
+            // this driver by H1-RECOVERY-OWNERSHIP-ONE-OFF-001 (:280-284): class + top writhelm
+            // frames to stderr before the exit; messages/causes stay unprinted (credential-bearing
+            // payloads, LocalH1Runtime.kt:205-206).
+            System.err.println("RecoveryOwnershipChild failed: ${e.javaClass.name}")
+            e.stackTrace.filter{it.className.startsWith("dev.writhelm.")}.take(6).forEach{
+                System.err.println("Failure at ${it.fileName}:${it.lineNumber}")
+            }
+            kotlin.system.exitProcess(2)
+        }
     }
 }
 
