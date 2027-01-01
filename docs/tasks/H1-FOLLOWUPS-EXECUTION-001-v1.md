@@ -44,6 +44,8 @@ held gates. Каждый пункт закрывается измерением;
    квалифицировать ли TUI-композицию («Missing 'default' export in …/generated/service.cjs»).
    Здесь: код-анализ причины и рекомендация; живые проверки — при запуске стенда. По правилу
    «Stand surfaces» (AGENTS.md) это TUI-артефакт, не GUI-проблема.
+   *(Исполнено 2027-01-02: root cause измерен до конца, fix-форма A/B-верифицирована —
+   раздел ниже; решение о фиксе за владельцем.)*
 6. **RecoveryDriver.kt** — ✅ закрыт 2027-01-01 до этой таски: перенесён в
    `.private/h1-satellite-cycle-001/RecoveryDriver.kt` по записанному контракту самого
    файла («never committed, moved to .private afterwards») и held gate
@@ -64,6 +66,12 @@ held gates. Каждый пункт закрывается измерением;
   `followups001-toctou-fix-receipt.txt` (драйвер `followups001-toctou-stress.java`,
   логи `followups001-{pre,post}fix-*.log`, targeted-прогон
   `run-followups001-toctou-fix-targeted.sh` + `gradle-test-followups001-toctou-fix-targeted.*`).
+- Пункты 2–4 исполнены (2027-01-02): `followups001-diag-fix-receipt.txt`,
+  `followups001-testroots-receipt.txt` (+ логи `followups001-{noenv,canonical}-suite.log`).
+- Пункт 5 исполнен (2027-01-02, анализ + рекомендация):
+  `followups001-tui-composition-analysis-receipt.txt`; улики — каталог
+  `followups001-tui-composition/` (A/B контроля/лечения, probe-логи обеих версий хоста,
+  стендовый TUI-лог `54a64608`).
 
 ## Исполнение пункта 1 — TOCTOU-аудит (2027-01-02, всё измерено)
 
@@ -138,3 +146,52 @@ template-literal дочернего скрипта (import-panel — марке�
 new-failures=[], healed=[], flips=0 против baseline (GATE: FAIL — только известный
 предсуществующий дрейф review-display-переименований из `72769789`). Ресипт:
 `followups001-testroots-receipt.txt`, логи `followups001-{noenv,canonical}-suite.log`.
+
+## Исполнение пункта 5 — TUI-композиция: root cause + рекомендация (2027-01-02, всё измерено)
+
+Симптом — наш собственный soft-catch (`primary-tui.ts:577-583`): динамический импорт
+`tui-presentation.js` падает в TUI-процессе хоста. Направление фикса уже записано в репо:
+коммит `7cc48f8d` («wire.ts default imports of service.cjs/profile.cjs still need ESM
+codegen scoped fix»); здесь оно подтверждено измерениями до конца (стенд не запускался и
+не менялся — всё в scratch).
+
+Механизм (минимальный probe-плагин): хост 2.2.5 грузит `./tui`-entry в СВОЁМ процессе;
+статический default-импорт `.cjs` внутри динамически импортированной ESM-цепочки падает
+ровно стендовой ошибкой «Missing 'default' export in module '…cjs'»; dynamic-import того
+же `.cjs` даёт пустой namespace; `createRequire` — отказ («require() async module … is
+unsupported»). Runtime хоста классифицирует `.cjs` в `type:"module"`-пакете как
+ESM-без-экспортов; node (тестовый раннер репо) обрабатывает те же файлы корректно — потому
+suite зелёный, а TUI-композиция на стенде падает. **То же в 2.4.2** (измерено на opencode-cli
+GUI-стороны) — bump хоста НЕ лечит; фикс только на стороне плагина. Графы (build/src):
+только `primary-tui` (51 файл) содержит `wire.js → generated/{service,profile}.cjs`
+(единственные потребители — `wire.ts:4-5`); `primary-server` (89 файлов) — нет; GUI идёт
+через `dist/gui-experimental.cjs`. Видимость: stderr TUI-процесса → java `inheritIO`
+(`LocalH1Runtime.kt:252`, тот же pinned 2.2.5 из `.command`-профиля) → вывод ланчера;
+стендовый TUI-запуск `54a64608` 2027-01-01T13:30 (5-я reconciliation, 2148 мс, plugins
+14→15). Наивный scratch не воспроизводил сообщение: без стендового bootstrap-состояния
+serve-side `.`-entry умирал на native-гейте → TUI не грузит `./tui` (probe с тривиальным
+`.`-entry — грузит).
+
+A/B на РЕАЛЬНОМ плагине стенда (копия в scratch, scratch-only package.json с тривиальным
+`.`-entry; единственная переменная — формат валидаторов): **контроль** — сообщение стенда
+пословно (`ab-control-tui.err`); **лечение** (`service/profile.cjs` → ESM `.js`:
+`module.exports` → `export default`, 2+1 runtime-`require("ajv/dist/runtime/…")` →
+ESM-импорты, пути в `wire.js`) — stderr чист, инструментированный прогон:
+`COMPOSITION-IMPORT-OK typeof=function`, `COMPOSITION-REGISTERED presentation=live`;
+node-sanity — функции, согласие с `.cjs`-оригиналами на невалидных входах. Отвергнуты
+измерением: bump хоста (тот же баг в 2.4.2), namespace-import (пустой namespace),
+`createRequire` (отказ).
+
+Рекомендация (совпадает с записанным направлением `7cc48f8d`): **ESM-кодеген** —
+`build-schemas.mjs` эмитит `name.js` + `name.d.ts` вместо `name.cjs` + `name.d.cts`;
+`wire.ts:4-5` — пути; других потребителей нет (замер). Фикс-таска после одобрения включает:
+регенерацию, `tsc6`, полный node-suite (fail-set 3==3), Ajv-дифференциал
+(`registered-runtime.test.ts:1358`), `vite build` — измерено: wire и валидаторы входят в
+gui-closure (`serviceResult`×7, `ucs2length`×7 в `dist/gui-experimental.cjs`), бандл
+меняется байт-wise, но GUI функционально не затронут (Electron грузит бандл, не `.cjs`;
+GUI-бага не имел); гейты байт-идентичности и sha256-пины `generated/*.cjs` из чужих ресиптов
+(H1-SATELLITE-CYCLE-001:317/:357; H1-WORKER-LAUNCH-ENV-001:210) эро-скоупированы и
+перекрываются фиксом; scratch A/B на 2.2.5; редеплой на стенд + живая TUI-проверка
+владельцем. **Решение о фиксе — за владельцем** (design change). Ресипт:
+`followups001-tui-composition-analysis-receipt.txt`, улики —
+`followups001-tui-composition/`.
