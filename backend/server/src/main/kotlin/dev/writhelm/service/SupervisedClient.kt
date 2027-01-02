@@ -2,7 +2,9 @@
 package dev.writhelm.service
 
 import dev.writhelm.core.codec.*
+import dev.writhelm.core.app.H1Application
 import dev.writhelm.core.app.LinuxConnectedCustody
+import dev.writhelm.core.store.GitOid
 import java.nio.channels.FileChannel
 import java.nio.file.*
 import java.util.UUID
@@ -19,7 +21,8 @@ internal object LinuxSupervisedClient {
         "XDG_RUNTIME_DIR" to root.resolve("runtime").toString(),"OPENCODE_DESKTOP_TEST_ROOT" to root.toString(),
         "OPENCODE_DB" to root.resolve("data/opencode/client.db").toString(),"WRITHELM_PRIMARY_ROOT" to root.resolve("private").toString())
 
-    private fun reconcile(profile:LinuxAutomaticClientProfile,children:OwnedServiceChildren,beforeApplication:Boolean){
+    private fun reconcile(profile:LinuxAutomaticClientProfile,children:OwnedServiceChildren,beforeApplication:Boolean,
+        fence:()->Unit,trace:ServiceTrace){
         children.stopAndJoin()
         if(beforeApplication &&
             !Files.exists(profile.root.resolve("state/opencode/service.json"),LinkOption.NOFOLLOW_LINKS) &&
@@ -42,11 +45,16 @@ internal object LinuxSupervisedClient {
         // A control-plane-only installation (H1-PLANNER-REGISTRATION-001 A5) never started a paired
         // serve, so there is nothing to cli-stop here; the store reconciliation below still runs.
         val store=profile.root.resolve("private/instance/store")
-        check(!Files.exists(store.resolve("runtime-active"),LinkOption.NOFOLLOW_LINKS) &&
-            !Files.exists(store.resolve("publication-in-flight"),LinkOption.NOFOLLOW_LINKS)){"Store effects require reconciliation"}
+        // RUN-09 (H1-STORE-WITNESS-EXIT-001): an unknown publication keeps the held refusal; a
+        // runtime-active witness left by a killed read-only audit or application close is exited
+        // below through the trusted fenced read-only reconciliation under this supervisor's
+        // continuously held control socket — never by marker edits or generic adoption.
+        check(!Files.exists(store.resolve("publication-in-flight"),LinkOption.NOFOLLOW_LINKS)){"Store effects require reconciliation"}
         Files.walk(store.resolve("data.git")).use {files->
             check(files.noneMatch{it.fileName.toString().endsWith(".lock")}){"Git lock requires qualified reconciliation"}
         }
+        if(Files.exists(store.resolve("runtime-active"),LinkOption.NOFOLLOW_LINKS))
+            reconcileWitness(profile.root.resolve("private"),store,fence,trace)
         // Actual store resource ownership + full published-state audit, not a copied-store result.
         // The original control socket remains exclusively held for this entire recovery.
         // The audit must open the store with the writer's full namespace surface: the
@@ -58,6 +66,50 @@ internal object LinuxSupervisedClient {
         val auditPrivateRoot=profile.root.resolve("private")
         LinuxTestClientInstance.open(auditPrivateRoot.resolve("instance"),SharedH1ControllerFacts(
             InstalledImportRuntime(auditPrivateRoot.resolve("imports")),auditPrivateRoot.resolve("controllers")).options()).use {}
+    }
+
+    /** RUN-09 (H1-STORE-WITNESS-EXIT-001) exit for a leftover runtime-active witness: exact
+     * captured head/witness binding, the store's own ownership and full temporal audit, the
+     * witness cleared only by the trusted ordinary close after the final fence/head/witness
+     * recheck. Any failure retains it. The fence is this supervisor's control socket: bound
+     * before the owner marker is published and held for the entire recovery (the reconcile
+     * callback awaits the listening latch), with the marker-bytes recheck refusing a foreign
+     * generation takeover. This is not a generic legacy-marker recovery: publication-in-flight,
+     * git locks or an occupied store lock keep the held refusal, and no mutation is possible
+     * while the original witness is held. */
+    private fun reconcileWitness(privateRoot:Path,store:Path,fence:()->Unit,trace:ServiceTrace){
+        trace.info("recovery","runtime-active witness reconciliation beginning under held control fence")
+        val witness=Files.readAllBytes(store.resolve("runtime-active"))
+        val head=publishedHead(store.resolve("data.git"))
+            ?:throw IllegalStateException("Store effects require reconciliation")
+        val descriptor=privateRoot.resolve("instance").resolve(
+            "${UUID.nameUUIDFromBytes("writhelm.test-client.instance.v1".toByteArray(Charsets.UTF_8))}.command")
+        val fields=StrictJson.decode(LinuxAutomaticClientService.metadata(descriptor))
+            .fields("formatVersion","kind","storeId","anchorProjectId","ownerPrincipalId","ownerCredentialId","ownerToken","ownerVerifier")
+        check(fields.getValue("formatVersion").long()==1L && fields.getValue("kind").string()=="test-client-instance-v1")
+        H1Application.reconcileReadOnlyStartup(store,uuid(fields.getValue("storeId")),
+            SharedH1ControllerFacts(InstalledImportRuntime(privateRoot.resolve("imports")),
+                privateRoot.resolve("controllers")).options(),head,witness,fence)
+        trace.info("recovery","runtime-active witness reconciled; published ref unchanged")
+    }
+
+    /** Independent read-only file observation of the published ref, never the store's own
+     * command path. This store profile never packs refs (gc.auto=0, maintenance disabled);
+     * packed-refs is a fallback, absence is a held refusal. */
+    internal fun publishedHead(git:Path):GitOid?{
+        val loose=git.resolve("refs/heads/state")
+        if(Files.isRegularFile(loose,LinkOption.NOFOLLOW_LINKS)){
+            val hex=Files.readString(loose).trim()
+            if(hex.matches(Regex("[0-9a-f]{40}")))return GitOid("sha1",hex)
+        }
+        val packed=git.resolve("packed-refs")
+        if(Files.isRegularFile(packed,LinkOption.NOFOLLOW_LINKS)){
+            for(line in Files.readAllLines(packed)){
+                val match=Regex("^([0-9a-f]{40}) refs/heads/state$").find(line.trim())
+                if(match!=null)return GitOid("sha1",match.groupValues[1])
+            }
+        }
+        return null
     }
 
     fun run(profile:LinuxAutomaticClientProfile,recoverStartup:Boolean,traceDebug:Boolean=false){
@@ -107,7 +159,11 @@ internal object LinuxSupervisedClient {
             {previous->
                 check(listening.await(5,TimeUnit.SECONDS)){"Management listener did not start"}
                 reconcile(profile,children,!previous.resourcesPending ||
-                    previous.stage in setOf("application-contracts","profile-validation"))
+                    previous.stage in setOf("application-contracts","profile-validation"),
+                    // RUN-09 fence: this JVM bound the control socket before publishing the
+                    // owner marker and holds it for the whole recovery; changed marker bytes
+                    // mean a foreign writer took the generation and nothing is reconciled.
+                    {check(LinuxAutomaticClientService.metadata(owner).contentEquals(bytes))},trace)
             },
             {status->
                 trace.transition(status)
