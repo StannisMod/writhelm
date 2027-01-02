@@ -152,3 +152,59 @@ native serve инсталляция плагина на стенде (его п�
 - Статус критериев приёмки: 1 ✓, 2 ✓, 3 ✓, 4 — деплой ✓, изоляция TUI ✓, живой пробник
   отложен до следующего запуска стенда; критерий «шторм прекращается» на этом прогоне
   ненаблюдаем (стенд остановлен до деплоя).
+
+## Аддендум 2027-01-02 — supersession цели деплоя + живое закрытие критерия 4 (всё измерено)
+
+Контекст: H1-FOLLOWUPS-EXECUTION-001 пункт 0 (стенд поднят после закрытия блокера
+свидетеля). Финальная запись:
+`followups001-item0-admission-probe-FINAL-receipt.txt`; деплой-ресипт
+`item0-admission-install-deploy-receipt.txt` (+ бэкапы `item0-admission-install-deploy-backup/`).
+
+**Supersession цели деплоя (p70-plugin-fix → recipe-keyed install-плагин).** Ожидание
+«при следующем запуске GUI-сайдкар загрузит патченный плагин» было недостижимо:
+flatpak-песочница сайдкара не имеет гранта на стенд-локальный путь p70-plugin-fix
+(committed-дизайн open-gui «No stand-local plugin copy»; проверено изнутри песочницы:
+`/proc/<satellite>/root/<stand>/` видит только `gui-242, private, state`, install-путь
+плагина — виден, stat p70 → ENOENT). Шторм 2027-01-01 имел тот же корень: сайдкар не
+загрузил НИКАКОЙ writhelm-плагин. Попутно измерен второй интеграционный дефект:
+`gui-242/config/opencode/opencode.json` — устаревшая admission-эра подмена (оригинал
+сохранён как `opencode.json.pre-p70fix`, именует install-плагин; open-gui копирует конфиг
+только при отсутствии — подмена пережила все запуски).
+
+Исправление (та же owner-approved цель, измеренно-достижимая цель):
+1. Хирургический деплой в install-плагин (единственный видимый сайдкару путь):
+   `registered-runtime.js` — те же байты артефакта `94274b77…` (byte-identical); плюс
+   единственная отсутствующая зависимость `native-launch-admission.js`
+   `043964c5…` (экспорт `listWorkRecords` — чистая экстракция; транзитивная поверхность
+   проверена против install-дерева, node import-smoke IMPORT_OK).
+2. Устаревший конфиг удалён — open-gui регенерировал его из стендового source-конфига
+   (именует install-плагин; source == pre-p70fix оригинал, diff пуст).
+3. Третий измеренный дефект (проявился только когда RPC стал достижим): хендлер на
+   реальном чате падал `ENOENT realpath <stand>/worktrees/<projectId>/<controllerId>`
+   (212+ отказов в промежуточном прогоне) — workRoot из retained registry-binding
+   realpath-ится context-policy сателлита, а гранта на `<stand>/worktrees` не было.
+   open-gui теперь передаёт `--filesystem=<stand>/worktrees:ro` (сервис владеет
+   worktrees host-side, сателлит их только верифицирует — прецедент
+   `plugin_dependencies:ro`).
+
+**Живое закрытие критерия 4** (финальный прогон, сайдкар 2.4.2 run 729eacac, порт 55431,
+плагин загружен, 0 ошибок загрузки; wire-форма SDK — body `{"input":…}`, Basic
+opencode:<password>, x-opencode-directory):
+- `{}` → `400 {"_tag":"RpcError","type":"rpc.invalid_input","message":"Missing key\n  at
+  [\"sessionID\"]"}` — было `rpc.unavailable`. ✓
+- Реальный зарегистрированный чат proj1 (`ses_d3e3fb300ffe4un54rfQI8YTea`, binding
+  `0e5a6993…`) → **`200 {"output":{"kind":"governed-planning","role":"controller",
+  "sessionID":"ses_d3e3fb…","projectId":"d94aa6ce-e7b9-4293-8e45-ceeb83e7d3e0"}}`** —
+  закрытый контракт дословно. ✓
+- Неизвестная валидная сессия → `500 rpc.internal` — честный неотretryable отказ
+  («not a registered planner»), не retryable absence. ✓
+- «Шторм прекращается»: в устоявшемся состоянии панель import-owner не поллит admission
+  (в финальном прогоне — 0 вызовов; поверхность import-owner получает 200 на свой чат по
+  дизайну). Честная оговорка: в промежуточном прогоне (до worktrees-гранта) панель
+  продолжала каденцию 3с на сырых ENOENT-500 — недизайновый режим отказа; после гранта
+  этот режим недостижим (полная цепочка до 200), ретри-дисциплину промежуточного режима
+  не перемеряли.
+
+Все четыре критерия приёмки закрыты измерением. TUI-изоляция перепроверена на финальном
+прогоне: java-супервизор и native serve (2.2.5, 46145) пережили все рестарты GUI
+(etime/порт проверены); governed-ветка не затронута.

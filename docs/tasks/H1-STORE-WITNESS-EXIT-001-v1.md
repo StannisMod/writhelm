@@ -87,6 +87,28 @@ H1-STORE-STARTUP-REPAIR-001 (квалифицированный trusted read-onl
 - Publication-граница: `.private/**` не коммитится; `RecoveryDriver.kt` never committed.
 - Никаких live model calls.
 
-## Прогресс исполнения / верификации
+## Прогресс исполнения / верификации (заполнено 2027-01-02, всё измерено)
 
-(заполняется по мере исполнения)
+- Реализация: коммит `79a39421` (LinuxSupervisedClient.kt — runtime-active ветка reconcile
+  запускает `H1Application.reconcileReadOnlyStartup` под контролем супервизора; fence =
+  recheck байтов маркера; storeId из instance-дескриптора полными 8 полями StrictJson —
+  3-полевая форма бросает INVALID_SHAPE, измерено). Тесты: `SupervisedWitnessExitTest`
+  4/4 ✔ в 26-тестовом targeted-прогоне (`gradle-test-followups001-toctou-fix-targeted.*`
+  контекст; same selection). Запушено.
+- Живое исполнение (гейт 4, инцидент реальный, стенд import-001-live): retirement живого
+  старого FAILED-супервизора кооперативным SIGTERM через socket-holder + pidfd
+  (RETIREMENT_OK; hook старого супервизора честно не смог остановить свидетеля — маркер
+  сохранён, что и ожидалось) → `--recover-service` НОВОЙ сборкой (jar с веткой,
+  `--recover-startup`) → **READY**. Измерено после: трейс
+  `runtime-active witness reconciliation beginning…` (08:58:32.700Z) и
+  `…reconciled; published ref unchanged` (08:58:40.304Z); head `e7bd7721…` неизменен;
+  маркер-свидетель удалён, sha live-маркера `0b189879…` (это уже маркер живого владельца
+  store — mtime совпадает со строкой трейса открытия store, owner.lock held); генерация
+  `5c8d53d5` удержана; registration-файл создан (native serve 2.2.5, порт 46145,
+  pid 1187963); супервизор pid 1173672 (classpath нового jar), heartbeat растёт. Стенд
+  пережил два рестарта харнесса. Гейт 5 родительской цепочки выполнен: open-project и
+  open-gui подняты, пробник пункта 0 исполнен (см. H1-FOLLOWUPS-EXECUTION-001-v1).
+- Дивергенция (записана): кэш-инсталляция стенда (рецепт 3d5e071b) остаётся на старом jar
+  до отдельного решения о redeploy сервиса; живое исполнение шло новой сборкой напрямую.
+- Retirement-скрипт приватный (`.private/contract-test-audit-001/env-runs/`), не
+  коммитится.

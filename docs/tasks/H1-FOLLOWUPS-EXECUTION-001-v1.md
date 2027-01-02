@@ -22,6 +22,19 @@ held gates. Каждый пункт закрывается измерением;
    исполняет агент после подъёма стенда. Текущий статус: подъём заблокирован fail-closed
    восстановлением store-свидетеля после ребута сервера — см. раздел «Блокер стенда
    2027-01-02» ниже.)*
+   *(РЕШЕНО 2027-01-02, всё измерено: блокер снят исполнением
+   H1-STORE-WITNESS-EXIT-001 (retirement старого супервизора → `--recover-service` новой
+   сборкой → READY); стенд поднят (open-project + open-gui); пробник исполнен в точной
+   wire-форме SDK (`body {"input":…}`, Basic opencode:<password>,
+   x-opencode-directory) и дал все три исхода: `{}` → 400 `rpc.invalid_input`
+   «Missing key at ["sessionID"]» (было `rpc.unavailable`); реальный зарегистрированный чат
+   proj1 → **200 + закрытый контракт** `{"kind":"governed-planning","role":"controller",
+   "sessionID":"ses_d3e3fb…","projectId":"d94aa6ce…"}`; неизвестная сессия → 500
+   `rpc.internal` (честный неотretryable отказ). Для достижимости пришлось закрыть три
+   измеренных интеграционных дефекта (deploy-target supersession p70→install, устаревший
+   конфиг сайдкара, read-грант worktrees) — полная запись:
+   `followups001-item0-admission-probe-FINAL-receipt.txt` + аддендум в
+   H1-SATELLITE-CLIENT-ADMISSION-001-v1.)*
 1. **TOCTOU-аудит** (recovery-док :347-351): raw check-then-`createDirectory` в
    `LocalH1Runtime.kt:1055` (operational-root `directory()`), `LocalSetup.kt:66,138`,
    `InstalledImportRuntime.kt:58`, `NativeGit.kt:194`. По каждому месту: анализ достижимости
@@ -235,3 +248,13 @@ read-only `reconcileReadOnlyStartup` (exact head/witness, полный temporal 
 Авторизация прецедента была instance-scoped; применение к этому инциденту ожидает явного
 решения владельца. Ручное удаление маркера и SIGKILL запрещены контрактом
 (RUN-02/04/07/08; NativeGit.kt:29-30 «Operator reconciliation is a held gate»).
+
+**РЕШЕНО 2027-01-02** (владелец утвердил RUN-09 как binding directive «no unescapable
+states» + задачу H1-STORE-WITNESS-EXIT-001 — реализованную и проверенную этим же днём):
+свидетель-выход реализован как постоянная ветка кода (commit `79a39421`), а не one-off;
+инцидент закрыт по этому маршруту: retirement старого супервизора (кооперативный SIGTERM
+через socket-holder, RETIREMENT_OK) → `--recover-service` новой сборкой → READY
+(полную измеренную запись см. H1-STORE-WITNESS-EXIT-001-v1, «Прогресс исполнения»).
+После READY стенд поднят (open-project, open-gui), пункт 0 исполнен и закрыт
+измерением (см. выше). Класс «unescapable fail-closed» этим закрыт контрактно: выход
+теперь часть установленного кода супервизора.
