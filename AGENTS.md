@@ -88,6 +88,14 @@ means this surface, and the evidence must come from it:
   (lifecycle/, heartbeat, `private/logs/service-trace.log`) plus its paired native
   `opencode serve` child registered in `state/opencode/service.json`. Neither GUI nor TUI.
 
+Stand bring-up is an ordinary agent operation, not an owner-only one (owner decision
+2027-01-02): when work needs the stand running, the agent starts it by default —
+`open-project` brings up the java service + native serve (+ a transient TUI), `open-gui`
+brings up the GUI. Abnormal lifecycle states (e.g. a supervisor lost to a reboot while
+STOPPING) go through the stand's own management verbs (`--service-status`,
+`--retry-service`, `--recover-service`, `stop-service`) — never manual marker edits,
+PID matching or timestamp comparisons (K-RUN RUN-04/RUN-07).
+
 Rule: for any owner report about the stand UI, gather GUI evidence first
 (`pgrep -af 'ai[.]opencode'`, `gui-242/**` logs). Substituting TUI or service checks for
 a GUI report is a measured, recurring error — do not repeat it.

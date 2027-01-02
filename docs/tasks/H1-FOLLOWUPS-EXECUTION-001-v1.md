@@ -17,7 +17,11 @@ held gates. Каждый пункт закрывается измерением;
    BLOCKED до запуска стенда (остановлен 17:04:16Z). Исполняется владельцем/при запуске:
    `admitController` с `{}` → `rpc.invalid_input` (было `rpc.unavailable`), реальный чат →
    200 + контракт. Команда и запись: `gui-satellite-admission-deploy-receipt.txt`.
-   Стенд не запускается агентом — владельческая операция.
+   *(Обновление 2027-01-02: запуск стенда — обычная агентская операция, не владельческая
+   (распоряжение владельца 2027-01-02, записано в AGENTS.md «Stand surfaces»); пробник
+   исполняет агент после подъёма стенда. Текущий статус: подъём заблокирован fail-closed
+   восстановлением store-свидетеля после ребута сервера — см. раздел «Блокер стенда
+   2027-01-02» ниже.)*
 1. **TOCTOU-аудит** (recovery-док :347-351): raw check-then-`createDirectory` в
    `LocalH1Runtime.kt:1055` (operational-root `directory()`), `LocalSetup.kt:66,138`,
    `InstalledImportRuntime.kt:58`, `NativeGit.kt:194`. По каждому месту: анализ достижимости
@@ -54,7 +58,9 @@ held gates. Каждый пункт закрывается измерением;
 ## Ограничения
 
 - Publication-граница: `.private/**` не коммитится; `RecoveryDriver.kt` never committed.
-- Пункт 0 не запускает стенд и не трогает GUI/TUI поверхности.
+- Пункт 0 не запускает стенд и не трогает GUI/TUI поверхности. *(Заменено 2027-01-02:
+  запуск стенда — обычная агентская операция по распоряжению владельца; см. AGENTS.md
+  «Stand surfaces» и заметку в пункте 0.)*
 - Никаких изменений за пределами записанных пунктов; каждый фикс — минимальный и
   сопровождённый измерением.
 
@@ -192,6 +198,40 @@ gui-closure (`serviceResult`×7, `ucs2length`×7 в `dist/gui-experimental.cjs`)
 GUI-бага не имел); гейты байт-идентичности и sha256-пины `generated/*.cjs` из чужих ресиптов
 (H1-SATELLITE-CYCLE-001:317/:357; H1-WORKER-LAUNCH-ENV-001:210) эро-скоупированы и
 перекрываются фиксом; scratch A/B на 2.2.5; редеплой на стенд + живая TUI-проверка
-владельцем. **Решение о фиксе — за владельцем** (design change). Ресипт:
+владельцем. **Решение о фиксе — за владельцем** (design change). *(Одобрено владельцем
+2027-01-02: ESM-codegen-фикс + вариант A развёртывания — только TUI/native-путь
+(`installs/8e481402…/plugin`), GUI-путь `p70-plugin-fix` не трогается. Таска фикса:
+`H1-GENERATED-VALIDATORS-ESM-001-v1`.)* Ресипт:
 `followups001-tui-composition-analysis-receipt.txt`, улики —
 `followups001-tui-composition/`.
+
+## Блокер стенда 2027-01-02 — store `runtime-active` после ребута (fail-closed, ждёт решения владельца)
+
+Хронология (всё измерено): генерация `5c8d53d5` была READY с 2027-01-01T13:30Z; ребут
+сервера 2027-01-01T17:04:37Z (boot `uptime -s` = 2027-01-01 20:04:37 local) убил её на
+`STOPPING/resource-reconciliation`: shutdown hook успел application-stop → native-stop →
+вход в reconcile, audit успел открыть store и переписать `runtime-active` (mtime = минута
+ребута), но close не дошёл — свидетель остался. `--recover-service` (2027-01-02T07:57:28Z)
+перезапустил супервизор с retained-генерацией, однако admission-reconcile
+(`SupervisedClient.kt:109-110`, `beforeApplication=false`) упал на
+`check(!runtime-active…)` («Store effects require reconciliation», `SupervisedClient.kt:45`)
+→ `FAILED/admission/IllegalStateException`; супервизор жив (pid 1042486), контрольный
+канал 127.0.0.1:46167 отвечает, heartbeat идёт (seq растёт). Все management-глаголы
+(`--retry-service`, `--recover-service`, `stop-service`) идут через тот же reconcile → та
+же проверка; `--audit-store` отказывает на маркере («Stop the managed installation before
+offline audit», `LocalH1Runtime.kt:189-190`); обычный `RuntimeOwner.acquire` отказывает на
+`runtime-active` (`RECOVERY_REQUIRED`, `NativeGit.kt:47`) — свидетель убирается только
+чистым close. `open-gui` требует `state/opencode/service.json` (создаётся только на
+`native-start` готового сервиса, `open-gui` fail-closed без него) — пробник пункта 0 тоже
+заблокирован восстановлением. Публикация не затронута: `publication-in-flight` отсутствует,
+git-lock'ов нет, head цел (проверено).
+
+Единственный поддерживаемый позитивный маршрут — механизм прецедента
+H1-STORE-STARTUP-REPAIR-001 (owner-approved one-time continuation): retirement живого
+FAILED-супервизора кооперативным SIGTERM через kernel-handle (без PID-identity как
+authority) → эксклюзивный ребинд контрольного сокета как непрерывный fence → доверенный
+read-only `reconcileReadOnlyStartup` (exact head/witness, полный temporal audit, свидетель
+убирается только после успешного финального recheck) → `--recover-service` → READY.
+Авторизация прецедента была instance-scoped; применение к этому инциденту ожидает явного
+решения владельца. Ручное удаление маркера и SIGKILL запрещены контрактом
+(RUN-02/04/07/08; NativeGit.kt:29-30 «Operator reconciliation is a held gate»).
