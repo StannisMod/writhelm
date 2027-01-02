@@ -153,3 +153,21 @@ use. No Windows/macOS, hostile same-UID confinement, arbitrary process-fault, po
 availability guarantee follows. Necessary physical repair may remain a real external dependency;
 it must be diagnosed honestly rather than disguised as successful startup or an instruction to
 perform unsupported cleanup.
+
+## RUN-09 — No unescapable states (owner amendment 2027-01-02)
+
+Owner directive, recorded as binding on 2027-01-02 (H1-FOLLOWUPS-EXECUTION-001 stand blocker,
+stand import-001-live-8e481402e429): «У нас НЕ должно быть состояний, из которых writhelm не
+в состоянии выйти». RUN-08's supported restoration path is strengthened: the exit must be
+reachable through INSTALLED management verbs, not only through uncommitted one-off operator
+tooling. A retained safety refusal that no installed verb can positively resolve is a defect
+in this contract, not a completed recovery.
+
+Measured incident defining the obligation: a machine reboot (2027-01-01T17:04:37Z) killed a
+generation during STOPPING/resource-reconciliation after the store audit had rewritten
+`runtime-active` but before its clean close; the recovered supervisor stayed
+FAILED/admission on `check(!runtime-active)`, and every installed verb (--retry-service,
+--recover-service, --stop-service, --audit-store) refused or failed on the same unreconciled
+witness — an exit existed only as the H1-STORE-STARTUP-REPAIR-001 precedent's uncommitted
+one-off driver. Qualification of the supervised fenced read-only reconciliation exit:
+H1-STORE-WITNESS-EXIT-001.

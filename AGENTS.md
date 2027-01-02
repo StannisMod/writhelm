@@ -4,6 +4,11 @@ Read README.md and the document relevant to the assigned task. Do not load all d
 
 ## Work contracts
 
+- No unescapable states (owner directive, stated repeatedly, recorded as binding 2027-01-02):
+  every fail-closed, hold, BLOCKED or abnormal lifecycle state MUST have a supported, exercised
+  exit route reachable through installed management verbs. A correct safety refusal is not a
+  completion. If exiting a state requires uncommitted one-off tooling, manual marker edits or
+  process-identity games, that is a defect in our own contract — record it and fix the exit.
 - Design changes require explicit owner approval before implementation.
 - Each delegation needs a separate versioned task: objective, inputs, read/write/decision scope,
   constraints, dependencies, acceptance criteria, escalation conditions and expected output.
