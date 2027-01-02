@@ -5,5 +5,5 @@
     "resolveJsonModule": true, "esModuleInterop": true, "skipLibCheck": true, "allowJs": true,
     "outDir": "build", "rootDir": ".", "types": ["node"]
   },
-  "include": ["src/**/*.ts", "src/generated/*.cjs", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "src/generated/*.js", "tests/**/*.ts"]
 }

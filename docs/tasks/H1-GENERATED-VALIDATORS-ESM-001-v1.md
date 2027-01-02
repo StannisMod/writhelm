@@ -85,6 +85,81 @@ default-импорт `generated/{service,profile}.cjs` из `wire.ts:4-5` вну
 - Расхождение repo↔stand dist после варианта A — явно записано, до консолидированного
   развёртывания не закрывается молча.
 
-## Прогресс исполнения / верификации
+## Прогресс исполнения / верификации (заполнено 2027-01-02, всё измерено)
 
-(заполняется по мере исполнения)
+**Supersession внутри таски — форма interop-импорта (измерение исправило входную запись).**
+Форма, заявленная в «Верифицированные входы» (`runtime-require → import R from
+"ajv/dist/runtime/R.js"` — «default-импорт из ESM в Bun/Node даёт функцию»), верна только
+для Bun (Bun разворачивает `__esModule`-default) и **ломается в node**: node в `type:module`
+биндит default CJS-модуля на весь `module.exports` → при вызове хелпера `TypeError: … is
+not a function`. Наивная форма была развернута и прогнана: canonical node-suite упал с 18
+TypeError (лог сохранён `esm001-naive-form-suite-aborted.log`); node-sanity ресипта анализа
+хелперы не вызывал, поэтому это было не измерено раньше. Исправленная форма эмиттера:
+`import * as fModule from "ajv/dist/runtime/X.js"; const f = typeof fModule.default ===
+"function" ? fModule.default : fModule.default.default;` — работает в обоих рантаймах
+(измерено: suite стабилен, A/B инструменталка вызывает хелперы). Запись «Верифицированные
+входы» о форме перекрывается этим абзацем.
+
+Слои байтов (важно для sha-записей): SRC (`src/generated/*.js` — выход генератора,
+коммитится) и BUILD (`build/src/generated/*.js` — tsc6-эмит, который деплоится; tsc
+ре-принтит JSON-литералы compact→pretty — та же семантика, другие байты).
+
+- **Гейт 1 (детерминизм ×2, финальная форма, перемерено 2027-01-02)**: два последовательных
+  запуска `node build-schemas.mjs` дают байт-идентичный выход, совпадающий с деревом:
+  service.js `bb9d0af97008cc5664f2991247d29005219897b4775583149ff0c87aa4448552`,
+  profile.js `665c406b1541ee51a893433ee5e0700626d98f14151e07d286a00e4428a7155b`, оба
+  `.d.ts` `20f9a98bc89c9d2167797f1e8f28e712e83e81005f1efe8ce0dc654e93506153`.
+  (Первоначальный прогон гейта 1 в сводке имел те же sha — слои не были разведены; финальная
+  форма перемерена явно, RUN1==RUN2==tree.)
+- **Гейт 2 (tsc6)**: 0 ошибок; 80 тестовых файлов; BUILD-эмит:
+  service.js `607c5927223d70d114402725d6be0acba893b219dcdf61cc5e5f035de04b48d4`,
+  profile.js `bbc4d789bfaba7ae5910452a3a11f3b8fd4eb4ecabad4ba44d06273b7582e5d1`.
+- **Гейт 3 (canonical node-suite)**: exit 1 со стабильным fail-set 3==3 против baseline
+  (`link-route`, `native`, `retention-regression`), new-failures=[], healed=[], flips=0
+  (`esm001-suite-compare.txt`); прямое сравнение с чистым прогоном followups001: added=0,
+  removed=0, порядок идентичен, GATE: PASS (`esm001-suite-vs-followups-compare.txt`,
+  лог `esm001-canonical-suite.log`). Прогон наивной формы — аборт с 18 TypeError
+  (`esm001-naive-form-suite-aborted.log`, сохранён как улика supersession).
+- **Гейт 4 (Ajv-дифференциал)**: DIFFERENTIAL_OK — вердикты старых CJS (git HEAD) и новых
+  ESM идентичны на каждом входе (service 4/23, profile 5/20 принимает старый; хелперы
+  реально вызывались под node). Замерено на SRC-копиях и (аддендум, layer-precision) на
+  BUILD/деплой-байтах: 0 расхождений (`esm001-ajv-differential.log`).
+- **Гейт 5 (vite build)**: BUILD OK; бандл `dist/gui-experimental.cjs`
+  `ed933a85…` → `a1b4265f66489874eeacc0a80092f7fe90aa4fd6e3a16375cc19163ddfb4a9d4`
+  (байт-wise, ожидаемо; GUI функционально не затронут — грузит бандл).
+- **Гейт 6 (scratch A/B, pinned Bun 2.2.5, deny-all, no providers)**: AB_OK. Контроль
+  (байты плагина стенда, старые .cjs) — пословное стендовое сообщение «the presentation
+  composition is unavailable in this host (Missing 'default' export in module
+  '…/generated/service.cjs'.)»; лечение (repo BUILD-байты) — stderr чистый;
+  инструменталка — `COMPOSITION-IMPORT-OK typeof=function` + `COMPOSITION-REGISTERED
+  presentation=live` и живой warn зарегистрированной презентации. Драйвер
+  `esm001-ab-driver.py`, улики `esm001-ab-{control,treatment,instrumented}-tui.err`.
+  (Две измеренные поправки харнесса: тривиальная серверная запись плагина обязана быть
+  валидной формой `default.id + setup` — `export default {}` отвергается загрузчиком;
+  порт managed-service по умолчанию 49374 коллизирует с рабочим десктопом агента —
+  per-variant `opencode service set port <free>`.)
+- **Гейт 7 (деплой варианта A)**: выполнен по admission-deploy-паттерну (cp→.new mode 664
+  → `mv -f`, бэкапы, sha-верификация): `wire.js`
+  `f0c90ef58fe9d897a6f5252e7b543ca45b890e23f52486bc47ed73c8558f15b9`,
+  `generated/service.js` `607c5927…`, `generated/profile.js` `bbc4d789…` — байт-идентичны
+  repo BUILD; устаревшие `.cjs`/`.d.cts` удалены из инсталляции (бэкапы
+  `esm001-deploy-backup/`); `dist/` и `p70-plugin-fix` не тронуты; сервис стенда READY
+  на момент деплоя. Ресипт `esm001-deploy-receipt.txt`. Supersession sha-пинов:
+  инсталляционные `.cjs` (H1-WORKER-LAUNCH-ENV-001:210: service `f0471230…`, profile
+  `df26f9d7…`) и repo-`.cjs` git HEAD (service `e560c8fa…`, profile `0da4c2bc…`) —
+  перекрыты ESM-байтами выше; гейты байт-идентичности H1-SATELLITE-CYCLE-001:317/:357 —
+  перекрыты.
+- **Гейт 8 (живая TUI через open-project, восстановленный стенд)**: два прогона через
+  launcher стенда — stderr TUI **0 байт** в обоих (до фикса: пословное сообщение о
+  composition-failure); serve-сторона: 0 ошибок загрузки плагина, plugins=15,
+  10 живых RPC `/api/rpc/writhelm-owner-order-ui/view` от TUI-процесса; native serve
+  (46145) подключён, supervisor жив. Ограничение (записано честно): баннер D2 в
+  headless-pty невоспроизводим — список сессий пуст/«Loading plugins…» при слепом
+  драйве pty; доказательство живой композиции несёт гейт 6 (инструментальная регистрация
+  presentation=live) + чистый stderr гейта 8 на реальном launcher. Драйвер
+  `esm001-gate8-driver.py`, улики `esm001-gate8-tui.{err,-capture.raw}`,
+  `esm001-gate8b-tui.{err,-capture.raw}`.
+
+Все 8 гейтов закрыты измерением. Расхождение repo↔stand (15 файлов build/src + dist,
+эволюция Dec 28→Jan 2) остаётся записанным до консолидированного развёртывания —
+вариант A сознательно хирургический.

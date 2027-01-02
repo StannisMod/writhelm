@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { isLosslessNumber } from "lossless-json"
 import { exactJSON, exactLoopback } from "./strict-json.js"
-import service from "./generated/service.cjs"
-import profile from "./generated/profile.cjs"
+import service from "./generated/service.js"
+import profile from "./generated/profile.js"
 import { Fault, requireThat } from "./contracts.js"
 // Raw JSON is retained; `any` here describes JSON guarded by the actual frozen schemas, not SDK APIs.
 export type Json = any
